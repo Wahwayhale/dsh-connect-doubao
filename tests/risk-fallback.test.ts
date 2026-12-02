@@ -55,7 +55,11 @@ afterEach(() => {
 
 function challenge(): Response {
   return new Response(
-    'id: 1\nevent: STREAM_ERROR\ndata: ' + JSON.stringify({ error_code: 710022004, error_msg: 'rate limit' }) + '\n\n',
+    'id: 1\nevent: STREAM_ERROR\ndata: ' + JSON.stringify({
+      error_code: 710022004,
+      error_msg: 'rate limit',
+      extra: { decision: { from: 'shark_admin', type: 'verify', subtype: 'slide' } },
+    }) + '\n\n',
     { status: 200 },
   )
 }
@@ -78,7 +82,10 @@ describe('automatic fallback to the official page', () => {
   it('never falls back for a turn that already streamed text', async () => {
     const partial = 'id: 1\nevent: STREAM_CHUNK\ndata: '
       + JSON.stringify({ content: { content_block: [{ block_type: 10000, content: { text_block: { text: 'partial' } } }] } })
-      + '\n\nid: 2\nevent: STREAM_ERROR\ndata: ' + JSON.stringify({ error_code: 710022004 }) + '\n\n'
+      + '\n\nid: 2\nevent: STREAM_ERROR\ndata: ' + JSON.stringify({
+        error_code: 710022004,
+        extra: { decision: { from: 'shark_admin', type: 'verify', subtype: 'slide' } },
+      }) + '\n\n'
     vi.stubGlobal('fetch', vi.fn(async () => new Response(partial, { status: 200 })))
     await expect(streamChat('hello', { credentials })).rejects.toMatchObject({ code: 710022004 })
     expect(relay.calls).toBe(0)
