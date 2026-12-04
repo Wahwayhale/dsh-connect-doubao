@@ -190,13 +190,14 @@ async function ensureChatTarget(port: number): Promise<CdpTarget> {
   if (browserProcess === undefined) {
     const executable = findBrowser()
     if (executable === undefined) throw new Error('找不到 Chrome 或 Edge，无法启动官方浏览器')
+    const posixDetach = process.platform !== 'win32'
     browserProcess = spawn(executable, [
       `--remote-debugging-port=${port}`,
       `--user-data-dir=${browserProfileDir()}`,
       '--no-first-run',
       '--no-default-browser-check',
       CHAT_URL,
-    ], { stdio: 'ignore' })
+    ], { stdio: 'ignore', detached: posixDetach })
     // The browser is a shared user-facing service, not a reason the plugin CLI
     // or host must stay alive after its own work has finished.
     browserProcess.unref()
