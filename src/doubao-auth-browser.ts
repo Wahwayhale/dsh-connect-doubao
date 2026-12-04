@@ -205,6 +205,86 @@ function registryBrowserLookup(): string | undefined {
   return undefined
 }
 
+/**
+ * The DSH desktop host is itself an Electron binary built on Chromium.
+ * When no standalone Chrome/Edge/Chromium is present on a machine we can
+ * still host the sign-in page inside the shell we are already running in —
+ * that makes QR login work out of the box for every DSH install.
+ *
+ * This is the LAST candidate (see findBrowser()): a real browser in PATH
+ * is always preferred because DSH may already have its own user-data-dir
+ * locked, and spawning a second copy of the shell wastes ~200 MB of memory.
+ */
+export function dshHostCandidates(
+  env: NodeJS.ProcessEnv = process.env,
+  platform: NodeJS.Platform = process.platform,
+): string[] {
+  const seen = new Set<string>()
+  const out: string[] = []
+  const add = (candidate: string): void => {
+    const key = candidate.toLowerCase()
+    if (seen.has(key)) return
+    seen.add(key)
+    out.push(candidate)
+  }
+
+  // --- 1. Runtime self-probe ------------------------------------------------
+  // If this plugin is loaded inside the DSH host, process.execPath points at
+  // the host binary directly — the most reliable signal possible.
+  const selfExec = process.execPath
+  if (/dsh-desktop|dsh-?next|deepseek[- ]harness/i.test(selfExec) ||
+      selfExec.includes('electron-user-data')) {
+    add(selfExec)
+  }
+
+  const home = typeof env.HOME === 'string' ? env.HOME : homedir()
+  const appData = typeof env.LOCALAPPDATA === 'string' ? env.LOCALAPPDATA : ''
+  const programFiles = typeof env.ProgramFiles === 'string' ? env.ProgramFiles : 'C:\\Program Files'
+  const programFilesX86 = typeof env['ProgramFiles(x86)'] === 'string' ? env['ProgramFiles(x86)'] : 'C:\\Program Files (x86)'
+
+  if (platform === 'win32') {
+    const roots = [programFiles, programFilesX86, appData].filter(Boolean)
+    for (const root of roots) {
+      // DSH NEXT — the 2026/next branch (what this plugin targets)
+      add(win32.join(root, 'DSH NEXT', 'dsh-desktop-next.exe'))
+      add(win32.join(root, 'dsh-next', 'dsh-desktop-next.exe'))
+      // Legacy DSH desktop
+      add(win32.join(root, 'DSH', 'dsh-desktop.exe'))
+      add(win32.join(root, 'DeepSeek Harness', 'dsh-desktop.exe'))
+    }
+  } else if (platform === 'darwin') {
+    add(posix.join('/Applications', 'DSH NEXT.app', 'Contents', 'MacOS', 'dsh-desktop-next'))
+    add(posix.join('/Applications', 'dsh-next.app', 'Contents', 'MacOS', 'dsh-desktop-next'))
+    add(posix.join('/Applications', 'DSH.app', 'Contents', 'MacOS', 'dsh-desktop'))
+    add(posix.join('/Applications', 'DeepSeek Harness.app', 'Contents', 'MacOS', 'dsh-desktop'))
+    add(posix.join(home, 'Applications', 'DSH NEXT.app', 'Contents', 'MacOS', 'dsh-desktop-next'))
+  } else {
+    // Linux. Installed by AppImage, deb/rpm, or tarball under /opt.
+    add('/opt/DSH NEXT/dsh-desktop-next')
+    add('/opt/dsh-next/dsh-desktop-next')
+    add('/opt/DSH/dsh-desktop')
+    add('/opt/DeepSeek Harness/dsh-desktop')
+    add('/usr/bin/dsh-desktop-next')
+    add('/usr/bin/dsh-desktop')
+    add('/usr/local/bin/dsh-desktop-next')
+    add('/usr/local/bin/dsh-desktop')
+    add(posix.join(home, '.local', 'share', 'DSH NEXT', 'dsh-desktop-next'))
+    add(posix.join(home, '.local', 'bin', 'dsh-desktop-next'))
+    // Flatpak DSH
+    add('/var/lib/flatpak/app/com.deepseek.dsh/current/active/export/bin/com.deepseek.dsh')
+  }
+
+  return out
+}
+
+/** Pick the first DSH host that actually exists on disk. */
+function dshHostLookup(): string | undefined {
+  for (const candidate of dshHostCandidates()) {
+    if (existsSync(candidate)) return candidate
+  }
+  return undefined
+}
+
 /** Look up a Chromium-based browser binary via `which` (POSIX) or PATH scan. */
 function whichBrowser(): string | undefined {
   if (process.platform === 'win32') return undefined
@@ -238,6 +318,11 @@ export function findBrowser(): string | undefined {
   // custom /opt/<name>/bin layouts, or distro-specific alternative wrappers).
   const byWhich = whichBrowser()
   if (byWhich !== undefined) return byWhich
+  // Last resort: the DSH shell itself is an Electron (Chromium) binary, so
+  // if nothing else is on PATH we can still use it to host the sign-in page.
+  // See dshHostCandidates() for every location we know how to find it.
+  const host = dshHostLookup()
+  if (host !== undefined) return host
   return registryBrowserLookup()
 }
 
