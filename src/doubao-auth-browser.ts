@@ -33,7 +33,7 @@ import { spawn, spawnSync, type ChildProcess } from 'node:child_process'
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { createServer } from 'node:net'
 import { homedir } from 'node:os'
-import { dirname, join, win32 } from 'node:path'
+import { dirname, join, win32, posix } from 'node:path'
 import { CORE_AUTH_COOKIE_NAMES, REQUIRED_COOKIE_NAMES } from './doubao-auth.ts'
 
 /** Domains whose cookies belong to Doubao (the passport jar spans several). */
@@ -83,31 +83,96 @@ interface CdpCookie {
   expires?: unknown
 }
 
-/** Candidate Chrome/Edge binary locations, covering both system and per-user installs. */
-export function browserCandidates(env: NodeJS.ProcessEnv = process.env): string[] {
-  const roots = [
-    env.LOCALAPPDATA,
-    env.ProgramFiles,
-    env['ProgramFiles(x86)'],
-    env.ProgramW6432,
-    'C:\\Program Files',
-    'C:\\Program Files (x86)',
-  ].filter((value): value is string => typeof value === 'string' && value.trim() !== '')
-  const suffixes = [
-    ['Google', 'Chrome', 'Application', 'chrome.exe'],
-    ['Microsoft', 'Edge', 'Application', 'msedge.exe'],
-  ] as const
+/**
+ * Candidate Chrome/Edge binary locations, covering both system and per-user installs.
+ *
+ * Windows: LOCALAPPDATA / ProgramFiles paths → chrome.exe / msedge.exe.
+ * Linux:   well-known system paths (deb/rpm/flatpak/snap installs) → executable binaries.
+ * macOS:   /Applications/*.app/Contents/MacOS/ and ~/Applications/ for per-user installs.
+ *
+ * Dispatch rule: if env carries any Windows-only variable (LOCALAPPDATA, ProgramFiles),
+ * we produce Windows paths regardless of platform — that keeps the injectable-env test
+ * contract intact. Otherwise we branch on `process.platform`.
+ */
+export function browserCandidates(env: NodeJS.ProcessEnv = process.env, platform: NodeJS.Platform = process.platform): string[] {
   const seen = new Set<string>()
   const out: string[] = []
-  for (const root of roots) {
-    for (const parts of suffixes) {
-      const candidate = win32.join(root, ...parts)
-      const key = candidate.toLowerCase()
-      if (seen.has(key)) continue
-      seen.add(key)
-      out.push(candidate)
-    }
+  const add = (candidate: string): void => {
+    const key = candidate.toLowerCase()
+    if (seen.has(key)) return
+    seen.add(key)
+    out.push(candidate)
   }
+
+  const looksLikeWindowsEnv = typeof env.LOCALAPPDATA === 'string'
+    || typeof env.ProgramFiles === 'string'
+    || typeof env['ProgramFiles(x86)'] === 'string'
+    || typeof env.ProgramW6432 === 'string'
+    || platform === 'win32'
+
+  if (looksLikeWindowsEnv) {
+    const roots = [
+      env.LOCALAPPDATA,
+      env.ProgramFiles,
+      env['ProgramFiles(x86)'],
+      env.ProgramW6432,
+      'C:\\Program Files',
+      'C:\\Program Files (x86)',
+    ].filter((value): value is string => typeof value === 'string' && value.trim() !== '')
+    const suffixes = [
+      ['Google', 'Chrome', 'Application', 'chrome.exe'],
+      ['Microsoft', 'Edge', 'Application', 'msedge.exe'],
+    ] as const
+    for (const root of roots) {
+      for (const parts of suffixes) {
+        add(win32.join(root, ...parts))
+      }
+    }
+  } else if (platform === 'darwin') {
+    const home = typeof env.HOME === 'string' ? env.HOME : homedir()
+    const systemApps = '/Applications'
+    const userApps = posix.join(home, 'Applications')
+    const edgeSuffix = ['Microsoft Edge.app', 'Contents', 'MacOS', 'Microsoft Edge']
+    const chromeSuffix = ['Google Chrome.app', 'Contents', 'MacOS', 'Google Chrome']
+    const arcSuffix = ['Arc.app', 'Contents', 'MacOS', 'Arc']
+    for (const root of [systemApps, userApps]) {
+      add(posix.join(root, ...chromeSuffix))
+      add(posix.join(root, ...edgeSuffix))
+      add(posix.join(root, ...arcSuffix))
+    }
+  } else {
+    // Linux and other Unix-like systems
+    const common = [
+      // Chrome / Chromium
+      '/usr/bin/google-chrome-stable',
+      '/usr/bin/google-chrome',
+      '/usr/bin/google-chrome-beta',
+      '/usr/bin/google-chrome-unstable',
+      '/usr/bin/chromium',
+      '/usr/bin/chromium-browser',
+      '/usr/bin/chromium-browser-stable',
+      // Edge
+      '/usr/bin/microsoft-edge-stable',
+      '/usr/bin/microsoft-edge',
+      '/usr/bin/microsoft-edge-beta',
+      '/usr/bin/microsoft-edge-dev',
+      '/usr/bin/msedge',
+      // Chromium-based other browsers
+      '/usr/bin/brave-browser-stable',
+      '/usr/bin/brave-browser',
+      '/usr/bin/opera',
+      '/usr/bin/vivaldi',
+      // Flatpak installations
+      '/var/lib/flatpak/app/com.google.Chrome/current/active/export/bin/com.google.Chrome',
+      '/var/lib/flatpak/app/com.microsoft.Edge/current/active/export/bin/com.microsoft.Edge',
+      '/var/lib/flatpak/app/org.chromium.Chromium/current/active/export/bin/org.chromium.Chromium',
+      // Snap installations
+      '/snap/bin/chromium',
+      '/snap/bin/google-chrome',
+    ]
+    for (const path of common) add(path)
+  }
+
   return out
 }
 
@@ -140,11 +205,39 @@ function registryBrowserLookup(): string | undefined {
   return undefined
 }
 
+/** Look up a Chromium-based browser binary via `which` (POSIX) or PATH scan. */
+function whichBrowser(): string | undefined {
+  if (process.platform === 'win32') return undefined
+  const candidates = [
+    'google-chrome-stable',
+    'google-chrome',
+    'chromium-browser',
+    'chromium',
+    'microsoft-edge-stable',
+    'microsoft-edge',
+    'msedge',
+    'brave-browser-stable',
+    'brave-browser',
+  ]
+  try {
+    const res = spawnSync('which', candidates, { encoding: 'utf8', timeout: 2000 })
+    if (res.status !== 0) return undefined
+    const firstLine = (res.stdout ?? '').split(/\r?\n/).find(line => line.trim() !== '')
+    if (firstLine !== undefined && existsSync(firstLine.trim())) return firstLine.trim()
+  } catch { /* which not available or failed */ }
+  return undefined
+}
+
 /** Find an installed Chromium binary, or undefined. */
 export function findBrowser(): string | undefined {
   for (const candidate of browserCandidates()) {
     if (existsSync(candidate)) return candidate
   }
+  // POSIX-only: PATH lookup for browsers installed via package managers
+  // that don't put binaries in the well-known paths above (e.g. AppImage,
+  // custom /opt/<name>/bin layouts, or distro-specific alternative wrappers).
+  const byWhich = whichBrowser()
+  if (byWhich !== undefined) return byWhich
   return registryBrowserLookup()
 }
 
@@ -326,9 +419,15 @@ function buildCookieHeader(pairs: Map<string, string>): string {
 function terminate(child: ChildProcess): void {
   if (child.pid === undefined) return
   try {
-    // Windows: `child.kill()` leaves the renderer/gpu children behind, which
-    // keeps the user-data-dir locked and the next login fails to start.
-    spawnSync('taskkill', ['/PID', String(child.pid), '/T', '/F'], { stdio: 'ignore' })
+    if (process.platform === 'win32') {
+      // Windows: `child.kill()` leaves the renderer/gpu children behind, which
+      // keeps the user-data-dir locked and the next login fails to start.
+      spawnSync('taskkill', ['/PID', String(child.pid), '/T', '/F'], { stdio: 'ignore' })
+    } else {
+      // POSIX: Chromium spawns many helper processes; killing the process group
+      // (negative pid) takes everything down including renderers, GPU and sandboxes.
+      try { process.kill(-child.pid, 'SIGKILL') } catch { /* group already reaped */ }
+    }
   } catch {
     try { child.kill() } catch { /* gone already */ }
   }
@@ -361,6 +460,9 @@ export async function browserLogin(options: BrowserLoginOptions = {}): Promise<B
   const port = await allocateDebugPort()
   let childExited = false
   let spawnError: Error | undefined
+  // POSIX: detached=true gives the browser its own process group so that
+  // process.kill(-pid) can terminate renderers/helpers without nuking us.
+  const posixDetach = process.platform !== 'win32'
   const child = spawn(exe, [
     `--remote-debugging-port=${String(port)}`,
     `--user-data-dir=${profile}`,
@@ -368,7 +470,7 @@ export async function browserLogin(options: BrowserLoginOptions = {}): Promise<B
     '--no-default-browser-check',
     '--disable-features=Translate',
     LOGIN_URL,
-  ], { stdio: 'ignore', detached: false })
+  ], { stdio: 'ignore', detached: posixDetach })
   child.once('exit', () => { childExited = true })
   child.once('error', (error) => { spawnError = error; childExited = true })
 
@@ -757,13 +859,14 @@ export async function captureBrowserFingerprint(
     if (exe === undefined) return { ok: false, reason: '没找到 Chrome 或 Edge。' }
     const profile = browserProfileDir()
     mkdirSync(profile, { recursive: true })
+    const posixDetach = process.platform !== 'win32'
     spawned = spawn(exe, [
       `--remote-debugging-port=${String(port)}`,
       `--user-data-dir=${profile}`,
       '--no-first-run',
       '--no-default-browser-check',
       LOGIN_URL,
-    ], { stdio: 'ignore', detached: false })
+    ], { stdio: 'ignore', detached: posixDetach })
     say('已打开官方页面，正在读取它自己的请求身份…')
     wsUrl = await waitForChatTarget(port, Math.min(deadline, Date.now() + 20_000))
   } else {
