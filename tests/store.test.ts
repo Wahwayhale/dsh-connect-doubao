@@ -98,7 +98,7 @@ describe('writeStoredSetting', () => {
 describe('withStoredSettings', () => {
   it('falls back to the Loader config when no file exists', () => {
     const merged = withStoredSettings({ enabledModelIds: ['0'], toolEmulation: true }, file)
-    expect(merged).toEqual({ enabledModelIds: ['0'], toolEmulation: true, profileDir: '' })
+    expect(merged).toEqual({ enabledModelIds: ['0'], toolEmulation: true, profileDir: '', autoCheckin: false })
   })
 
   it('lets the file win over the Loader config', () => {
@@ -108,6 +108,24 @@ describe('withStoredSettings', () => {
     const merged = withStoredSettings({ enabledModelIds: ['0'], toolEmulation: true }, file)
     expect(merged.toolEmulation).toBe(false)
     expect(merged.enabledModelIds).toEqual(['0'])
+  })
+
+  it('defaults automatic sign-in to OFF', () => {
+    // Signing in spends the day's reward on a schedule nobody asked for, so the
+    // absent case must read as off rather than as "not configured yet".
+    const merged = withStoredSettings({}, file)
+    expect(merged.autoCheckin).toBe(false)
+  })
+
+  it('persists the automatic sign-in switch', () => {
+    writeStoredSetting('autoCheckin', true, file)
+    expect(readStoredSettings(file)).toEqual({ autoCheckin: true })
+    // A stored value beats the Loader's default.
+    expect(withStoredSettings({ autoCheckin: false }, file).autoCheckin).toBe(true)
+  })
+
+  it('rejects a non-boolean automatic sign-in value', () => {
+    expect(() => { writeStoredSetting('autoCheckin', 'yes', file) }).toThrow(/invalid value/)
   })
 
   it('stores and returns the manual profile directory', () => {
@@ -143,6 +161,7 @@ describe('withStoredSettings', () => {
       enabledModelIds: [],
       toolEmulation: true,
       profileDir: '',
+      autoCheckin: false,
     })
   })
 })

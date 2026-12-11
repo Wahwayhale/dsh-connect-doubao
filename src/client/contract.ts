@@ -213,6 +213,14 @@ export const DOUBAO_CATALOG_PATH = '/plugins/dsh-connect-doubao/catalog'
  */
 export const DOUBAO_SAVE_PATH = '/plugins/dsh-connect-doubao/__save'
 
+/** Settings field holding the automatic sign-in switch. */
+export const DOUBAO_AUTO_CHECKIN_FIELD = 'autoCheckin'
+
+/** Read the automatic sign-in switch out of a settings snapshot; default false. */
+export function autoCheckinOf(config: unknown): boolean {
+  return (config as { autoCheckin?: unknown } | undefined)?.autoCheckin === true
+}
+
 /** Settings field holding the ticked entry ids. */
 export const DOUBAO_ENABLED_MODELS_FIELD = 'enabledModelIds'
 
@@ -362,6 +370,54 @@ export interface DoubaoStatsView {
   byModel: DoubaoModelStatsView[]
   sessions: DoubaoSessionStatsEntryView[]
   lastTurn: DoubaoLastTurnStatsView | null
+}
+
+/* ------------------------------------------------------------------ *
+ * Daily sign-in
+ * ------------------------------------------------------------------ */
+
+/** Host route serving the daily sign-in state and performing the sign-in. */
+export const DOUBAO_CHECKIN_PATH = '/plugins/dsh-connect-doubao/checkin'
+
+/**
+ * Today's sign-in state.
+ *
+ * `unknown` is distinct from `unsigned` on purpose: the detail read can fail
+ * while the session is healthy, and telling the user "not signed in" there
+ * would send them to press a button that cannot fix it.
+ */
+export type DoubaoCheckinState = 'signed' | 'unsigned' | 'unknown'
+
+export interface DoubaoCheckinView {
+  ok: boolean
+  state: DoubaoCheckinState
+  /** Beijing-time date the state refers to, `YYYY-MM-DD`. */
+  date: string | null
+  continuousDays: number | null
+  totalDays: number | null
+  /** Points granted by today's sign-in, when the server reports it. */
+  rewardAmount: number | null
+  /** Rewards waiting to be claimed (not claimed by this card). */
+  claimableCount: number
+  /** Total points earned in the campaign so far. */
+  totalEarned: number | null
+  /** Coarse failure class; null on success. Never a raw upstream string. */
+  reason: string | null
+  detail: string | null
+}
+
+/** What `POST {"action":"signin"}` answers. */
+export interface DoubaoSignedInView {
+  ok: boolean
+  /** True when today's sign-in was already recorded — nothing new was granted. */
+  alreadySigned: boolean
+  rewardAmount: number
+  continuousDays: number | null
+  date: string | null
+  reason: string | null
+  detail: string | null
+  /** Fresh state after the write; absent when the re-read failed. */
+  view?: DoubaoCheckinView
 }
 
 /** Format large token totals compactly for the card UI. */

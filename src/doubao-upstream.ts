@@ -19,6 +19,7 @@
  * line, so a generic `data:`-only SSE parser silently drops everything.
  */
 import { randomUUID } from 'node:crypto'
+import { readInstalledClientIdentity } from './doubao-client-identity.ts'
 import { appendFileSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { appendFile, mkdir, writeFile } from 'node:fs/promises'
 import { hostname, homedir, tmpdir } from 'node:os'
@@ -67,16 +68,20 @@ export const TOOL_LOCAL_COMPLETE_ENDPOINT =
 export const ACTION_BAR_BRIEF_LIST_ENDPOINT =
   'https://www.doubao.com/alice/slot/action_bar_v3/brief_list'
 
+/** The installed client's identity, read from disk at runtime. */
+const installedClient = readInstalledClientIdentity()
+
 /**
- * Client version strings. These are the desktop app build this was last
- * verified against (M9), and they MOVE with every Doubao release — a newer app
+ * Client version strings. These MOVE with every Doubao release — a newer app
  * sends different values here and a very old one will eventually stop being
- * accepted. Re-check them whenever Doubao auto-updates; the risk-control layer
- * compares them against the session it sees.
+ * accepted; the risk-control layer compares them against the session it sees.
+ * They are read from the INSTALLED client at runtime, so an auto-update is
+ * picked up without rebuilding. The literals are only the fallback for a
+ * machine without the client installed.
  */
-export const DOUBAO_VERSION = '2.31.4'
-export const RUNTIME_VERSION = '3.39.0'
-const CHROMIUM_VERSION = '147.0.7727.149'
+export const DOUBAO_VERSION = installedClient.pcVersion || '2.31.4'
+export const RUNTIME_VERSION = installedClient.runtimeVersion || '3.39.0'
+const CHROMIUM_VERSION = installedClient.chromiumVersion || '147.0.7727.149'
 
 /**
  * Frozen, non-secret client identity.
@@ -90,10 +95,15 @@ export const CLIENT_PARAMS = {
   real_aid: '582478',
   version_code: '20800',
   pc_version: DOUBAO_VERSION,
-  device_id: '2697515174213273',
-  tea_uuid: '2697515174213273',
+  // The device id belongs to the installed client; the frozen literal was a
+  // different install's id and reads as a foreign device to risk control.
+  device_id: installedClient.deviceId || '2697515174213273',
+  tea_uuid: installedClient.deviceId || '2697515174213273',
+  // The web_id belongs to THIS identity (aid 582478, desktop platform).
+  // It cannot be derived offline — it only appears in the client's own
+  // traffic — so it stays as captured until a fresh capture replaces it.
   web_id: '7677868049198630415',
-  fp: 'verify_2697515174213273',
+  fp: `verify_${installedClient.deviceId || '2697515174213273'}`,
   chromium_version: CHROMIUM_VERSION,
   runtime_version: RUNTIME_VERSION,
   channel: 'win',
@@ -130,7 +140,7 @@ let cachedBrowserFingerprint: DoubaoBrowserFingerprint | null | undefined
 /** Warn at most once per process about a missing web identity. */
 let warnedMissingFingerprint = false
 
-function browserFingerprint(): DoubaoBrowserFingerprint | null {
+export function browserFingerprint(): DoubaoBrowserFingerprint | null {
   if (cachedBrowserFingerprint !== undefined) return cachedBrowserFingerprint
   try {
     const path = join(homedir(), '.dsh', 'doubao-browser-fingerprint.json')
@@ -537,6 +547,26 @@ export function buildGeneralTaskParam(
  * Deliberately ONLY the prefix: appending extra instructions makes Doubao read
  * them as part of the subject and drop the picture entirely (measured).
  */
+/**
+ * The Seedream model name to put in `chat_ability.ability_param.model`.
+ *
+ * The overlay written by `doubao_imagemodels.py --sync` names the version the
+ * server currently offers, so a new Seedream release needs no code change.
+ * Falls back to the last version verified against the app.
+ */
+export function imageAbilityModel(): string {
+  try {
+    const raw = readFileSync(join(homedir(), '.dsh', 'dsh-connect-doubao', 'image-models.json'), 'utf8')
+    const parsed = JSON.parse(raw) as { model_name?: unknown; label?: unknown }
+    if (typeof parsed.model_name === 'string' && parsed.model_name.trim() !== '') {
+      return parsed.model_name.trim()
+    }
+  } catch {
+    // No overlay: fall through to the known-good name.
+  }
+  return 'Seedream 5.5'
+}
+
 export function withImagePrefix(prompt: string, options: ChatRequestOptions = {}): string {
   const isImageTurn = options.skill === 'imageGen' || options.modelKey === DOUBAO_IMAGE_MODEL_ID
   if (!isImageTurn) return prompt
@@ -713,6 +743,34 @@ export function buildChatBody(prompt: string, options: ChatRequestOptions = {}) 
         reasoning_effort: String(level.level),
         provider_id: '',
       },
+      // The image capability the APP actually sends.
+      //
+      // `ext.input_skill` is no longer enough: measured 2026-12-11 the server
+      // answered 「我目前不能直接生成图片」 for a skill_type:3 turn while the app
+      // itself still drew. The app's own request carries `option.chat_ability`
+      // naming the Seedream model and `reply_message_format: "生成图片：%s"` —
+      // that pair is what routes the turn into the image pipeline. The app sends
+      // NO input_skill for image turns; sending both is 710020202.
+      ...(options.skill === 'imageGen' || options.modelKey === DOUBAO_IMAGE_MODEL_ID
+        ? {
+            chat_ability: {
+              ability_type: 3,
+              ability_param: JSON.stringify({
+                ability_param: {
+                  model: imageAbilityModel(),
+                  ratio: 'auto',
+                  input_box_content: {
+                    // The raw prompt: the 「生成图片：」 form is what the app puts on
+                    // the SENT text, while this field carries the user's own words.
+                    user_input_content: prompt.replace(/^\s*生成图片：/, ''),
+                    reply_message_format: '生成图片：%s',
+                  },
+                },
+                ability_type: 1,
+              }),
+            },
+          }
+        : {}),
     },
     client_meta: {
       local_conversation_id: `local_${randomUUID()}`,
@@ -742,10 +800,17 @@ export function buildChatBody(prompt: string, options: ChatRequestOptions = {}) 
       // reply into a creation block with generated images. A JSON STRING — the
       // client stringifies it the same way, and a nested object is a shape the
       // server never sees from the app.
+      //
+      // NOT for an image turn: measured 2026-12-11, the app's own image request
+      // carries NO `input_skill` at all — only `chat_ability`. Sending both makes
+      // the server reject the turn with 710020202 `common invalid param`.
       ...(() => {
         const encoded = inputSkillOf(options.skill)
-        return encoded === undefined ? {} : { input_skill: encoded }
+        if (encoded === undefined) return {}
+        if (options.skill === 'imageGen') return {}
+        return { input_skill: encoded }
       })(),
+      // The image capability belongs to `option`, not `ext` — see chatAbilityOf().
     },
   }
 }

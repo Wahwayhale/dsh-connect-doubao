@@ -58,6 +58,15 @@ export interface DoubaoSettings {
    * `Default\Network\Cookies`) before it is stored.
    */
   profileDir: string
+  /**
+   * Run the daily sign-in automatically from the HOST process.
+   *
+   * Off by default: signing in spends the account's daily reward on a schedule
+   * the user did not ask for, and a surprise grant is worse than a missed one.
+   * The timer lives here rather than in the browser so a closed card does not
+   * stop it — see `registerAutoCheckin`.
+   */
+  autoCheckin: boolean
 }
 
 /** The settings field holding the tool-emulation switch. */
@@ -65,6 +74,14 @@ export const TOOL_EMULATION_FIELD = 'toolEmulation'
 
 /** The settings field holding a manually chosen profile directory. */
 export const PROFILE_DIR_FIELD = 'profileDir'
+
+/** The settings field holding the automatic daily sign-in switch. */
+export const AUTO_CHECKIN_FIELD = 'autoCheckin'
+
+/** Read the automatic sign-in switch out of a config snapshot; default false. */
+export function autoCheckinOf(config: unknown): boolean {
+  return (config as { autoCheckin?: unknown } | undefined)?.autoCheckin === true
+}
 
 /** Read the chosen profile directory, or `undefined` when it is not set. */
 export function profileDirOf(config: unknown): string | undefined {
@@ -126,6 +143,8 @@ export const Config: z<DoubaoSettings> = z.object({
     .description('Catalog ids enabled in the DSH model picker. Doubao routes upstream by content, so this selects which entries are offered, never which model answers. Empty means "not yet configured" and serves the whole catalog.'),
   toolEmulation: asVolatile(z.boolean().default(true))
     .description('使用提示词模拟工具调用（OpenAI tools → doubao-tool 围栏 → tool_calls），让豆包及客户端接入的第三方模型能驱动 Harness 的本地工具。默认开启。'),
+  autoCheckin: asVolatile(z.boolean().default(false))
+    .description('每天自动签到并领取奖励（北京时间 09:00 后，每小时重试一次，最多 3 次）。签到本身是幂等的，重复调用不会重复发奖。默认关闭。'),
   profileDir: asVolatile(z.string().default(''))
     .description('豆包客户端 User Data 目录。留空表示自动探测（%LOCALAPPDATA%、%APPDATA%、运行中客户端的 --user-data-dir、全盘扫描）。只有当豆包把数据放在自动探测找不到的位置时才需要填。'),
 })
