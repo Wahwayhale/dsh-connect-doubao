@@ -67,7 +67,11 @@ describe('direct-Node request controls', () => {
   it('opens a persistent circuit after 710022004 and blocks the next upstream call', async () => {
     process.env.DSH_DOUBAO_RISK_COOLDOWN_MS = '10000'
     const fetchMock = vi.fn(async () => new Response(
-      frame('STREAM_ERROR', { error_code: 710022004, error_msg: 'rate limit' }),
+      frame('STREAM_ERROR', {
+        error_code: 710022004,
+        error_msg: 'rate limit',
+        extra: { decision: { from: 'shark_admin', type: 'verify', subtype: 'slide' } },
+      }),
       { status: 200 },
     ))
     vi.stubGlobal('fetch', fetchMock)

@@ -29,7 +29,10 @@ import {
   DOUBAO_QUOTA_PATH,
   DOUBAO_SAVE_PATH,
   DOUBAO_AUTH_PATH,
+  DOUBAO_AUTO_CHECKIN_FIELD,
+  DOUBAO_CHECKIN_PATH,
   DOUBAO_STATS_PATH,
+  autoCheckinOf,
   classifyQuotaView,
   clampPercent,
   enabledModelIdsOf,
@@ -43,8 +46,10 @@ import type {
   DoubaoAuthView,
   DoubaoCatalogView,
   DoubaoModelEntry,
+  DoubaoCheckinView,
   DoubaoQuotaView,
   DoubaoStatsView,
+  DoubaoSignedInView,
 } from './contract.ts'
 import type { DoubaoCardKey, Translate } from './locales.ts'
 import { DOUBAO_CARD_CSS } from './styles.ts'
@@ -152,6 +157,47 @@ async function refreshQuota(signal?: AbortSignal): Promise<DoubaoQuotaView> {
     headers: { accept: 'application/json', ...WRITE_HEADERS },
   })
   return readQuotaResponse(response)
+}
+
+/**
+ * Read today's sign-in state. Never throws — a failed read renders as
+ * `unknown`, which is what the card shows instead of a wrong "not signed in".
+ */
+async function fetchCheckin(signal?: AbortSignal): Promise<DoubaoCheckinView | undefined> {
+  try {
+    const response = await fetch(DOUBAO_CHECKIN_PATH, {
+      method: 'GET',
+      credentials: 'same-origin',
+      ...(signal === undefined ? {} : { signal }),
+      headers: { accept: 'application/json' },
+    })
+    if (!response.ok) return undefined
+    return (await response.json()) as DoubaoCheckinView
+  } catch {
+    return undefined
+  }
+}
+
+/**
+ * Sign in for today.
+ *
+ * The host route demands the write header, so a cross-site page cannot trigger
+ * it. Idempotent upstream: pressing twice grants nothing extra.
+ */
+async function postSignin(): Promise<DoubaoSignedInView> {
+  const response = await fetch(DOUBAO_CHECKIN_PATH, {
+    method: 'POST',
+    credentials: 'same-origin',
+    headers: { 'Content-Type': 'application/json', accept: 'application/json', ...WRITE_HEADERS },
+    body: JSON.stringify({ action: 'signin' }),
+  })
+  if (!response.ok) {
+    return {
+      ok: false, alreadySigned: false, rewardAmount: 0, continuousDays: null,
+      date: null, reason: 'network_error', detail: null,
+    }
+  }
+  return (await response.json()) as DoubaoSignedInView
 }
 
 /**
@@ -339,6 +385,9 @@ export function DoubaoQuotaCard(props: DoubaoCardProps): ReactElement {
   /** Only set once the settings write has been read back and confirmed. */
   const [saved, setSaved] = useState(false)
   const [saveError, setSaveError] = useState<string | null>(null)
+  const [checkin, setCheckin] = useState<DoubaoCheckinView | undefined>(undefined)
+  const [checkinBusy, setCheckinBusy] = useState(false)
+  const [checkinNotice, setCheckinNotice] = useState<string | null>(null)
 
   /**
    * The settings snapshot, used ONLY as a fallback.
@@ -490,6 +539,39 @@ export function DoubaoQuotaCard(props: DoubaoCardProps): ReactElement {
       setStatsBusy(false)
     }
   }, [])
+
+  // ---- daily sign-in ---------------------------------------------------
+  const loadCheckin = useCallback(async (): Promise<void> => {
+    const next = await fetchCheckin()
+    if (next !== undefined) setCheckin(next)
+  }, [])
+
+  const onSignin = useCallback(async (): Promise<void> => {
+    setCheckinBusy(true)
+    setCheckinNotice(null)
+    try {
+      const outcome = await postSignin()
+      if (!outcome.ok) {
+        setCheckinNotice(t('checkin.failed', {
+          reason: t(`checkin.reason.${outcome.reason ?? 'upstream_error'}` as DoubaoCardKey),
+        }))
+      } else if (outcome.alreadySigned) {
+        setCheckinNotice(t('checkin.already'))
+      } else {
+        setCheckinNotice(t('checkin.success', { amount: outcome.rewardAmount }))
+      }
+      // The write answers with a fresh view; fall back to a re-read so the
+      // numbers on screen always follow the sign-in that just happened.
+      if (outcome.view !== undefined) setCheckin(outcome.view)
+      else await loadCheckin()
+    } catch {
+      setCheckinNotice(t('checkin.reason.network_error'))
+    } finally {
+      setCheckinBusy(false)
+    }
+  }, [loadCheckin, t])
+
+  useEffect(() => { void loadCheckin() }, [loadCheckin])
 
   const onResetStats = useCallback(async (): Promise<void> => {
     setStatsBusy(true)
@@ -665,6 +747,24 @@ export function DoubaoQuotaCard(props: DoubaoCardProps): ReactElement {
    * while the value never lands (see `onSave`), and silently failing to turn OFF
    * a capability that lets a model touch files is the worse error.
    */
+  // ---- automatic sign-in switch ----------------------------------------
+  const autoOn = autoCheckinOf(configured)
+  const [autoError, setAutoError] = useState<string | null>(null)
+  const onToggleAuto = useCallback(async (next: boolean): Promise<void> => {
+    setAutoError(null)
+    try {
+      // The endpoint returns the state AFTER the write, so this is a read-back
+      // rather than a claim: a switch that silently failed to save is worse
+      // than one that reports the failure.
+      const committed = autoCheckinOf(await persistField(DOUBAO_AUTO_CHECKIN_FIELD, next))
+      if (committed !== next) {
+        setAutoError(t('models.saveFailed', { reason: '已写入磁盘，但回读的值与提交的不一致' }))
+      }
+    } catch (error: unknown) {
+      setAutoError(t('models.saveFailed', { reason: (error as Error)?.message ?? 'unknown error' }))
+    }
+  }, [persistField, t])
+
   const toolsOn = toolEmulationOf(configured)
   const [toolsError, setToolsError] = useState<string | null>(null)
   const onToggleTools = useCallback(async (next: boolean): Promise<void> => {
@@ -959,6 +1059,75 @@ export function DoubaoQuotaCard(props: DoubaoCardProps): ReactElement {
         </div>
       </div>
 
+
+      {/* ---- daily sign-in -------------------------------------- */}
+      <div className="dbq-section">
+        <div className="dbq-section-title">
+          <span>{t('checkin.title')}</span>
+          <span className="dbq-count">
+            {checkin === undefined
+              ? '—'
+              : checkin.state === 'signed'
+                ? t('checkin.signed')
+                : checkin.state === 'unsigned'
+                  ? t('checkin.unsigned')
+                  : t('checkin.unknown')}
+          </span>
+        </div>
+        {checkin !== undefined && (
+          <div className="dbq-row">
+            <div className="dbq-row-head">
+              <span className="dbq-label">
+                {checkin.continuousDays !== null
+                  ? t('checkin.continuous', { days: checkin.continuousDays })
+                  : t('checkin.unknown')}
+              </span>
+              <span className="dbq-figure">
+                {checkin.totalEarned !== null ? t('checkin.earned', { amount: checkin.totalEarned }) : ''}
+              </span>
+            </div>
+            {checkin.claimableCount > 0 && (
+              <div className="dbq-row-foot">
+                <span className="dbq-note">
+                  {t('checkin.claimable', { count: checkin.claimableCount })}
+                </span>
+              </div>
+            )}
+          </div>
+        )}
+        {checkinNotice !== null && (
+          <div className="dbq-note">{checkinNotice}</div>
+        )}
+        <div className="dbq-actions">
+          <button
+            type="button"
+            className="dbq-btn"
+            onClick={() => void onSignin()}
+            disabled={checkinBusy || checkin?.state === 'signed'}
+          >
+            {checkinBusy ? t('checkin.signing') : t('checkin.button')}
+          </button>
+          <span className="dbq-note">
+            {checkin?.state === 'signed' && checkin.continuousDays !== null
+              ? t('checkin.continuous', { days: checkin.continuousDays })
+              : t('quota.autoNote')}
+          </span>
+        </div>
+
+        <label className="dbq-model">
+          <input
+            type="checkbox"
+            checked={autoOn}
+            disabled={!canWrite}
+            onChange={event => void onToggleAuto(event.currentTarget.checked)}
+          />
+          <span className="dbq-model-main">
+            <span className="dbq-model-name"><span>{t('checkin.auto.toggle')}</span></span>
+          </span>
+        </label>
+        <div className="dbq-note">{autoOn ? t('checkin.auto.note') : t('checkin.auto.offNote')}</div>
+        {autoError !== null && <span className="dbq-error">{autoError}</span>}
+      </div>
       {/* ---- account status ---- */}
       <div className="dbq-section">
         <div className="dbq-section-title"><span>{t('account.title')}</span></div>

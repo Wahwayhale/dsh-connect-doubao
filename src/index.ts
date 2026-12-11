@@ -24,6 +24,8 @@ import {
   registerDoubaoSaveRoute,
   registerDoubaoAuthRoute,
   registerDoubaoStatsRoute,
+  registerDoubaoCheckinRoute,
+  DOUBAO_CHECKIN_PATH,
 } from './doubao-status.ts'
 import { DoubaoStatsTracker } from './doubao-stats.ts'
 import { setProfileOverride } from './doubao-profile.ts'
@@ -37,7 +39,8 @@ import {
   discoverDoubaoModels,
   enabledModelsOf,
 } from './doubao-catalog.ts'
-import { ENABLED_MODEL_IDS_FIELD, effectiveIds, profileDirOf, toolEmulationOf } from './doubao-config.ts'
+import { ENABLED_MODEL_IDS_FIELD, autoCheckinOf, effectiveIds, profileDirOf, toolEmulationOf } from './doubao-config.ts'
+import { registerAutoCheckin } from './doubao-auto-checkin.ts'
 import { writeStoredSetting, readStoredSettings, withStoredSettings } from './doubao-store.ts'
 import { liveModels, invalidateDiscovery, discoverAllCachedModels, refreshDiscovery } from './doubao-discovery.ts'
 import type { DoubaoSettings } from './doubao-config.ts'
@@ -108,6 +111,8 @@ export {
 } from './doubao-shim.ts'
 export * from './doubao-tools.ts'
 export * from './doubao-tokens.ts'
+export { registerAutoCheckin, MAX_ATTEMPTS, START_HOUR } from './doubao-auto-checkin.ts'
+export { AUTO_CHECKIN_FIELD, autoCheckinOf } from './doubao-config.ts'
 export * from './doubao-stats.ts'
 export {
   doubaoQuotaView,
@@ -116,11 +121,13 @@ export {
   registerDoubaoSaveRoute,
   registerDoubaoAuthRoute,
   registerDoubaoStatsRoute,
+  registerDoubaoCheckinRoute,
   DOUBAO_QUOTA_PATH,
   DOUBAO_CATALOG_PATH,
   DOUBAO_SAVE_PATH,
   DOUBAO_AUTH_PATH,
   DOUBAO_STATS_PATH,
+  DOUBAO_CHECKIN_PATH,
 } from './doubao-status.ts'
 // `Config` is re-exported (not redefined) from './doubao-config.ts' above: the
 // Loader needs it as a real schemastery schema on this entry module.
@@ -219,7 +226,7 @@ export function settingsNamespaceOf(ctx: unknown): string {
  * releases the shim's port, the adapter, the directory entry, the discovery
  * callback and the HTTP routes — nothing outlives the plugin.
  */
-export function apply(ctx: DoubaoPluginContext, config: DoubaoSettings = { enabledModelIds: [], toolEmulation: true, profileDir: '' }): void {
+export function apply(ctx: DoubaoPluginContext, config: DoubaoSettings = { enabledModelIds: [], toolEmulation: true, profileDir: '', autoCheckin: false }): void {
   let shim: ReturnType<typeof createDoubaoShim> | undefined
   let adapterRelease: DoubaoAdapterRelease | undefined
   let directoryRelease: (() => void) | undefined
@@ -288,8 +295,21 @@ export function apply(ctx: DoubaoPluginContext, config: DoubaoSettings = { enabl
       },
     ])
 
+    // Automatic sign-in runs in the HOST, not the card: a closed settings tab
+    // must not stop a schedule the user turned on. The switch is read live, so
+    // flipping it in the card takes effect on the next tick without a restart.
+    const autoCheckin = registerAutoCheckin({
+      enabled: () => autoCheckinOf(current),
+      onSettled: (state) => {
+        ctx.logger.warn?.(
+          `dsh-connect-doubao: 自动签到 ${state.date} 结果=${state.outcome ?? 'none'} 尝试=${state.attempts}`,
+        )
+      },
+    })
+
     ctx.effect(() => () => {
       disposed = true
+      autoCheckin.dispose()
       adapterRelease?.()
       directoryRelease?.()
       discoveryRelease?.()
@@ -474,6 +494,8 @@ export function apply(ctx: DoubaoPluginContext, config: DoubaoSettings = { enabl
                 next.enabledModelIds = value.filter((id): id is string => typeof id === 'string')
               } else if (field === 'toolEmulation' && typeof value === 'boolean') {
                 next.toolEmulation = value
+              } else if (field === 'autoCheckin' && typeof value === 'boolean') {
+                next.autoCheckin = value
               }
               onSettingsChanged(next)
             },
@@ -490,12 +512,14 @@ export function apply(ctx: DoubaoPluginContext, config: DoubaoSettings = { enabl
           read: () => shim?.stats() ?? stats.snapshot(0),
           reset: () => { shim?.resetStats(); if (shim === undefined) stats.reset() },
         })
+        const disposeCheckin = registerDoubaoCheckinRoute(webCtx)
         ctx.effect(() => () => {
           disposeQuota()
           disposeCatalog()
           disposeSave()
           disposeAuth()
           disposeStats()
+          disposeCheckin()
         })
       } catch (error: unknown) {
         ctx.logger.error('dsh-connect-doubao: web route registration failed', error)

@@ -22,6 +22,8 @@ import {
 } from './doubao-auth.ts'
 import { browserLogin } from './doubao-auth-browser.ts'
 import { doubaoCatalogEntries, type DoubaoModelInfo } from './doubao-catalog.ts'
+import { DOUBAO_CHECKIN_PATH, doubaoCheckinView, doubaoSignin } from './doubao-checkin.ts'
+export { DOUBAO_CHECKIN_PATH } from './doubao-checkin.ts'
 import { invalidateDiscovery } from './doubao-discovery.ts'
 import { invalidateRenewals } from './doubao-upstream.ts'
 import type { DoubaoCatalogEntry } from './doubao-catalog.ts'
@@ -299,7 +301,7 @@ export interface SettingsLike {
  * with the client-cookie path, and a field with no writer only invites a
  * half-applied change: it would land on disk but reach nothing until a restart.
  */
-const WRITABLE_FIELDS = new Set(['enabledModelIds', 'toolEmulation'])
+const WRITABLE_FIELDS = new Set(['enabledModelIds', 'toolEmulation', 'autoCheckin'])
 
 /** Read and parse a JSON request body, bounded. */
 async function readJsonBody(req: IncomingMessage): Promise<unknown> {
@@ -687,3 +689,61 @@ export function registerDoubaoStatsRoute(
     },
   })
 }
+/**
+ * Register the daily sign-in route.
+ *
+ * GET reads today's state; POST `{"action":"signin"}` performs the sign-in.
+ * A write needs the same `WRITE_HEADER` every other write route demands, so a
+ * cross-site page cannot trigger it.
+ *
+ * Signing in is idempotent upstream: a second press returns
+ * `alreadySigned: true` and grants nothing, so the card does not have to
+ * disable the button to stay safe.
+ */
+export function registerDoubaoCheckinRoute(
+  ctx: { webServer: WebServerLike },
+): () => void {
+  return ctx.webServer.register({
+    kind: 'exact',
+    path: DOUBAO_CHECKIN_PATH,
+    handler: async (req, res) => {
+      if (req.method !== 'GET' && req.method !== 'POST') {
+        json(res, 405, { error: 'method not allowed' })
+        return
+      }
+      if (!guard(req, res, { write: req.method === 'POST' })) return
+
+      if (req.method === 'GET') {
+        try {
+          json(res, 200, await doubaoCheckinView({ force: true }))
+        } catch (error: unknown) {
+          json(res, 500, { ok: false, error: safeMessage(error) })
+        }
+        return
+      }
+
+      let body: unknown
+      try {
+        body = await readJsonBody(req)
+      } catch (error: unknown) {
+        json(res, 400, { error: safeMessage(error) })
+        return
+      }
+      const payload = (body ?? {}) as { action?: unknown }
+      if (payload.action !== 'signin') {
+        json(res, 400, { error: 'action must be "signin"' })
+        return
+      }
+      try {
+        const result = await doubaoSignin()
+        // The card renders the fresh state next to the outcome, so one round
+        // trip is enough: the view is re-read after the write.
+        const view = await doubaoCheckinView({ force: true }).catch(() => undefined)
+        json(res, 200, { ...result, view })
+      } catch (error: unknown) {
+        json(res, 500, { ok: false, error: safeMessage(error) })
+      }
+    },
+  })
+}
+

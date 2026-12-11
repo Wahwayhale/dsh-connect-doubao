@@ -19,6 +19,7 @@
  * line, so a generic `data:`-only SSE parser silently drops everything.
  */
 import { randomUUID } from 'node:crypto'
+import { readInstalledClientIdentity } from './doubao-client-identity.ts'
 import { appendFileSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { appendFile, mkdir, writeFile } from 'node:fs/promises'
 import { hostname, homedir, tmpdir } from 'node:os'
@@ -67,16 +68,20 @@ export const TOOL_LOCAL_COMPLETE_ENDPOINT =
 export const ACTION_BAR_BRIEF_LIST_ENDPOINT =
   'https://www.doubao.com/alice/slot/action_bar_v3/brief_list'
 
+/** The installed client's identity, read from disk at runtime. */
+const installedClient = readInstalledClientIdentity()
+
 /**
- * Client version strings. These are the desktop app build this was last
- * verified against (M9), and they MOVE with every Doubao release — a newer app
+ * Client version strings. These MOVE with every Doubao release — a newer app
  * sends different values here and a very old one will eventually stop being
- * accepted. Re-check them whenever Doubao auto-updates; the risk-control layer
- * compares them against the session it sees.
+ * accepted; the risk-control layer compares them against the session it sees.
+ * They are read from the INSTALLED client at runtime, so an auto-update is
+ * picked up without rebuilding. The literals are only the fallback for a
+ * machine without the client installed.
  */
-export const DOUBAO_VERSION = '2.31.4'
-export const RUNTIME_VERSION = '3.39.0'
-const CHROMIUM_VERSION = '147.0.7727.149'
+export const DOUBAO_VERSION = installedClient.pcVersion || '2.31.4'
+export const RUNTIME_VERSION = installedClient.runtimeVersion || '3.39.0'
+const CHROMIUM_VERSION = installedClient.chromiumVersion || '147.0.7727.149'
 
 /**
  * Frozen, non-secret client identity.
@@ -90,10 +95,15 @@ export const CLIENT_PARAMS = {
   real_aid: '582478',
   version_code: '20800',
   pc_version: DOUBAO_VERSION,
-  device_id: '2697515174213273',
-  tea_uuid: '2697515174213273',
+  // The device id belongs to the installed client; the frozen literal was a
+  // different install's id and reads as a foreign device to risk control.
+  device_id: installedClient.deviceId || '2697515174213273',
+  tea_uuid: installedClient.deviceId || '2697515174213273',
+  // The web_id belongs to THIS identity (aid 582478, desktop platform).
+  // It cannot be derived offline — it only appears in the client's own
+  // traffic — so it stays as captured until a fresh capture replaces it.
   web_id: '7677868049198630415',
-  fp: 'verify_2697515174213273',
+  fp: `verify_${installedClient.deviceId || '2697515174213273'}`,
   chromium_version: CHROMIUM_VERSION,
   runtime_version: RUNTIME_VERSION,
   channel: 'win',
@@ -130,7 +140,7 @@ let cachedBrowserFingerprint: DoubaoBrowserFingerprint | null | undefined
 /** Warn at most once per process about a missing web identity. */
 let warnedMissingFingerprint = false
 
-function browserFingerprint(): DoubaoBrowserFingerprint | null {
+export function browserFingerprint(): DoubaoBrowserFingerprint | null {
   if (cachedBrowserFingerprint !== undefined) return cachedBrowserFingerprint
   try {
     const path = join(homedir(), '.dsh', 'doubao-browser-fingerprint.json')
@@ -436,21 +446,27 @@ export function taskWorkspaceOf(options: ChatRequestOptions): string {
  * Build `ext.general_task_param` — the field that makes a turn a 工作任务.
  *
  * Transcribed field-for-field from a real 「工作任务 · 本地电脑」 request the
- * desktop client sent on 2026-09-15 (recovered from the app's own IndexedDB
- * message store), then reduced to what is portable:
+ * desktop client sent (capture `41476.2024`, and the 2026-09-15 IndexedDB
+ * sample it was cross-checked against):
  *
+ *   action                   0 on a fresh submission
  *   thread_local_message_id  the local message id being submitted
  *   client_option            the workspace and the sandbox/authorisation policy
  *   runtime_type             2 — Local_PC; the cloud VM would be 1
  *   agent_task_param         the same facts again, device-side
- *   agent_task_param_change  all false: nothing is being switched mid-thread
+ *   server_do_compare        true — the server cross-checks that identity
  *
  * Paths are computed from THIS machine rather than copied, because the cloud
  * plans against them: a workspace that does not exist here would make the task
- * fail inside the runtime instead of at submit time. `local_device_id` and
- * `local_app_id` reuse the frozen client identity already in {@link CLIENT_PARAMS}
- * — the captured request carries the same two values, so they are the same
- * install identity and not per-request state.
+ * fail inside the runtime instead of at submit time.
+ *
+ * `local_device_id` / `local_app_id` come from {@link CLIENT_PARAMS}, NOT from
+ * the captured browser fingerprint. The two are different identities on
+ * purpose: the fingerprint is the WEB install that owns the session cookies,
+ * while these two are the DESKTOP install the task runtime lives in. The real
+ * client sends `2697515174213273` / `582478` here even though its own query
+ * carries the web ids, so overriding them with the fingerprint values is what
+ * makes `server_do_compare` fail.
  */
 export function buildGeneralTaskParam(
   localMessageId: string,
@@ -462,13 +478,14 @@ export function buildGeneralTaskParam(
     ? join(tmpdir(), 'dsh-doubao-agent-workspace')
     : join(userData, 'Default', '.doubao', 'agent_mode', 'workspace')
   return {
+    action: 0,
     thread_local_message_id: [localMessageId],
     client_option: {
       shared_folder_path: [workspace, agentWorkspace],
       enable_sandbox: true,
       os: process.platform === 'win32' ? 'Windows' : process.platform,
       client_env_id: CLIENT_ENV_ID,
-      sandbox_id: `route-${randomUUID()}`,
+      sandbox_id: `sandbox-${randomUUID()}`,
       workspace,
       agent_workspace: {
         agent_workspace: agentWorkspace,
@@ -477,22 +494,31 @@ export function buildGeneralTaskParam(
       sandbox_auth_type: TASK_SANDBOX_AUTH_ALLOW_ALL,
     },
     runtime_type: TASK_RUNTIME_LOCAL_PC,
-    need_modify_conversation: false,
     agent_task_param: {
       runtime_type: TASK_RUNTIME_LOCAL_PC,
-      device_name: hostname(),
-      workspace,
-      local_device_id: clientParam('device_id'),
-      local_app_id: clientParam('aid'),
       sandbox_auth_type: TASK_SANDBOX_AUTH_ALLOW_ALL,
+      device_name: hostname(),
+      folder_name: '',
+      local_app_id: CLIENT_PARAMS.aid,
+      local_device_id: CLIENT_PARAMS.device_id,
+      workspace,
     },
-    agent_task_param_change: {
-      runtime_changed: false,
-      device_changed: false,
-      sandbox_auth_type_changed: false,
-    },
+    // The client sends this on every task turn: the server cross-checks the
+    // identity it is handed (local_device_id / workspace) against the install
+    // the session was issued to. Omitting it was one difference between a task
+    // that runs and a 710022004.
+    server_do_compare: true,
     ...(prompt !== undefined
-      ? { task_input_json: JSON.stringify({ text: prompt, files: [], skills: [] }) }
+      ? {
+        task_input_json: JSON.stringify({
+          agents_md: { files: [], state: 2 },
+          schema_version: 1,
+          home_dir: homedir() + '\\',
+          project_context: {},
+          pwsh_version: '7.6.4',
+          localConnectors: [],
+        }),
+      }
       : {}),
   }
 }
@@ -521,6 +547,26 @@ export function buildGeneralTaskParam(
  * Deliberately ONLY the prefix: appending extra instructions makes Doubao read
  * them as part of the subject and drop the picture entirely (measured).
  */
+/**
+ * The Seedream model name to put in `chat_ability.ability_param.model`.
+ *
+ * The overlay written by `doubao_imagemodels.py --sync` names the version the
+ * server currently offers, so a new Seedream release needs no code change.
+ * Falls back to the last version verified against the app.
+ */
+export function imageAbilityModel(): string {
+  try {
+    const raw = readFileSync(join(homedir(), '.dsh', 'dsh-connect-doubao', 'image-models.json'), 'utf8')
+    const parsed = JSON.parse(raw) as { model_name?: unknown; label?: unknown }
+    if (typeof parsed.model_name === 'string' && parsed.model_name.trim() !== '') {
+      return parsed.model_name.trim()
+    }
+  } catch {
+    // No overlay: fall through to the known-good name.
+  }
+  return 'Seedream 5.5'
+}
+
 export function withImagePrefix(prompt: string, options: ChatRequestOptions = {}): string {
   const isImageTurn = options.skill === 'imageGen' || options.modelKey === DOUBAO_IMAGE_MODEL_ID
   if (!isImageTurn) return prompt
@@ -697,6 +743,34 @@ export function buildChatBody(prompt: string, options: ChatRequestOptions = {}) 
         reasoning_effort: String(level.level),
         provider_id: '',
       },
+      // The image capability the APP actually sends.
+      //
+      // `ext.input_skill` is no longer enough: measured 2026-12-11 the server
+      // answered 「我目前不能直接生成图片」 for a skill_type:3 turn while the app
+      // itself still drew. The app's own request carries `option.chat_ability`
+      // naming the Seedream model and `reply_message_format: "生成图片：%s"` —
+      // that pair is what routes the turn into the image pipeline. The app sends
+      // NO input_skill for image turns; sending both is 710020202.
+      ...(options.skill === 'imageGen' || options.modelKey === DOUBAO_IMAGE_MODEL_ID
+        ? {
+            chat_ability: {
+              ability_type: 3,
+              ability_param: JSON.stringify({
+                ability_param: {
+                  model: imageAbilityModel(),
+                  ratio: 'auto',
+                  input_box_content: {
+                    // The raw prompt: the 「生成图片：」 form is what the app puts on
+                    // the SENT text, while this field carries the user's own words.
+                    user_input_content: prompt.replace(/^\s*生成图片：/, ''),
+                    reply_message_format: '生成图片：%s',
+                  },
+                },
+                ability_type: 1,
+              }),
+            },
+          }
+        : {}),
     },
     client_meta: {
       local_conversation_id: `local_${randomUUID()}`,
@@ -726,10 +800,17 @@ export function buildChatBody(prompt: string, options: ChatRequestOptions = {}) 
       // reply into a creation block with generated images. A JSON STRING — the
       // client stringifies it the same way, and a nested object is a shape the
       // server never sees from the app.
+      //
+      // NOT for an image turn: measured 2026-12-11, the app's own image request
+      // carries NO `input_skill` at all — only `chat_ability`. Sending both makes
+      // the server reject the turn with 710020202 `common invalid param`.
       ...(() => {
         const encoded = inputSkillOf(options.skill)
-        return encoded === undefined ? {} : { input_skill: encoded }
+        if (encoded === undefined) return {}
+        if (options.skill === 'imageGen') return {}
+        return { input_skill: encoded }
       })(),
+      // The image capability belongs to `option`, not `ext` — see chatAbilityOf().
     },
   }
 }
@@ -1625,7 +1706,10 @@ function enforceRiskCircuit(): void {
 }
 
 function openRiskCircuit(error: unknown): void {
-  if (!(error instanceof DoubaoUpstreamError) || error.code !== CODE_RATE_LIMITED) return
+  // Only a REAL slider challenge is worth an hour of silence. The umbrella code
+  // alone is not: a model-level throttle is gone long before the cooldown ends,
+  // and blocking locally turns a 30-second hiccup into an hour of downtime.
+  if (!(error instanceof DoubaoUpstreamError) || !error.rateLimited) return
   const cooldownMs = envDuration('DSH_DOUBAO_RISK_COOLDOWN_MS', DEFAULT_RISK_COOLDOWN_MS)
   if (cooldownMs <= 0) return
   const path = riskStatePath()
@@ -1754,7 +1838,7 @@ export async function streamChat(
   const rescueThroughOfficialPage = async (error: unknown): Promise<DoubaoChatResult> => {
     const recoverable = error instanceof DoubaoUpstreamError
       && !error.local
-      && (error.code === CODE_RATE_LIMITED || error.rateLimited)
+      && error.rateLimited
       && !emittedText
       && !taskModeEnabled(options)
       && options.skill === undefined
@@ -2004,10 +2088,23 @@ function collectTelemetry(payload: unknown, target: DoubaoUpstreamTelemetry): vo
     collectTelemetry(payload, telemetry)
 
     if (name === 'STREAM_ERROR') {
-      const record = payload as { error_code?: number; error_msg?: string }
+      const record = payload as {
+        error_code?: number
+        error_msg?: string
+        extra?: { decision?: { from?: string; type?: string; subtype?: string } }
+      }
       const code = record.error_code
       const message = record.error_msg ?? 'unknown stream error'
-      const rateLimited = code === 710022004 || /rate limit/i.test(message)
+      // 710022004 is an UMBRELLA code, not a synonym for the slider. The server
+      // says which meaning it is in `extra.decision`:
+      //   { from: 'shark_admin', type: 'verify', subtype: 'slide' } → a real CAPTCHA
+      // A model-level throttle carries NO decision block. Treating both as a
+      // slider sent people to clear a CAPTCHA that did not exist, and opened a
+      // 60-minute local cooldown for a throttle that clears on its own.
+      const decision = record.extra?.decision
+      const sliderChallenge = code === CODE_RATE_LIMITED
+        && (decision?.type === 'verify' || decision?.subtype === 'slide')
+      const rateLimited = sliderChallenge
       // Content moderation is a different stop than the slider: no retry will
       // clear it, and the user can actually fix the wording.
       if (isContentModerationNotice(message)) {
@@ -2019,11 +2116,14 @@ function collectTelemetry(payload: unknown, target: DoubaoUpstreamTelemetry): vo
         )
       }
       throw new DoubaoUpstreamError(
-        rateLimited
-          ? '豆包请求触发风控（710022004）。请停止重试并等待风控缓解；如果豆包网页出现人机验证，请完成验证。插件无法绕过风控。'
-          : `Doubao stream error ${code ?? '?'}: ${message}`,
+        sliderChallenge
+          ? '豆包要求人机验证（710022004 · 滑块）。请停止重试并等待风控缓解；如果豆包网页出现人机验证，请完成验证。插件无法绕过风控。'
+          : code === CODE_RATE_LIMITED
+            ? '豆包返回 710022004，但服务端没有给出滑块判定（extra.decision 缺失），所以这更像上游限流而不是人机验证：换一个模型或等几分钟再试。如果豆包网页确实弹出了滑块，再用 dsh-connect-doubao-doctor --verify 处理。'
+            : `Doubao stream error ${code ?? '?'}: ${message}`,
         code,
         rateLimited,
+        code === CODE_RATE_LIMITED && !sliderChallenge ? { kind: 'upstream' } : {},
       )
     }
 
@@ -2392,10 +2492,10 @@ export function isRetryableFailure(error: unknown): boolean {
  */
 export const DOUBAO_ERROR_HINTS: Readonly<Record<DoubaoErrorKind, string>> = {
   rate_limited:
-    '豆包请求触发风控（710022004）—— 这是人机验证（滑块），不是普通限流，插件不会也无法绕过。'
+    '豆包要求人机验证（710022004 · 滑块）—— 服务端返回了 shark 的 verify/slide 判定，插件不会也无法绕过。'
     + '先对齐网页身份（多数情况就是它引起的）：dsh-connect-doubao-doctor --fingerprint，'
     + '再 --resume 解除本地冷却；仍被要求验证时用 --verify 打开官方页面人工过滑块；'
-    + '想彻底避开就用 --relay on 让对话请求走真实浏览器。',
+    + '想彻底避开就用 --relay on 让对话请求走真实浏览器（工作任务与生图不走中继）。',
   quota_exhausted:
     '豆包额度已用尽。请等待额度窗口重置，或在豆包客户端查看「订阅与额度管理」。',
   session_dead:
@@ -2405,7 +2505,8 @@ export const DOUBAO_ERROR_HINTS: Readonly<Record<DoubaoErrorKind, string>> = {
   task_runtime_unavailable:
     '豆包把这个账号路由到了「工作任务」代理，而该任务的执行运行时只存在于豆包客户端进程里，外部客户端接不上。请打开豆包客户端，把输入框上方的开关切回「对话」，然后重试；需要多步执行的话，交给 DSH 自己的工具来做。',
   upstream:
-    '豆包返回了错误响应（不是网络问题，重试通常无效）。',
+    '豆包返回了错误响应（不是网络问题，重试通常无效）。'
+    + '如果错误里带 710022004，那是上游限流而不是滑块验证：换一个模型或等几分钟再试。',
   content_blocked:
     '豆包的内容审核拦截了这条消息 —— 不是网络、额度或滑块风控的问题。插件不会也无法绕过内容审核。'
     + '请换一种表达、或把问题拆小后重试；如果是误判，在豆包客户端长按该条消息 →「反馈与举报」。'
@@ -2445,7 +2546,7 @@ export function isContentModerationNotice(text: string): boolean {
 export function isRiskChallengeFailure(error: unknown): boolean {
   if (!(error instanceof DoubaoUpstreamError)) return false
   if (error.local) return false
-  return error.code === CODE_RATE_LIMITED || error.rateLimited
+  return error.rateLimited
 }
 
 export function describeDoubaoFailure(error: unknown): string {
