@@ -4,8 +4,8 @@
  * Assembly follows the public `dsh-llm-pi-ai` extension points, as used by
  * `dsh-connect-workbuddy`:
  *
- *   createProvider(...)  ->  a pi-ai Provider whose models all point at the
- *                           loopback shim's OpenAI-shaped surface
+ *   Provider             ->  a live catalog pointing at the loopback shim's
+ *                           OpenAI-shaped surface
  *   PiAiAdapter          ->  the Harness-facing adapter built from a resolved
  *                           provider profile
  *
@@ -18,8 +18,7 @@
  *
  * @module dsh-connect-doubao/adapter
  */
-import { createProvider } from '@earendil-works/pi-ai'
-import type { Api, AuthContext, CredentialStore, Model, Provider, ProviderStreams } from '@earendil-works/pi-ai'
+import type { Api, AuthContext, CredentialStore, Model, Provider } from '@earendil-works/pi-ai'
 import { openAICompletionsApi } from '@earendil-works/pi-ai/api/openai-completions.lazy'
 import { resolveRetryPolicy } from '@deepseek-ai/dsh-llm'
 import { PiAiAdapter } from '@deepseek-ai/dsh-llm-pi-ai'
@@ -66,11 +65,14 @@ const INERT_AUTH: { credentials: CredentialStore; authContext: AuthContext } = {
 /** No per-token pricing is knowable for a subscription quota; report zero. */
 const NO_COST = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 } as const
 
-/** Image-request budgets: this route is text-only, so the caps are inert. */
+/** Valid resolved image budgets, required even for this text-only route. */
 const REQUEST_IMAGE_BUDGETS = {
-  maxRequestImageBytes: 0,
-  requestImagePixelBudget: 0,
-  requestImageMaxBytes: 0,
+  maxRequestImageBytes: 20_971_520,
+  maxRequestImages: 50,
+  imageOffloadCountQuantum: 10,
+  requestImageBudgetCount: 20,
+  requestImagePixelBudget: 4_194_304,
+  maxImageBytes: 1_048_576,
 } as const
 
 /**
@@ -156,7 +158,7 @@ function toPiModel(info: DoubaoModelInfo, baseUrl: string, providerId: string): 
     reasoning: info.reasoning,
     thinkingLevelMap: levels,
     compat: { supportsReasoningEffort: info.reasoning },
-  } as unknown as Model<Api>
+  }
 }
 
 export interface DoubaoAdapter {
@@ -240,7 +242,11 @@ export function createDoubaoAdapter(options: DoubaoAdapterOptions): DoubaoAdapte
       .map(info => toPiModel(info, baseUrl, providerId))
   }
 
-  const base = createProvider({
+  // pi-ai 1.9's createProvider() also captures a getAllModels() snapshot.
+  // Implement the chat-only interface so both catalog views use buildModels(),
+  // including after the port binds or the enabled model selection changes.
+  const api = openAICompletionsApi()
+  const provider: Provider = {
     id: providerId,
     name: providerName,
     auth: {
@@ -254,45 +260,23 @@ export function createDoubaoAdapter(options: DoubaoAdapterOptions): DoubaoAdapte
         },
       },
     },
-    models: buildModels(),
-    // The OpenAI-completions shape is already the shim's contract; the shim
-    // forwards the requested model to Doubao as `model_item_key`.
-    api: openAICompletionsApi() as ProviderStreams,
-  })
-
-  // `getModels` is delegated to a live read so stream dispatch still runs
-  // through the constructed provider while the catalog answer can be rebuilt.
-  const provider: Provider = { ...base, getModels: () => buildModels() }
+    getModels: buildModels,
+    stream: (model, context, streamOptions) => api.stream(model, context, streamOptions),
+    streamSimple: (model, context, streamOptions) => api.streamSimple(model, context, streamOptions),
+  }
 
   const profile: ResolvedPiAiProviderProfile = {
     provider: providerId,
     displayName: providerName,
     streamIdleTimeoutMs: DOUBAO_STREAM_IDLE_TIMEOUT_MS,
-    retryPolicy: resolveRetryPolicy(undefined, 'dsh-connect-doubao retryPolicy'),
+    // A model turn may have produced tools or spent quota before it failed.
+    retryPolicy: resolveRetryPolicy({ mode: 'normal', maxRetries: 0 }, 'dsh-connect-doubao retryPolicy'),
     configuredMaxTokens: new Map(),
     // The catalog is static, so no model is known-bad up front. The route must
     // not pre-condemn a model that the shim would serve fine.
     modelErrors: new Map(),
     ...REQUEST_IMAGE_BUDGETS,
-    // TYPE ESCAPE, deliberately narrow and documented.
-    //
-    // `dsh-llm-pi-ai` declares `piProvider` with the pi-ai types from ITS OWN
-    // dependency tree, while this module imports pi-ai directly. npm can
-    // therefore install two different copies (the dev pin is `^0.85.1`, the host
-    // runs 0.87.1) and TypeScript then refuses to relate the two `Provider`
-    // types — even though at RUNTIME both are the same package and the host
-    // supplies exactly one. The two copies even declare a private field of the
-    // same name, so nothing but the package identity makes them distinct.
-    //
-    // The difference is confined to API surface this plugin never uses: the only
-    // API it builds is `openAICompletionsApi()`. Casting through `unknown` at
-    // this single boundary therefore discards a difference that cannot occur on
-    // this code path, rather than papering over a real one.
-    //
-    // This is a DEVELOPMENT-TREE artifact only. The published bundle keeps pi-ai
-    // external (see tsdown.config.ts `neverBundle`), so the host's single copy is
-    // what actually loads.
-    piProvider: provider as unknown as NonNullable<ResolvedPiAiProviderProfile['piProvider']>,
+    piProvider: provider,
   }
 
   // Replacing (not mutating) the map forces the next profiles read to rebuild.

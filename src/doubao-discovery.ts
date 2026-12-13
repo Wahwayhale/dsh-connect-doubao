@@ -524,7 +524,9 @@ export function staticModels(): DoubaoModelInfo[] {
 
 let memo: { at: number; models: DoubaoModelInfo[] } | undefined
 let httpEntries: DiscoveredEntry[] | undefined
-let httpFetchedAt = 0
+let httpFetchedAt = -Infinity
+let lastDiscoveryAttempt = -Infinity
+let discoveryGeneration = 0
 let inFlightRefresh: Promise<DoubaoModelInfo[]> | undefined
 
 /**
@@ -550,12 +552,13 @@ export function liveModels(now = Date.now()): DoubaoModelInfo[] {
  */
 export async function refreshDiscovery(options: { force?: boolean; now?: number } = {}): Promise<DoubaoModelInfo[]> {
   const now = options.now ?? Date.now()
-  if (!options.force && httpEntries !== undefined && now - httpFetchedAt < DISCOVERY_TTL_MS) {
+  if (inFlightRefresh) return inFlightRefresh
+  if (now - lastDiscoveryAttempt < 30_000 || (!options.force && now - httpFetchedAt < DISCOVERY_TTL_MS)) {
     return liveModels(now)
   }
-  if (!options.force && inFlightRefresh !== undefined) {
-    return inFlightRefresh
-  }
+  const generation = discoveryGeneration
+  lastDiscoveryAttempt = now
+  if (options.force) memo = undefined
   const run = (async (): Promise<DoubaoModelInfo[]> => {
     const credentials = loadDoubaoCredentials()
     if (credentials.ok) {
@@ -566,11 +569,12 @@ export async function refreshDiscovery(options: { force?: boolean; now?: number 
             method: 'POST',
             headers: buildHeaders(credentials, { 'content-type': 'application/json' }),
             body: JSON.stringify({ language_code: 'zh', bot_id: DEFAULT_BOT_ID }),
+            signal: AbortSignal.timeout(15_000),
           },
         )
         if (response.ok) {
           const parsed = parseBriefListResponse(await response.json())
-          if (parsed.length > 0) {
+          if (generation === discoveryGeneration && parsed.length > 0) {
             httpEntries = parsed
             httpFetchedAt = options.now ?? Date.now()
             memo = undefined
@@ -582,7 +586,7 @@ export async function refreshDiscovery(options: { force?: boolean; now?: number 
     }
     return liveModels(options.now ?? Date.now())
   })()
-  if (!options.force) inFlightRefresh = run
+  inFlightRefresh = run
   try {
     return await run
   } finally {
@@ -590,9 +594,12 @@ export async function refreshDiscovery(options: { force?: boolean; now?: number 
   }
 }
 
-/** Forget the memo — used by the card's refresh and by tests. */
+/** Detach a previous account's snapshot and pending refresh. */
 export function invalidateDiscovery(): void {
+  discoveryGeneration += 1
+  inFlightRefresh = undefined
   memo = undefined
   httpEntries = undefined
-  httpFetchedAt = 0
+  httpFetchedAt = -Infinity
+  lastDiscoveryAttempt = -Infinity
 }

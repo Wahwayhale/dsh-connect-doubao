@@ -3,7 +3,7 @@
  * configuration surface.
  *
  * SCOPE (deliberately narrow): two quota bars with reset countdowns, the plan
- * name, the account status line, a refresh button with a 5-minute poll, four
+ * name, the account status line, a manual refresh button, four
  * distinct error states, and the model checklist. No account pool, no region
  * tabs, no credit multipliers, no check-in.
  *
@@ -54,16 +54,6 @@ import type {
 import type { DoubaoCardKey, Translate } from './locales.ts'
 import { DOUBAO_CARD_CSS } from './styles.ts'
 import { setDoubaoCatalogSnapshot } from './DoubaoCatalogStore.ts'
-
-/**
- * How often the quota is re-read while the card is on screen.
- *
- * The point of the card is "how much is left", and that number changes as the
- * user works — a five-minute-old "782" is indistinguishable from a frozen
- * panel. Thirty seconds costs one small summary call and only runs while the
- * tab is visible.
- */
-const POLL_INTERVAL_MS = 30 * 1000
 
 /** How often the local clock ticks, so countdowns move without any request. */
 const TICK_MS = 1000
@@ -148,7 +138,7 @@ async function fetchQuota(signal: AbortSignal): Promise<DoubaoQuotaView> {
   return readQuotaResponse(response)
 }
 
-/** POST forces a host-side cache bypass. Same error contract as {@link fetchQuota}. */
+/** Explicit refresh. The host coalesces repeated clicks. */
 async function refreshQuota(signal?: AbortSignal): Promise<DoubaoQuotaView> {
   const response = await fetch(DOUBAO_QUOTA_PATH, {
     method: 'POST',
@@ -200,20 +190,12 @@ async function postSignin(): Promise<DoubaoSignedInView> {
   return (await response.json()) as DoubaoSignedInView
 }
 
-/**
- * Read the catalog for the checklist. Never throws.
- *
- * POST, not GET: the host drops its discovery memo on a write request, so the
- * list is re-read from the client's own caches instead of answered from a
- * memo up to ten minutes old. The refresh button therefore has to POST — a GET
- * would faithfully re-render a catalog it never re-read.
- */
-async function fetchCatalog(signal: AbortSignal): Promise<DoubaoCatalogView | undefined> {
+/** Opening settings reads the host snapshot. Only the refresh button requests an update. */
+async function fetchCatalog(force: boolean): Promise<DoubaoCatalogView | undefined> {
   const response = await fetch(DOUBAO_CATALOG_PATH, {
-    method: 'POST',
+    method: force ? 'POST' : 'GET',
     credentials: 'same-origin',
-    signal,
-    headers: { accept: 'application/json', ...WRITE_HEADERS },
+    headers: { accept: 'application/json', ...(force ? WRITE_HEADERS : {}) },
   })
   if (!response.ok) return undefined
   return (await response.json()) as DoubaoCatalogView
@@ -453,18 +435,16 @@ export function DoubaoQuotaCard(props: DoubaoCardProps): ReactElement {
     return () => clearInterval(timer)
   }, [])
 
-  // ---- quota: initial read, then a live poll while visible ------------
+  // Read once on open. The clock above only updates the local countdown.
   useEffect(() => {
     let alive = true
     const controller = new AbortController()
-    const hidden = (): boolean =>
-      typeof document !== 'undefined' && document.visibilityState === 'hidden'
     // Quota and stats are fetched independently so a stalled upstream quota
     // request never delays local token statistics, and a transient route error
     // preserves the error text instead of falsifying a DPAPI failure.
-    const loadQuota = async (force: boolean): Promise<void> => {
+    const loadQuota = async (): Promise<void> => {
       try {
-        const quotaView = await (force ? refreshQuota(controller.signal) : fetchQuota(controller.signal))
+        const quotaView = await fetchQuota(controller.signal)
         if (!alive) return
         setQuota(quotaView)
         setQuotaFetchError(null)
@@ -479,27 +459,11 @@ export function DoubaoQuotaCard(props: DoubaoCardProps): ReactElement {
       const statsView = await fetchStats(controller.signal).catch(() => undefined)
       if (alive && statsView !== undefined) setStats(statsView)
     }
-    void loadQuota(false)
+    void loadQuota()
     void loadStats()
-    const timer = setInterval(() => {
-      if (!hidden()) {
-        void loadQuota(true)
-        void loadStats()
-      }
-    }, POLL_INTERVAL_MS)
-    // Returning to the tab is exactly when the number is most likely stale.
-    const onVisible = (): void => {
-      if (!hidden()) {
-        void loadQuota(true)
-        void loadStats()
-      }
-    }
-    document.addEventListener('visibilitychange', onVisible)
     return () => {
       alive = false
       controller.abort()
-      clearInterval(timer)
-      document.removeEventListener('visibilitychange', onVisible)
     }
   }, [])
 
@@ -563,7 +527,7 @@ export function DoubaoQuotaCard(props: DoubaoCardProps): ReactElement {
       // The write answers with a fresh view; fall back to a re-read so the
       // numbers on screen always follow the sign-in that just happened.
       if (outcome.view !== undefined) setCheckin(outcome.view)
-      else await loadCheckin()
+      else if (outcome.ok) await loadCheckin()
     } catch {
       setCheckinNotice(t('checkin.reason.network_error'))
     } finally {
@@ -586,10 +550,10 @@ export function DoubaoQuotaCard(props: DoubaoCardProps): ReactElement {
   }, [])
 
   // ---- catalog (the checklist's source) --------------------------------
-  const loadCatalog = useCallback(async (): Promise<void> => {
+  const loadCatalog = useCallback(async (force = false): Promise<void> => {
     setCatalogBusy(true)
     try {
-      const nextCatalog = await fetchCatalog(new AbortController().signal)
+      const nextCatalog = await fetchCatalog(force)
       setCatalog(nextCatalog)
       setDoubaoCatalogSnapshot(nextCatalog)
     } catch {
@@ -863,6 +827,7 @@ export function DoubaoQuotaCard(props: DoubaoCardProps): ReactElement {
   const stateTone = state === 'ok' || state === 'loading'
     ? ''
     : state === 'exhausted' || state === 'network' ? ' dbq-bad' : ' dbq-warn'
+  const hasQuotaGuidance = state === 'request_rejected' || state === 'risk_challenge' || state === 'quota_throttled'
   const quotaFailure = quotaFetchError ?? quota?.error ?? null
 
   return (
@@ -953,11 +918,13 @@ export function DoubaoQuotaCard(props: DoubaoCardProps): ReactElement {
             now={now}
           />
         )}
-        {quotaFailure !== null && quotaFailure !== '' && (
-          <div className="dbq-note dbq-error">{t('quota.fetchFailed', { reason: quotaFailure })}</div>
+        {quotaFailure && (
+          <div className="dbq-note dbq-error">
+            {hasQuotaGuidance && !quotaFetchError ? stateText : t('quota.fetchFailed', { reason: quotaFailure })}
+          </div>
         )}
         <div className="dbq-actions">
-          <button type="button" className="dbq-btn" onClick={() => void onRefresh()} disabled={busy}>
+          <button type="button" className="dbq-btn" onClick={() => void onRefresh()} disabled={busy || quotaLoading}>
             {busy ? t('quota.refreshing') : t('quota.refresh')}
           </button>
           <span className="dbq-note">{t('quota.autoNote')}</span>
@@ -1110,7 +1077,7 @@ export function DoubaoQuotaCard(props: DoubaoCardProps): ReactElement {
           <span className="dbq-note">
             {checkin?.state === 'signed' && checkin.continuousDays !== null
               ? t('checkin.continuous', { days: checkin.continuousDays })
-              : t('quota.autoNote')}
+              : null}
           </span>
         </div>
 
@@ -1241,7 +1208,7 @@ export function DoubaoQuotaCard(props: DoubaoCardProps): ReactElement {
         </div>
 
         <div className="dbq-actions">
-          <button type="button" className="dbq-btn" onClick={() => void loadCatalog()} disabled={catalogBusy}>
+          <button type="button" className="dbq-btn" onClick={() => void loadCatalog(true)} disabled={catalogBusy}>
             {catalogBusy ? t('models.refreshing') : t('models.refresh')}
           </button>
           <button type="button" className="dbq-btn" onClick={selectAll} disabled={!canWrite}>{t('models.selectAll')}</button>

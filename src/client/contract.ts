@@ -62,6 +62,7 @@ export interface DoubaoQuotaView {
   fetchedAt: number
   /** Host-side failure text, or null. */
   error: string | null
+  errorKind?: 'request_rejected' | 'risk_challenge'
 }
 
 /**
@@ -85,6 +86,8 @@ export type DoubaoAccountState =
   | 'session_dead'
   /** Risk-control slider. Only the Doubao app can clear it. */
   | 'risk_challenge'
+  | 'request_rejected'
+  | 'quota_throttled'
   /** Quota fully consumed; the window must reset. */
   | 'exhausted'
   /** Network/timeout reaching Doubao. */
@@ -99,11 +102,8 @@ export interface ClassifyQuotaOptions {
 /**
  * Classify the payload into one account state.
  *
- * Classification is done from the HOST's error text plus the view's own shape,
- * because the host is the only side that can see the upstream error class. The
- * text is matched loosely on purpose: the host owns the wording, this side owns
- * the presentation, and a wording change must degrade to `network` rather than
- * crash the card.
+ * Prefer the structured verdict. Older hosts send only error text, including
+ * a generic risk label for code 710022004 even without a verification decision.
  */
 export function classifyQuotaView(
   view: DoubaoQuotaView | undefined,
@@ -122,7 +122,9 @@ export function classifyQuotaView(
     return 'unreadable'
   }
   if (view.ok) return view.exhausted ? 'exhausted' : 'ok'
+  if (view.errorKind === 'risk_challenge' || view.errorKind === 'request_rejected') return view.errorKind
   const text = (view.error ?? '').toLowerCase()
+  if (/710022004/.test(text)) return 'request_rejected'
   // A missing profile or a failed decrypt is a LOCAL read failure, not a
   // sign-out: re-logging into the app changes nothing.
   if (/dpapi|decrypt|unprotect|password data|encrypted_key|local state|无法解密|无法读取|格式损坏/i.test(text)) return 'unreadable'
@@ -130,8 +132,9 @@ export function classifyQuotaView(
   // The host's own "no browser session yet" text is Chinese, and so are the
   // upstream hints, so both languages are matched: a session problem misread as
   // a network problem sends the user to check their Wi-Fi instead of scanning.
+  if (/rate.?limit|http 429/i.test(text)) return 'quota_throttled'
   if (/session cookie|sign in|login|还没有浏览器登录态|credentials unavailable|登录态|重新登录/i.test(text)) return 'signed_out'
-  if (/710022004|risk|slider|captcha|rate.?limit|风控|滑块/i.test(text)) return 'risk_challenge'
+  if (/slider|captcha|滑块/i.test(text)) return 'risk_challenge'
   return 'network'
 }
 

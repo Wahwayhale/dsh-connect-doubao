@@ -1,8 +1,8 @@
 /**
  * Shared client-side store for the Doubao model catalog & active trigger mirror.
  *
- * Fetches `DOUBAO_CATALOG_PATH` lazily on mount, throttles background refreshes
- * on focus/visibility/interval, and exposes `useSyncExternalStore` hooks so
+ * Fetches `DOUBAO_CATALOG_PATH` lazily on mount and on return to a stale view,
+ * and exposes `useSyncExternalStore` hooks so
  * both the Settings checklist and dialog composer controls stay in sync.
  */
 import { useSyncExternalStore } from 'react'
@@ -12,14 +12,12 @@ import {
   type DoubaoModelEntry,
 } from './contract.ts'
 
-const REFRESH_INTERVAL_MS = 60_000
-const MIN_FOCUS_REFRESH_GAP_MS = 15_000
+const MIN_FOCUS_REFRESH_GAP_MS = 5 * 60_000
 
 const listeners = new Set<() => void>()
 let catalogSnapshot: DoubaoCatalogView | undefined
 let inflight: Promise<void> | undefined
 let lastFetchedAt = 0
-let intervalTimer: ReturnType<typeof setInterval> | undefined
 let listenersAttached = false
 
 /** Active Doubao selection reported by `conversation.input.model.label` (`placement: "trigger"`). */
@@ -125,13 +123,8 @@ function handleWindowActive(): void {
   void refreshDoubaoCatalog(false)
 }
 
-function startPollingIfNeeded(): void {
+function listenForFocus(): void {
   if (typeof window === 'undefined' || typeof document === 'undefined') return
-  if (intervalTimer === undefined) {
-    intervalTimer = setInterval(() => {
-      if (!document.hidden) void refreshDoubaoCatalog(false)
-    }, REFRESH_INTERVAL_MS)
-  }
   if (!listenersAttached) {
     listenersAttached = true
     window.addEventListener('focus', handleWindowActive)
@@ -139,12 +132,8 @@ function startPollingIfNeeded(): void {
   }
 }
 
-function stopPollingIfUnused(): void {
+function detachIfUnused(): void {
   if (listeners.size > 0) return
-  if (intervalTimer !== undefined) {
-    clearInterval(intervalTimer)
-    intervalTimer = undefined
-  }
   if (listenersAttached && typeof window !== 'undefined' && typeof document !== 'undefined') {
     listenersAttached = false
     window.removeEventListener('focus', handleWindowActive)
@@ -154,13 +143,11 @@ function stopPollingIfUnused(): void {
 
 function subscribeCatalog(listener: () => void): () => void {
   listeners.add(listener)
-  startPollingIfNeeded()
-  if (catalogSnapshot === undefined) {
-    void refreshDoubaoCatalog(true)
-  }
+  listenForFocus()
+  void refreshDoubaoCatalog()
   return () => {
     listeners.delete(listener)
-    stopPollingIfUnused()
+    detachIfUnused()
   }
 }
 
@@ -194,10 +181,6 @@ export function resetCatalogStoreForTests(): void {
   lastFetchedAt = 0
   inflight = undefined
   triggerBySession.clear()
-  if (intervalTimer !== undefined) {
-    clearInterval(intervalTimer)
-    intervalTimer = undefined
-  }
 }
 
 export function useObservedTriggerModel(

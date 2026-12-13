@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import type { StreamChunk } from '@deepseek-ai/dsh-llm'
+import { MessageId, ReasoningEffortId, type ContentBlock, type StreamChunk } from '@deepseek-ai/dsh-llm'
 import { DOUBAO_PROVIDER } from '../src/doubao-catalog.ts'
 import { createDoubaoAdapter } from '../src/doubao-adapter.ts'
 import { REQUIRED_COOKIE_NAMES, type DoubaoCredentials } from '../src/doubao-auth.ts'
@@ -77,7 +77,7 @@ function stubUpstreamFetch(
           ? input.toString()
           : input.url
       if (url.startsWith('http://127.0.0.1:')) {
-        return realFetch(input as RequestInfo | URL, init)
+        return realFetch(input, init)
       }
       if (url.includes('/quota/summary/')) {
         return new Response(
@@ -176,7 +176,7 @@ describe('Doubao session stats and token usage end-to-end integration', () => {
     for await (const chunk of adapter.stream({
       provider: DOUBAO_PROVIDER,
       model: '3',
-      reasoningEffort: 'high',
+      reasoningEffort: ReasoningEffortId('high'),
       messages: [
         {
           role: 'user',
@@ -227,6 +227,79 @@ describe('Doubao session stats and token usage end-to-end integration', () => {
     })
     expect(snapshot.lastTurn?.upstreamFirstPacketMs).toBe(380)
     expect(snapshot.lastTurn?.upstreamAckMs).toBe(120)
+  })
+
+  it('preserves system instructions, tool declarations, tool calls and results through the current DSH adapter', async () => {
+    const shim = createDoubaoShim({ resolveCredentials: () => credentials, toolEmulation: () => true })
+    shims.push(shim)
+    await shim.baseUrl()
+    const prompts: string[] = []
+    stubUpstreamFetch((_url, init) => {
+      prompts.push(String(init?.body ?? ''))
+      const answer = prompts.length === 1
+        ? `读取文件。\n\`\`\`${TOOL_FENCE_LANGUAGE}\n${JSON.stringify({ name: 'read_file', arguments: { path: 'fixture.txt' } })}\n\`\`\``
+        : '文件内容是 FIXTURE-OK。'
+      return sseResponse([
+        frame('SSE_ACK', { ack_client_meta: { conversation_id: 'conv-dsh03-tools' } }),
+        frame('STREAM_CHUNK', {
+          block_type: 10000,
+          block_id: `answer-${prompts.length}`,
+          parent_id: '',
+          content: { text_block: { text: answer } },
+        }),
+        frame('SSE_REPLY_END', { end_type: 1 }),
+      ])
+    })
+    const { adapter, setEnabledModelIds } = createDoubaoAdapter({ shim })
+    const models = await adapter.listModels(DOUBAO_PROVIDER)
+    expect(models.some(model => model.id === '3')).toBe(true)
+    const resolved = await adapter.resolveModel(DOUBAO_PROVIDER, '3')
+    expect(resolved.context?.contextWindow).toBeGreaterThan(0)
+    expect(resolved.reasoning?.efforts.map(effort => effort.id)).toContain('high')
+
+    const user = { role: 'user' as const, content: [{ type: 'text' as const, text: '读取 fixture.txt。' }] }
+    const tools = [{
+      name: 'read_file',
+      description: 'Read a workspace file',
+      parameters: { type: 'object', properties: { path: { type: 'string' } }, required: ['path'] },
+    }]
+    const first: StreamChunk[] = []
+    for await (const chunk of adapter.stream({
+      provider: DOUBAO_PROVIDER,
+      model: '3',
+      system: 'COMPATIBILITY-SYSTEM-MARKER',
+      tools,
+      messages: [user],
+    })) first.push(chunk)
+    const blocks: ContentBlock[] = first
+      .filter((chunk): chunk is Extract<StreamChunk, { type: 'block-end' }> => chunk.type === 'block-end')
+      .map(chunk => chunk.block)
+    const call = blocks.find((block): block is Extract<ContentBlock, { type: 'tool-call' }> => block.type === 'tool-call')
+    expect(call?.name).toBe('read_file')
+    expect(JSON.parse(call!.arguments)).toEqual({ path: 'fixture.txt' })
+    expect(first.at(-1)).toMatchObject({ type: 'finish', reason: { kind: 'tool-calls' } })
+    expect(prompts[0]).toContain('COMPATIBILITY-SYSTEM-MARKER')
+    expect(prompts[0]).toContain('Read a workspace file')
+
+    const second: StreamChunk[] = []
+    for await (const chunk of adapter.stream({
+      provider: DOUBAO_PROVIDER,
+      model: '3',
+      system: 'COMPATIBILITY-SYSTEM-MARKER',
+      tools,
+      messages: [
+        user,
+        { id: MessageId('compat-assistant'), role: 'assistant', source: { kind: 'model', provider: DOUBAO_PROVIDER, model: '3' }, content: blocks },
+        { id: MessageId('compat-tool-result'), role: 'tool', source: { kind: 'tool', callId: call!.id }, toolCallId: call!.id, content: [{ type: 'text', text: 'FIXTURE-OK' }] },
+      ],
+    })) second.push(chunk)
+    expect(second.filter(chunk => chunk.type === 'text-delta').map(chunk => chunk.text).join('')).toBe('文件内容是 FIXTURE-OK。')
+    expect(second.at(-1)).toMatchObject({ type: 'finish', reason: { kind: 'stop' } })
+    expect(prompts[1]).toContain('FIXTURE-OK')
+    expect(prompts).toHaveLength(2)
+
+    setEnabledModelIds(['0'])
+    expect((await adapter.listModels(DOUBAO_PROVIDER)).map(model => model.id)).toEqual(['0'])
   })
 
   it('tracks multi-turn cached_tokens growth over HTTP, respects stream_options.include_usage=false, and resets stats', async () => {

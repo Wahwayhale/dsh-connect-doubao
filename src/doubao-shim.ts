@@ -47,7 +47,7 @@ import {
   loadDoubaoCredentials,
   type DoubaoCredentials,
 } from './doubao-auth.ts'
-import { chat, DoubaoUpstreamError, classifyDoubaoFailure, isInvalidParamFailure, isRetryableFailure, type ChatRequestOptions, type DoubaoErrorKind, type DoubaoImage } from './doubao-upstream.ts'
+import { chat, checkModelAvailability, CODE_RATE_LIMITED, DoubaoUpstreamError, classifyDoubaoFailure, describeDoubaoFailure, isInvalidParamFailure, isRetryableFailure, type ChatRequestOptions, type DoubaoErrorKind, type DoubaoImage } from './doubao-upstream.ts'
 import { fetchQuota, findWindow, millisUntilReset } from './doubao-quota.ts'
 import {
   DOUBAO_IMAGE_MODEL_ID,
@@ -124,7 +124,8 @@ function isJsonContentType(req: IncomingMessage): boolean {
 const KIND_STATUS: Readonly<Record<DoubaoErrorKind, number>> = {
   // 400: the request itself is malformed (too large), not the upstream.
   context_overflow: 400,
-  rate_limited: 429,
+  // A confirmed challenge requires human action. A 429 invites automatic retries.
+  rate_limited: 409,
   quota_exhausted: 429,
   session_dead: 401,
   network: 502,
@@ -677,9 +678,7 @@ export function errorCodeFor(kind: DoubaoErrorKind, retryable: boolean): string 
   // The host's own overflow classifier keys on this exact code; reporting
   // "SERVER" here is what made an oversized prompt look like a broken upstream.
   if (kind === 'context_overflow') return 'CONTEXT_WINDOW_EXCEEDED'
-  // 710022004 is a slider CAPTCHA, not bandwidth rate limiting. The host retries
-  // RATE_LIMIT up to five times by default, which both cannot clear the challenge
-  // and makes it stricter. A provider-specific code keeps it out of that retry set.
+  // Keep confirmed human verification separate from ordinary quota errors.
   if (kind === 'rate_limited') return 'RISK_CHALLENGE'
   if (kind === 'quota_exhausted') return 'RATE_LIMIT'
   // A policy refusal is neither a transient fault nor a rate limit; naming it
@@ -687,6 +686,19 @@ export function errorCodeFor(kind: DoubaoErrorKind, retryable: boolean): string 
   if (kind === 'content_blocked') return 'CONTENT_BLOCKED'
   if (kind === 'network') return retryable ? 'TIMEOUT' : 'SERVER'
   return 'SERVER'
+}
+
+/** Both response formats must agree on whether the host can repeat a turn. */
+function hostFailure(error: unknown) {
+  const kind = error instanceof DoubaoUpstreamError ? classifyDoubaoFailure(error) : 'network'
+  if (kind === 'upstream' && error instanceof DoubaoUpstreamError &&
+      (error.code === CODE_RATE_LIMITED || error.local || error.httpStatus === 429)) {
+    // The SDK also classifies by HTTP status. A 502 alone can trigger another turn.
+    return { kind, status: 409, code: 'DOUBAO_REQUEST_REJECTED', message: describeDoubaoFailure(error) }
+  }
+  const retryable = isRetryableFailure(error)
+  const message = (error as Error)?.message ?? 'Doubao upstream failed'
+  return { kind, status: KIND_STATUS[kind], code: errorCodeFor(kind, retryable), message }
 }
 
 /**
@@ -839,19 +851,9 @@ export function createDoubaoShim(options: DoubaoShimOptions = {}): DoubaoShim {
     // A socket that already went away must not be written to: the client asked
     // for nothing and the write only produces EPIPE noise.
     if (res.writableEnded || res.destroyed) return
-    const kind: DoubaoErrorKind = error instanceof DoubaoUpstreamError
-      ? classifyDoubaoFailure(error)
-      : 'network'
-    const message = (error as Error)?.message ?? 'Doubao upstream failed'
-    const status = KIND_STATUS[kind]
-    // The retry flag is decided by the failure, not by its class: a transport
-    // error before any byte is worth retrying, while an HTTP 400 or a truncated
-    // stream is not. Only genuinely transient failures may carry a retryable
-    // code, otherwise a slider challenge would burn the whole retry budget
-    // before failing, and an internal bug would look like a timeout.
-    const retryable = isRetryableFailure(error)
-    if (!res.headersSent) res.setHeader('x-should-retry', retryable ? 'true' : 'false')
-    writeOpenAIError(res, status, errorCodeFor(kind, retryable), message)
+    const { status, code, message } = hostFailure(error)
+    if (!res.headersSent) res.setHeader('x-should-retry', 'false')
+    writeOpenAIError(res, status, code, message)
   }
 
   /** Stream a completion as OpenAI SSE chunks. */
@@ -954,47 +956,13 @@ export function createDoubaoShim(options: DoubaoShimOptions = {}): DoubaoShim {
         },
       })
     try {
-      /**
-       * A continuation the server rejects with 710020202 ("common invalid
-       * param") means the remembered thread is gone — expired upstream, or
-       * deleted. The conversation id is the only parameter that differs from a
-       * fresh request, so retrying it fails identically forever and the whole
-       * session stays broken until the local TTL drops it.
-       *
-       * Fix: forget the dead id and re-issue the turn as a NEW conversation
-       * within the same request. Re-uploading the transcript costs tokens; a
-       * turn that can never succeed costs the user the session.
-       */
       let result: Awaited<ReturnType<typeof chat>>
       try {
         result = await callOnce(upstreamOptions)
       } catch (error) {
-        if (!isInvalidParamFailure(error)) throw error
-        /**
-         * The SAME code covers two different causes, and they need opposite
-         * handling:
-         *
-         *   a. a continuation whose remembered thread is gone (expired, or
-         *      deleted upstream) — retry as a NEW conversation;
-         *   b. a prompt that exceeds Doubao's own 256 KiB request-body ceiling,
-         *      measured on the UTF-8 bytes of the message text. Retrying cannot
-         *      help: the body is just as large the second time.
-         *
-         * Only (a) is worth a second attempt, and only when dropping the id
-         * actually shrinks the request. Everything else is surfaced as a
-         * context-overflow failure so the host can compact and retry, instead
-         * of reporting a generic "invalid param" the user cannot act on.
-         */
-        if (!accounting.isContinuationTurn) throw overflowIfOversized(error, prompt)
-        forget()
-        const fresh: ChatRequestOptions = { ...upstreamOptions }
-        delete fresh.conversationId
-        delete fresh.continueConversation
-        try {
-          result = await callOnce(fresh)
-        } catch (retryError) {
-          throw isInvalidParamFailure(retryError) ? overflowIfOversized(retryError, prompt) : retryError
-        }
+        // Forget a rejected thread for the next turn. Never replay this one.
+        if (accounting.isContinuationTurn && isInvalidParamFailure(error)) forget()
+        throw overflowIfOversized(error, prompt)
       }
       // Only a completed turn teaches us the thread id; a failed one leaves the
       // previous mapping alone so the next attempt can still continue it.
@@ -1091,9 +1059,7 @@ export function createDoubaoShim(options: DoubaoShimOptions = {}): DoubaoShim {
         model: accounting.modelId,
         durationMs: Math.max(0, Date.now() - chatStartedAt),
       })
-      const kind: DoubaoErrorKind = error instanceof DoubaoUpstreamError
-        ? classifyDoubaoFailure(error)
-        : 'network'
+      const { kind, code, message } = hostFailure(error)
       // A thread the server no longer knows must not be retried forever: drop it
       // so the NEXT turn opens a fresh conversation instead of failing the same
       // way for the next 30 minutes.
@@ -1107,12 +1073,7 @@ export function createDoubaoShim(options: DoubaoShimOptions = {}): DoubaoShim {
       if (lifecycle.clientGone()) return
       // The response has already begun, so the failure can only be reported
       // inside the stream. An error chunk is what pi-ai surfaces to the user.
-      sendRaw({
-        error: {
-          message: (error as Error)?.message ?? 'Doubao upstream failed',
-          type: errorCodeFor(kind, isRetryableFailure(error)),
-        },
-      })
+      sendRaw({ error: { message, type: code, code } })
       if (!res.writableEnded && !res.destroyed) {
         res.write('data: [DONE]\n\n')
         res.end()
@@ -1215,9 +1176,12 @@ export function createDoubaoShim(options: DoubaoShimOptions = {}): DoubaoShim {
       const imageModel = isImageModel(parsed.model)
       const selectedOptions = requestOptions(parsed)
 
-      // Refuse before spending quota when the account has no headroom.
+      // A locally paused turn should generate no preflight traffic either.
+      checkModelAvailability()
       const quota = await fetchQuota(options.resolveCredentials !== undefined ? { credentials } : {})
+      if (res.destroyed || res.writableEnded) return
       if (quota.exhausted) {
+        res.setHeader('x-should-retry', 'false')
         writeOpenAIError(res, 429, 'quota_exhausted',
           '豆包额度已用尽。请等待额度窗口重置，或在豆包客户端中查看额度状态。')
         return
@@ -1352,6 +1316,7 @@ export function createDoubaoShim(options: DoubaoShimOptions = {}): DoubaoShim {
         try {
           result = await chat(prompt, upstreamOptions)
         } catch (error) {
+          if (isContinuationTurn && isInvalidParamFailure(error)) sessions.forget(sessionKey)
           statsTracker.recordFailure({
             model: sent.id,
             durationMs: Math.max(0, Date.now() - chatStartedAt),

@@ -28,7 +28,7 @@
  * and one that reports neither simply has no such row.
  */
 import { loadDoubaoCredentials, type DoubaoCredentials } from './doubao-auth.ts'
-import { buildHeaders, buildQueryUrl, QUOTA_ENDPOINT } from './doubao-upstream.ts'
+import { buildHeaders, buildQueryUrl, CODE_RATE_LIMITED, doubaoBusinessCode, hasDoubaoSliderDecision, QUOTA_ENDPOINT } from './doubao-upstream.ts'
 
 /** Quota results are cached briefly so a chatty session does not hammer the API. */
 export const QUOTA_TTL_MS = 5 * 60 * 1000
@@ -83,6 +83,7 @@ export interface DoubaoQuota {
   fetchedAt: number
   /** Populated when the quota could not be read. */
   error?: string
+  errorKind?: 'request_rejected' | 'risk_challenge'
 }
 
 interface RawWindowLimit {
@@ -174,29 +175,14 @@ export function normalizeWindow(raw: RawWindowLimit, label?: string): QuotaWindo
   }
 }
 
-/**
- * How long a FAILED reading is reused.
- *
- * The quota endpoint is consulted before every chat turn, and a failure used to
- * be forgotten immediately — so an outage cost every single turn another round
- * trip that was going to fail the same way, on the request's critical path. The
- * window is short enough that a recovery is invisible (a turn later) and long
- * enough to stop that fan-out.
- */
-const QUOTA_FAILURE_TTL_MS = 30_000
-
-/**
- * Remember a failed reading, and return it.
- *
- * One helper because all three failure exits (no credentials, HTTP error,
- * thrown) must go through it: a failure that skips the memo is exactly the bug
- * this exists to prevent.
- */
-function rememberFailure(quota: DoubaoQuota): DoubaoQuota {
-  cachedFailure = quota
-  cachedFailureAt = Date.now()
-  return quota
+const MIN_REFRESH_MS = 30_000
+const QUOTA_FAILURE_TTL_MS = 60_000
+interface QuotaCache {
+  result?: DoubaoQuota
+  completedAt?: number
+  pending?: Promise<DoubaoQuota>
 }
+let cache: QuotaCache = {}
 
 /**
  * Read the account's current quota.
@@ -262,24 +248,38 @@ function combineSignals(a: AbortSignal | undefined, b: AbortSignal | undefined):
 export async function fetchQuota(
   options: { force?: boolean; credentials?: DoubaoCredentials; signal?: AbortSignal } = {},
 ): Promise<DoubaoQuota> {
-  const now = Date.now()
-  const useCache = options.credentials === undefined
-  if (useCache && !options.force && cached && now - cached.fetchedAt < QUOTA_TTL_MS) {
-    return cached
+  // Independent callers with their own account or cancellation scope must never
+  // overwrite or cancel the active profile's reading.
+  if (options.credentials || options.signal) return readQuota(options)
+  const current = cache
+  if (current.pending) return current.pending
+  if (current.result && current.completedAt !== undefined) {
+    const ttl = current.result.error !== undefined
+      ? QUOTA_FAILURE_TTL_MS
+      : options.force ? MIN_REFRESH_MS : QUOTA_TTL_MS
+    if (Date.now() - current.completedAt < ttl) return current.result
   }
-  if (useCache && !options.force && cachedFailure !== undefined && now - cachedFailureAt < QUOTA_FAILURE_TTL_MS) {
-    return cachedFailure
+  // Capture the cache object so a late response cannot populate a new profile.
+  current.pending = readQuota({})
+  try {
+    current.result = await current.pending
+    current.completedAt = Date.now()
+    return current.result
+  } finally {
+    delete current.pending
   }
-  const fail = (quota: DoubaoQuota): DoubaoQuota => (useCache ? rememberFailure(quota) : quota)
+}
 
+async function readQuota(options: { credentials?: DoubaoCredentials; signal?: AbortSignal }): Promise<DoubaoQuota> {
+  const now = Date.now()
   const credentials = options.credentials ?? loadDoubaoCredentials()
   if (!credentials.ok) {
-    return fail({
+    return {
       exhausted: false,
       windows: [],
       fetchedAt: now,
       error: credentials.reason ?? '还没有浏览器登录态。请在豆包卡片里点「重新登录」扫码一次。',
-    })
+    }
   }
 
   try {
@@ -297,29 +297,39 @@ export async function fetchQuota(
       const error = response.status === 401 || response.status === 403
         ? `HTTP ${response.status} (session rejected)`
         : `HTTP ${response.status}`
-      return fail({ exhausted: false, windows: [], fetchedAt: now, error })
+      return { exhausted: false, windows: [], fetchedAt: now, error }
     }
     const payload = (await response.json()) as {
       code?: unknown
       msg?: unknown
       message?: unknown
+      extra?: unknown
       data?: RawQuotaData | null
     }
-    if (typeof payload.code === 'number' && payload.code !== 0) {
+    const code = doubaoBusinessCode(payload.code)
+    if (code !== undefined && code !== 0) {
       const msg = typeof payload.msg === 'string' && payload.msg !== ''
         ? payload.msg
         : typeof payload.message === 'string'
           ? payload.message
           : ''
-      const error = payload.code === 710012001
+      if (code === CODE_RATE_LIMITED) {
+        // The quota endpoint also has an explicit legacy slide-verification message.
+        const verified = hasDoubaoSliderDecision(payload.extra)
+          || (payload.extra == null && msg.trim().toLowerCase() === 'slide verify')
+        return {
+          exhausted: false, windows: [], fetchedAt: now,
+          errorKind: verified ? 'risk_challenge' : 'request_rejected',
+          error: verified ? 'Doubao slider verification required (710022004)' : 'Doubao quota request rejected (710022004)',
+        }
+      }
+      const error = code === 710012001
         ? `Doubao session rejected (710012001)${msg ? `: ${msg}` : ''}`
-        : payload.code === 710022004
-          ? `Doubao risk challenge (710022004)${msg ? `: ${msg}` : ''}`
-          : `Doubao quota error ${payload.code}${msg ? `: ${msg}` : ''}`
-      return fail({ exhausted: false, windows: [], fetchedAt: now, error })
+        : `Doubao quota error ${code}${msg ? `: ${msg}` : ''}`
+      return { exhausted: false, windows: [], fetchedAt: now, error }
     }
     if (payload.data === undefined || payload.data === null || typeof payload.data !== 'object') {
-      return fail({ exhausted: false, windows: [], fetchedAt: now, error: 'Doubao quota response missing data' })
+      return { exhausted: false, windows: [], fetchedAt: now, error: 'Doubao quota response missing data' }
     }
 
     // Two sections, one list: the regular windows and the promotional grants
@@ -350,28 +360,15 @@ export async function fetchQuota(
       quota.planActive = payload.data.member_info.hasActiveSubscription
     }
 
-    if (useCache) {
-      cached = quota
-      cachedFailure = undefined
-    }
     return quota
   } catch (error) {
-    return fail({ exhausted: false, windows: [], fetchedAt: now, error: (error as Error).message })
+    return { exhausted: false, windows: [], fetchedAt: now, error: (error as Error).message }
   }
 }
 
-let cached: DoubaoQuota | undefined
-/** The last FAILED reading, reused for {@link QUOTA_FAILURE_TTL_MS}. */
-let cachedFailure: DoubaoQuota | undefined
-let cachedFailureAt = 0
-
-/** Drop the cached reading so the next call hits the server. */
+/** Detach the previous account's cache and any pending read. */
 export function invalidateQuotaCache(): void {
-  cached = undefined
-  // A forced refresh is the user saying "the panel is wrong": it must not be
-  // answered from the failure memo either.
-  cachedFailure = undefined
-  cachedFailureAt = 0
+  cache = {}
 }
 
 /** Convenience lookup for a specific window. */

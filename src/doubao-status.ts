@@ -22,7 +22,7 @@ import {
 } from './doubao-auth.ts'
 import { browserLogin } from './doubao-auth-browser.ts'
 import { doubaoCatalogEntries, type DoubaoModelInfo } from './doubao-catalog.ts'
-import { DOUBAO_CHECKIN_PATH, doubaoCheckinView, doubaoSignin } from './doubao-checkin.ts'
+import { DOUBAO_CHECKIN_PATH, doubaoCheckinView, doubaoSignin, invalidateCheckinCache } from './doubao-checkin.ts'
 export { DOUBAO_CHECKIN_PATH } from './doubao-checkin.ts'
 import { invalidateDiscovery } from './doubao-discovery.ts'
 import { invalidateRenewals } from './doubao-upstream.ts'
@@ -182,6 +182,7 @@ export interface DoubaoQuotaView {
   available: number | null
   fetchedAt: number
   error: string | null
+  errorKind?: 'request_rejected' | 'risk_challenge'
 }
 
 /**
@@ -259,6 +260,7 @@ export async function doubaoQuotaView(options: { force?: boolean } = {}): Promis
     available: remainingTotal(quota),
     fetchedAt: quota.fetchedAt,
     error: quota.error ?? null,
+    ...(quota.errorKind === undefined ? {} : { errorKind: quota.errorKind }),
   }
 }
 
@@ -419,10 +421,7 @@ export function registerDoubaoQuotaRoute(
       if (!guard(req, res, { write: req.method === 'POST' })) return
       // A POST is an explicit user-driven refresh; a GET reads the 5-minute cache.
       const force = req.method === 'POST'
-      if (force) {
-        invalidateQuotaCache()
-        deps.onRefresh?.()
-      }
+      if (force) deps.onRefresh?.()
       try {
         json(res, 200, await doubaoQuotaView(force ? { force: true } : {}))
       } catch (error: unknown) {
@@ -445,11 +444,7 @@ export interface DoubaoCatalogView {
  * Same security posture as the quota route: an allow-list (the static catalog),
  * the same loopback-origin fence, no credential of any kind.
  *
- * `refresh=true` re-reads nothing on purpose — the Doubao catalog is STATIC and
- * cannot be asked upstream which models exist (see `doubao-catalog.ts`). The
- * card's Refresh button therefore re-reads this route, which is the honest
- * behaviour: it refreshes the VIEW, and the card's note tells the user that
- * selection controls picker entries rather than routing.
+ * GET serves the host snapshot. POST explicitly requests a refreshed catalog.
  */
 export function registerDoubaoCatalogRoute(
   ctx: { webServer: WebServerLike },
@@ -468,10 +463,8 @@ export function registerDoubaoCatalogRoute(
         return
       }
       if (!guard(req, res, { write: req.method === 'POST' })) return
-      // A POST drops the discovery memo and triggers a live refresh, so the card's
-      // 刷新 shows models fetched over HTTP or from updated client caches immediately.
+      // Preserve pending reads and the last good snapshot during manual refresh.
       if (req.method === 'POST') {
-        invalidateDiscovery()
         await deps.refreshModels?.()
         deps.onRefreshed?.()
       }
@@ -622,6 +615,7 @@ export function registerDoubaoAuthRoute(
         invalidateCredentialCache()
         invalidateRenewals()
         invalidateQuotaCache()
+        invalidateCheckinCache()
         invalidateDiscovery()
         deps.onSignedIn?.()
         json(res, 200, authView())
@@ -715,7 +709,7 @@ export function registerDoubaoCheckinRoute(
 
       if (req.method === 'GET') {
         try {
-          json(res, 200, await doubaoCheckinView({ force: true }))
+          json(res, 200, await doubaoCheckinView())
         } catch (error: unknown) {
           json(res, 500, { ok: false, error: safeMessage(error) })
         }
@@ -738,7 +732,7 @@ export function registerDoubaoCheckinRoute(
         const result = await doubaoSignin()
         // The card renders the fresh state next to the outcome, so one round
         // trip is enough: the view is re-read after the write.
-        const view = await doubaoCheckinView({ force: true }).catch(() => undefined)
+        const view = result.ok ? await doubaoCheckinView().catch(() => undefined) : undefined
         json(res, 200, { ...result, view })
       } catch (error: unknown) {
         json(res, 500, { ok: false, error: safeMessage(error) })
@@ -746,4 +740,3 @@ export function registerDoubaoCheckinRoute(
     },
   })
 }
-

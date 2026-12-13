@@ -44,7 +44,7 @@ const CAMPAIGN_PARAMS: Record<string, string> = {
 const DETAIL_ENDPOINT = 'https://www.doubao.com/alice/ug/campaign/v3/detail/'
 const CHECKIN_ENDPOINT = 'https://www.doubao.com/alice/ug/campaign/landing/checkin'
 
-/** How long a detail read stays cached. The card refreshes on its own timer. */
+/** Reopening settings within a minute can reuse the same reading. */
 const DETAIL_TTL_MS = 60 * 1000
 
 /**
@@ -102,10 +102,12 @@ interface CampaignDetail {
 }
 
 let cachedDetail: { at: number; value: CampaignDetail } | undefined
+let pendingDetail: Promise<CampaignDetail> | undefined
 
 /** Drop the detail cache (after a sign-in, or on an explicit refresh). */
 export function invalidateCheckinCache(): void {
   cachedDetail = undefined
+  pendingDetail = undefined
 }
 
 /** Today's date in Beijing, which is the day the campaign counts. */
@@ -172,17 +174,29 @@ async function postCampaign(
 
 /** Read the campaign detail, honouring the short cache. */
 async function readDetail(force: boolean): Promise<CampaignDetail> {
-  if (!force && cachedDetail !== undefined && Date.now() - cachedDetail.at < DETAIL_TTL_MS) {
+  if (pendingDetail) return pendingDetail
+  if (!force && cachedDetail !== undefined && Date.now() - cachedDetail.at < DETAIL_TTL_MS
+      && beijingDate(cachedDetail.at) === beijingDate()) {
     return cachedDetail.value
   }
+  const pending = fetchDetail()
+  pendingDetail = pending
+  try {
+    const value = await pending
+    if (pendingDetail === pending) cachedDetail = { at: Date.now(), value }
+    return value
+  } finally {
+    if (pendingDetail === pending) pendingDetail = undefined
+  }
+}
+
+async function fetchDetail(): Promise<CampaignDetail> {
   const { status, payload } = await postCampaign(DETAIL_ENDPOINT, { campaign_group_code: CAMPAIGN_GROUP })
   if (status === 401) throw new Error('login_expired')
   if (payload.code !== 0) {
     throw new Error(classify(payload, status))
   }
-  const value = (payload.data ?? {}) as CampaignDetail
-  cachedDetail = { at: Date.now(), value }
-  return value
+  return (payload.data ?? {}) as CampaignDetail
 }
 
 /** Map a detail payload onto the card view. Pure, so it is testable offline. */

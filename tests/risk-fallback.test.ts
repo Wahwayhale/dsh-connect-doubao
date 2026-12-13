@@ -1,8 +1,4 @@
-/**
- * A risk challenge on the direct path must not end the turn while the official
- * page can still answer it — measured 2026-11-26: the direct path was refused
- * while the same account answered normally through the page.
- */
+/** Stop on failure. A different delivery channel must not replay the turn. */
 import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -64,12 +60,21 @@ function challenge(): Response {
   )
 }
 
-describe('automatic fallback to the official page', () => {
-  it('answers through the page instead of failing the turn', async () => {
-    vi.stubGlobal('fetch', vi.fn(async () => challenge()))
-    const result = await streamChat('hello', { credentials })
-    expect(result.text).toBe('from-page')
-    expect(relay.calls).toBe(1)
+describe('single submission on failure', () => {
+  it('stops at a challenge even when a second channel is available', async () => {
+    const send = vi.fn(async () => challenge())
+    vi.stubGlobal('fetch', send)
+    await expect(streamChat('hello', { credentials })).rejects.toMatchObject({ code: 710022004 })
+    expect(send).toHaveBeenCalledTimes(1)
+    expect(relay.calls).toBe(0)
+  })
+
+  it('does not replay a failed task as a plain chat or poll after it ended', async () => {
+    const send = vi.fn(async () => new Response('event: STREAM_ERROR\ndata: {"error_code":710010702}\n\n'))
+    vi.stubGlobal('fetch', send)
+    await expect(streamChat('task', { credentials, taskMode: true })).rejects.toMatchObject({ code: 710010702 })
+    expect(send).toHaveBeenCalledTimes(1)
+    expect(relay.calls).toBe(0)
   })
 
   it('does not touch the page when it is unavailable', async () => {

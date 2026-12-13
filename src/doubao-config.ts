@@ -1,9 +1,8 @@
 /**
  * Persisted settings for the Doubao plugin.
  *
- * ONE field on purpose. Doubao takes no credentials, no region, no pool and no
- * multipliers — the only thing a user can meaningfully configure is which catalog
- * entries appear in DSH's model picker.
+ * The Host presents these settings as volatile references. The adapter and
+ * persisted settings file use plain snapshots.
  *
  * IMPORTANT: the schema lives in its own module so the browser half can mirror
  * the field name without importing anything Node-side. The Loader reads `Config`
@@ -13,7 +12,7 @@
  */
 import z from '@deepseek-ai/schemastery'
 
-/** The single settings field. Mirrored by the card as `enabledModelIds`. */
+/** Model selection field mirrored by the card. */
 export const ENABLED_MODEL_IDS_FIELD = 'enabledModelIds'
 
 /** Shape of this plugin's settings. */
@@ -113,41 +112,30 @@ export function isConfigured(config: unknown): boolean {
  * schemastery is a peer dependency resolved from the Harness at runtime and is
  * never bundled (see tsdown.config.ts).
  */
-/**
- * Mark one schema field as volatile.
- *
- * This is what makes the field WRITABLE from a settings form at all. The host
- * only surfaces volatile fields (`Forms expose only volatile fields from
- * active, uniquely addressed profile entries`), and its write gate rejects
- * everything else:
- *
- *   Plugin entry "<id>" has no volatile fields
- *
- * — which is exactly why `settings.describe()` listed 33 namespaces and this
- * plugin's was the one missing: the namespace is derived from the marker, not
- * from the Loader entry. The comparison plugin states the failure verbatim:
- * "the scope's `set()` still resolves — so the card would look like it saved
- * and silently revert", which is precisely the symptom that started this hunt.
- *
- * `volatile()` ships in schemastery 3.18.3+ and the peer range requires
- * >=3.18.4, so the function probe is a safety net rather than the normal path;
- * it degrades to the bare schema on an older resolution instead of throwing.
- */
-function asVolatile<T>(schema: T): T {
-  const candidate = schema as unknown as { volatile?: () => T }
-  return typeof candidate.volatile === 'function' ? candidate.volatile() : schema
-}
-
-export const Config: z<DoubaoSettings> = z.object({
-  enabledModelIds: asVolatile(z.array(z.string()).default([]))
+export const Config = z.object({
+  enabledModelIds: z.array(z.string()).default([]).volatile()
     .description('Catalog ids enabled in the DSH model picker. Doubao routes upstream by content, so this selects which entries are offered, never which model answers. Empty means "not yet configured" and serves the whole catalog.'),
-  toolEmulation: asVolatile(z.boolean().default(true))
+  toolEmulation: z.boolean().default(true).volatile()
     .description('使用提示词模拟工具调用（OpenAI tools → doubao-tool 围栏 → tool_calls），让豆包及客户端接入的第三方模型能驱动 Harness 的本地工具。默认开启。'),
-  autoCheckin: asVolatile(z.boolean().default(false))
+  autoCheckin: z.boolean().default(false).volatile()
     .description('每天自动签到并领取奖励（北京时间 09:00 后，每小时重试一次，最多 3 次）。签到本身是幂等的，重复调用不会重复发奖。默认关闭。'),
-  profileDir: asVolatile(z.string().default(''))
+  profileDir: z.string().default('').volatile()
     .description('豆包客户端 User Data 目录。留空表示自动探测（%LOCALAPPDATA%、%APPDATA%、运行中客户端的 --user-data-dir、全盘扫描）。只有当豆包把数据放在自动探测找不到的位置时才需要填。'),
 })
+
+/** DSH 0.3 updates these references in place before notifying the plugin. */
+export type DoubaoLoaderSettings = ReturnType<typeof Config>
+
+/** Read a fresh snapshot while retaining plain settings for direct callers. */
+export function loaderSettings(config: DoubaoLoaderSettings | Partial<DoubaoSettings>): DoubaoSettings {
+  const { enabledModelIds, toolEmulation, autoCheckin, profileDir } = config
+  return {
+    enabledModelIds: Array.isArray(enabledModelIds) ? [...enabledModelIds] : [...(enabledModelIds?.get() ?? [])],
+    toolEmulation: typeof toolEmulation === 'boolean' ? toolEmulation : toolEmulation?.get() ?? true,
+    autoCheckin: typeof autoCheckin === 'boolean' ? autoCheckin : autoCheckin?.get() ?? false,
+    profileDir: typeof profileDir === 'string' ? profileDir : profileDir?.get() ?? '',
+  }
+}
 
 /**
  * The ticked ids, or `undefined` when the field is ABSENT.

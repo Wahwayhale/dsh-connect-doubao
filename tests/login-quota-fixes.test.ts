@@ -15,6 +15,7 @@ import { browserCandidates } from '../src/doubao-auth-browser.ts'
 import { fetchQuota, invalidateQuotaCache } from '../src/doubao-quota.ts'
 import { applyRenewals, invalidateRenewals } from '../src/doubao-upstream.ts'
 import { classifyQuotaView, type DoubaoQuotaView } from '../src/client/contract.ts'
+import { zh, en } from '../src/client/locales.ts'
 
 const sampleCreds = {
   ok: true,
@@ -134,6 +135,11 @@ describe('quota error & classifier fixes', () => {
     const cases = [
       { body: { code: 710012001, msg: 'expired', data: null }, expectedState: 'session_dead' },
       { body: { code: 710022004, msg: 'slide verify', data: null }, expectedState: 'risk_challenge' },
+      { body: { code: 710022004, msg: 'rate limit', data: null }, expectedState: 'request_rejected' },
+      { body: { code: '710022004', data: null }, expectedState: 'request_rejected' },
+      { body: { code: 710022004, extra: { decision: { type: 'verify', subtype: 'slide' } } }, expectedState: 'request_rejected' },
+      { body: { code: 710022004, msg: 'extra.decision: rate limit', extra: { decision: 'unknown' } }, expectedState: 'request_rejected' },
+      { body: { code: 710022004, extra: { decision: { from: 'shark_admin', type: 'verify', subtype: 'slide' } } }, expectedState: 'risk_challenge' },
       { body: { code: 50001, msg: 'quota backend down', data: null }, expectedState: 'network' },
       { body: { code: 0, data: null }, expectedState: 'network' },
     ] as const
@@ -154,8 +160,26 @@ describe('quota error & classifier fixes', () => {
         available: null,
         fetchedAt: quota.fetchedAt,
         error: quota.error ?? null,
+        ...(quota.errorKind && { errorKind: quota.errorKind }),
       }
       expect(classifyQuotaView(view)).toBe(testCase.expectedState)
+      if (testCase.expectedState === 'request_rejected') {
+        expect(view.error).not.toMatch(/rate limit|extra[.]decision|slider|risk challenge/i)
+        const legacy = { ...view }
+        delete legacy.errorKind
+        expect(classifyQuotaView({ ...legacy, error: 'Doubao risk challenge (710022004): rate limit' })).toBe('request_rejected')
+        expect(classifyQuotaView({ ...legacy, error: 'HTTP 429' })).toBe('quota_throttled')
+      }
+    }
+  })
+
+  it('offers actionable quota guidance in both languages', () => {
+    for (const copy of [zh, en]) {
+      expect(copy['account.request_rejected']).toContain(copy['quota.refresh'])
+      expect(copy['account.request_rejected']).not.toMatch(/slider|滑块|限流|--verify|extra[.]decision/i)
+      expect(copy['account.quota_throttled']).not.toMatch(/710022004|slider|滑块/i)
+      expect(copy['account.risk_challenge']).toMatch(/slider|滑块/i)
+      expect(copy['account.risk_challenge']).not.toMatch(/弹出的|just opened/)
     }
   })
 

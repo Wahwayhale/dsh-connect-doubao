@@ -112,6 +112,7 @@ afterEach(() => {
   for (const cleanup of effectCleanups.splice(0)) {
     try { cleanup() } catch {}
   }
+  vi.useRealTimers()
   vi.unstubAllGlobals()
   vi.restoreAllMocks()
 })
@@ -124,6 +125,31 @@ function jsonRes(body: unknown, status = 200): Response {
 }
 
 describe('DoubaoQuotaCard honest loading/error presentation', () => {
+  it('reads once on open and stays idle for an hour, including tab changes', async () => {
+    vi.useFakeTimers()
+    const handlers = new Set<() => void>()
+    document.addEventListener = vi.fn((type, handler) => {
+      if (type === 'visibilitychange') handlers.add(handler as () => void)
+    }) as typeof document.addEventListener
+    const reads: string[] = []
+    vi.stubGlobal('fetch', vi.fn(async (url: string, init?: RequestInit) => {
+      reads.push(`${init?.method ?? 'GET'} ${url}`)
+      return jsonRes({ ok: false, models: [], error: 'test' })
+    }))
+    renderCard(translator(zh))
+    for (const fn of effectQueue.splice(0)) {
+      const cleanup = fn()
+      if (typeof cleanup === 'function') effectCleanups.push(cleanup as () => void)
+    }
+    await vi.advanceTimersByTimeAsync(0)
+    const opening = [...reads]
+    expect(opening.filter(line => line.endsWith(DOUBAO_QUOTA_PATH))).toEqual([`GET ${DOUBAO_QUOTA_PATH}`])
+    expect(opening).toContain(`GET ${DOUBAO_CATALOG_PATH}`)
+    for (let i = 0; i < 5; i++) for (const handler of handlers) handler()
+    await vi.advanceTimersByTimeAsync(3_600_000)
+    expect(reads).toEqual(opening)
+  })
+
   it('shows loading state (never DPAPI failure) while quota is pending, and shows real quota error without blaming DPAPI when signed in', async () => {
     let resolveQuota!: (res: Response) => void
     let quotaCalls = 0
