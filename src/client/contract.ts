@@ -62,6 +62,7 @@ export interface DoubaoQuotaView {
   fetchedAt: number
   /** Host-side failure text, or null. */
   error: string | null
+  errorKind?: 'request_rejected' | 'risk_challenge'
 }
 
 /**
@@ -85,6 +86,8 @@ export type DoubaoAccountState =
   | 'session_dead'
   /** Risk-control slider. Only the Doubao app can clear it. */
   | 'risk_challenge'
+  | 'request_rejected'
+  | 'quota_throttled'
   /** Quota fully consumed; the window must reset. */
   | 'exhausted'
   /** Network/timeout reaching Doubao. */
@@ -99,11 +102,8 @@ export interface ClassifyQuotaOptions {
 /**
  * Classify the payload into one account state.
  *
- * Classification is done from the HOST's error text plus the view's own shape,
- * because the host is the only side that can see the upstream error class. The
- * text is matched loosely on purpose: the host owns the wording, this side owns
- * the presentation, and a wording change must degrade to `network` rather than
- * crash the card.
+ * Prefer the structured verdict. Older hosts send only error text, including
+ * a generic risk label for code 710022004 even without a verification decision.
  */
 export function classifyQuotaView(
   view: DoubaoQuotaView | undefined,
@@ -122,7 +122,9 @@ export function classifyQuotaView(
     return 'unreadable'
   }
   if (view.ok) return view.exhausted ? 'exhausted' : 'ok'
+  if (view.errorKind === 'risk_challenge' || view.errorKind === 'request_rejected') return view.errorKind
   const text = (view.error ?? '').toLowerCase()
+  if (/710022004/.test(text)) return 'request_rejected'
   // A missing profile or a failed decrypt is a LOCAL read failure, not a
   // sign-out: re-logging into the app changes nothing.
   if (/dpapi|decrypt|unprotect|password data|encrypted_key|local state|无法解密|无法读取|格式损坏/i.test(text)) return 'unreadable'
@@ -130,8 +132,9 @@ export function classifyQuotaView(
   // The host's own "no browser session yet" text is Chinese, and so are the
   // upstream hints, so both languages are matched: a session problem misread as
   // a network problem sends the user to check their Wi-Fi instead of scanning.
+  if (/rate.?limit|http 429/i.test(text)) return 'quota_throttled'
   if (/session cookie|sign in|login|还没有浏览器登录态|credentials unavailable|登录态|重新登录/i.test(text)) return 'signed_out'
-  if (/710022004|risk|slider|captcha|rate.?limit|风控|滑块/i.test(text)) return 'risk_challenge'
+  if (/slider|captcha|滑块/i.test(text)) return 'risk_challenge'
   return 'network'
 }
 
@@ -212,6 +215,14 @@ export const DOUBAO_CATALOG_PATH = '/plugins/dsh-connect-doubao/catalog'
  * `dsh-connect-trae` also use.
  */
 export const DOUBAO_SAVE_PATH = '/plugins/dsh-connect-doubao/__save'
+
+/** Settings field holding the automatic sign-in switch. */
+export const DOUBAO_AUTO_CHECKIN_FIELD = 'autoCheckin'
+
+/** Read the automatic sign-in switch out of a settings snapshot; default false. */
+export function autoCheckinOf(config: unknown): boolean {
+  return (config as { autoCheckin?: unknown } | undefined)?.autoCheckin === true
+}
 
 /** Settings field holding the ticked entry ids. */
 export const DOUBAO_ENABLED_MODELS_FIELD = 'enabledModelIds'
@@ -362,6 +373,54 @@ export interface DoubaoStatsView {
   byModel: DoubaoModelStatsView[]
   sessions: DoubaoSessionStatsEntryView[]
   lastTurn: DoubaoLastTurnStatsView | null
+}
+
+/* ------------------------------------------------------------------ *
+ * Daily sign-in
+ * ------------------------------------------------------------------ */
+
+/** Host route serving the daily sign-in state and performing the sign-in. */
+export const DOUBAO_CHECKIN_PATH = '/plugins/dsh-connect-doubao/checkin'
+
+/**
+ * Today's sign-in state.
+ *
+ * `unknown` is distinct from `unsigned` on purpose: the detail read can fail
+ * while the session is healthy, and telling the user "not signed in" there
+ * would send them to press a button that cannot fix it.
+ */
+export type DoubaoCheckinState = 'signed' | 'unsigned' | 'unknown'
+
+export interface DoubaoCheckinView {
+  ok: boolean
+  state: DoubaoCheckinState
+  /** Beijing-time date the state refers to, `YYYY-MM-DD`. */
+  date: string | null
+  continuousDays: number | null
+  totalDays: number | null
+  /** Points granted by today's sign-in, when the server reports it. */
+  rewardAmount: number | null
+  /** Rewards waiting to be claimed (not claimed by this card). */
+  claimableCount: number
+  /** Total points earned in the campaign so far. */
+  totalEarned: number | null
+  /** Coarse failure class; null on success. Never a raw upstream string. */
+  reason: string | null
+  detail: string | null
+}
+
+/** What `POST {"action":"signin"}` answers. */
+export interface DoubaoSignedInView {
+  ok: boolean
+  /** True when today's sign-in was already recorded — nothing new was granted. */
+  alreadySigned: boolean
+  rewardAmount: number
+  continuousDays: number | null
+  date: string | null
+  reason: string | null
+  detail: string | null
+  /** Fresh state after the write; absent when the re-read failed. */
+  view?: DoubaoCheckinView
 }
 
 /** Format large token totals compactly for the card UI. */

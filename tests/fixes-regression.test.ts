@@ -154,7 +154,10 @@ describe('image generation regressions', () => {
         }
         if (url.includes('/chat/completion')) {
           capturedBodies.push(JSON.parse(String(init?.body ?? '{}')) as Record<string, any>)
-          const isImage = capturedBodies.at(-1)?.ext?.input_skill === inputSkillOf('imageGen')
+          // Measured 2026-12-11: the app's own image request carries NO
+          // `input_skill` at all — only `option.chat_ability`. Keying this
+          // stub off `input_skill` made every image turn look like chat.
+          const isImage = capturedBodies.at(-1)?.option?.chat_ability?.ability_type === 3
           return sseResponse([
             frame('SSE_ACK', { ack_client_meta: { conversation_id: 'conv-prev-text' } }),
             frame(
@@ -232,7 +235,15 @@ describe('image generation regressions', () => {
     expect(json2.choices[0]?.message.content).toContain('https://example.invalid/cat.png')
 
     const imgReq = capturedBodies[1]
-    expect(imgReq?.ext?.input_skill).toBe(inputSkillOf('imageGen'))
+    // An image turn is marked by `chat_ability`, and MUST NOT also carry
+    // `input_skill`: sending both is 710020202 `common invalid param`.
+    expect(imgReq?.ext?.input_skill).toBeUndefined()
+    expect(imgReq?.option?.chat_ability?.ability_type).toBe(3)
+    const abilityParam = JSON.parse(String(imgReq?.option?.chat_ability?.ability_param)) as {
+      ability_param?: { model?: string; input_box_content?: { reply_message_format?: string } }
+    }
+    expect(abilityParam.ability_param?.model).toBeTruthy()
+    expect(abilityParam.ability_param?.input_box_content?.reply_message_format).toBe('生成图片：%s')
     expect(imgReq?.ext?.use_deep_think).toBe('0')
     expect(imgReq?.option?.need_deep_think).toBe(0)
     expect(imgReq?.option?.aggregate_params?.conversation_mode).toBe('')

@@ -7,6 +7,10 @@
 > There is exactly one way in: **one browser QR sign-in**. Windows x64 only — the
 > session is sealed locally with Windows DPAPI.
 
+**0.8.7 requires DSH `>=0.3.0-rc.1 <0.4.0-0`.** If you use DSH 0.2, keep plugin version 0.8.5.
+The update preserves your sign-in and settings. Chat, task and image requests share a queue
+with at least eight seconds between starts by default. The screenshots below show an earlier version.
+
 [![npm version](https://img.shields.io/npm/v/dsh-connect-doubao.svg)](https://www.npmjs.com/package/dsh-connect-doubao)
 [![license](https://img.shields.io/npm/l/dsh-connect-doubao.svg)](./LICENSE)
 [![dshfind](https://img.shields.io/badge/dshmarket-dshfind-blueviolet)](https://dshfind.dev)
@@ -55,8 +59,12 @@ With no session the plugin fails loudly ("还没有浏览器登录态…") rathe
 - **Deep thinking on by default** — no extra switch: non-task models send
   `need_deep_think: 3` on every turn, task models keep the captured `10001`. Set
   `DSH_DOUBAO_DEEP_THINK=0` to turn it back off.
-- **Read-only quota panel** — 5-hour, weekly and activity-grant windows as bars, each
-  with a **reset countdown**; manual refresh plus a 5-minute automatic poll.
+- **Request pacing** — Chat, tasks and image generation share a single queue per host.
+  Model requests start at least eight seconds apart by default. Check completed steps
+  before resuming a failed task. The plugin does not replay failed turns automatically.
+- **Read-only quota panel** — The panel reads on open, counts down locally and supports
+  manual refresh. Normal reads use a five-minute cache. Repeat clicks within 30 seconds
+  share the latest reading.
 - **Model checklist** — ticked entries appear in DSH's model picker and are sent as
   `model_item_key`.
 - **Account status line** — distinguishes signed in / not signed in / sign-in could
@@ -215,7 +223,7 @@ dsh plugin --profile desktop add "E:\path\to\dsh-connect-doubao"
 
 | Component | Version |
 | --- | --- |
-| DeepSeek Harness | `>=0.1.7-rc.1 <0.3.0-0` (verified on `0.2.0-rc.2`) |
+| DeepSeek Harness | `>=0.3.0-rc.1 <0.4.0-0` |
 | `@earendil-works/pi-ai` | `>=0.85.0 <0.88.0` (host runs `0.87.1`) |
 | Node.js | `^22.19.0 \|\| >=24.0.0` |
 

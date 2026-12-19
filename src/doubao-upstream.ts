@@ -18,19 +18,17 @@
  * Frames are three lines — `id:`, `event:`, `data:` — followed by a blank
  * line, so a generic `data:`-only SSE parser silently drops everything.
  */
-import { randomUUID } from 'node:crypto'
+import { randomInt, randomUUID } from 'node:crypto'
+import { readInstalledClientIdentity } from './doubao-client-identity.ts'
 import { appendFileSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { appendFile, mkdir, writeFile } from 'node:fs/promises'
 import { hostname, homedir, tmpdir } from 'node:os'
-import {
-  browserRelayAvailable,
-  browserRelayChat,
-  browserRelayEnabled,
-} from './doubao-browser-relay.ts'
-import { dirname, isAbsolute, join, relative as relativeTo } from 'node:path'
+import { browserRelayChat, browserRelayEnabled } from './doubao-browser-relay.ts'
+import { basename, dirname, isAbsolute, join, relative as relativeTo } from 'node:path'
 import {
   findDoubaoUserDataDir,
   loadDoubaoCredentials,
+  saveBrowserCredentials,
   CORE_AUTH_COOKIE_NAMES,
   REQUIRED_COOKIE_NAMES,
   type DoubaoCredentials,
@@ -67,16 +65,20 @@ export const TOOL_LOCAL_COMPLETE_ENDPOINT =
 export const ACTION_BAR_BRIEF_LIST_ENDPOINT =
   'https://www.doubao.com/alice/slot/action_bar_v3/brief_list'
 
+/** The installed client's identity, read from disk at runtime. */
+const installedClient = readInstalledClientIdentity()
+
 /**
- * Client version strings. These are the desktop app build this was last
- * verified against (M9), and they MOVE with every Doubao release — a newer app
+ * Client version strings. These MOVE with every Doubao release — a newer app
  * sends different values here and a very old one will eventually stop being
- * accepted. Re-check them whenever Doubao auto-updates; the risk-control layer
- * compares them against the session it sees.
+ * accepted; the risk-control layer compares them against the session it sees.
+ * They are read from the INSTALLED client at runtime, so an auto-update is
+ * picked up without rebuilding. The literals are only the fallback for a
+ * machine without the client installed.
  */
-export const DOUBAO_VERSION = '2.31.4'
-export const RUNTIME_VERSION = '3.39.0'
-const CHROMIUM_VERSION = '147.0.7727.149'
+export const DOUBAO_VERSION = installedClient.pcVersion || '2.31.4'
+export const RUNTIME_VERSION = installedClient.runtimeVersion || '3.39.0'
+const CHROMIUM_VERSION = installedClient.chromiumVersion || '147.0.7727.149'
 
 /**
  * Frozen, non-secret client identity.
@@ -90,10 +92,15 @@ export const CLIENT_PARAMS = {
   real_aid: '582478',
   version_code: '20800',
   pc_version: DOUBAO_VERSION,
-  device_id: '2697515174213273',
-  tea_uuid: '2697515174213273',
+  // The device id belongs to the installed client; the frozen literal was a
+  // different install's id and reads as a foreign device to risk control.
+  device_id: installedClient.deviceId || '2697515174213273',
+  tea_uuid: installedClient.deviceId || '2697515174213273',
+  // The web_id belongs to THIS identity (aid 582478, desktop platform).
+  // It cannot be derived offline — it only appears in the client's own
+  // traffic — so it stays as captured until a fresh capture replaces it.
   web_id: '7677868049198630415',
-  fp: 'verify_2697515174213273',
+  fp: `verify_${installedClient.deviceId || '2697515174213273'}`,
   chromium_version: CHROMIUM_VERSION,
   runtime_version: RUNTIME_VERSION,
   channel: 'win',
@@ -130,7 +137,7 @@ let cachedBrowserFingerprint: DoubaoBrowserFingerprint | null | undefined
 /** Warn at most once per process about a missing web identity. */
 let warnedMissingFingerprint = false
 
-function browserFingerprint(): DoubaoBrowserFingerprint | null {
+export function browserFingerprint(): DoubaoBrowserFingerprint | null {
   if (cachedBrowserFingerprint !== undefined) return cachedBrowserFingerprint
   try {
     const path = join(homedir(), '.dsh', 'doubao-browser-fingerprint.json')
@@ -140,6 +147,20 @@ function browserFingerprint(): DoubaoBrowserFingerprint | null {
     cachedBrowserFingerprint = null
   }
   return cachedBrowserFingerprint
+}
+
+/**
+ * Drop the cached web identity.
+ *
+ * A successful sign-in writes a NEW fingerprint (it may belong to another
+ * browser install, hence another device_id/UA). Keeping the old cached object
+ * in this process would pair the freshly issued cookies with the previous
+ * identity — exactly the mismatch 710022004 is made of. The login route calls
+ * this right after saving the new session.
+ */
+export function invalidateBrowserFingerprint(): void {
+  cachedBrowserFingerprint = undefined
+  warnedMissingFingerprint = false
 }
 
 function clientParam(name: keyof typeof CLIENT_PARAMS): string {
@@ -376,12 +397,6 @@ export interface ChatRequestOptions {
    */
   taskMode?: boolean
   /**
-   * Serve this turn through the official page even though the relay switch is
-   * off. Used only by the risk-control rescue, which has already proved that
-   * the direct path is being challenged.
-   */
-  forceRelay?: boolean
-  /**
    * Ask for the 深度思考 pass (probe knob; see `buildChatBody`).
    */
   deepThink?: boolean
@@ -436,21 +451,27 @@ export function taskWorkspaceOf(options: ChatRequestOptions): string {
  * Build `ext.general_task_param` — the field that makes a turn a 工作任务.
  *
  * Transcribed field-for-field from a real 「工作任务 · 本地电脑」 request the
- * desktop client sent on 2026-09-15 (recovered from the app's own IndexedDB
- * message store), then reduced to what is portable:
+ * desktop client sent (capture `41476.2024`, and the 2026-09-15 IndexedDB
+ * sample it was cross-checked against):
  *
+ *   action                   0 on a fresh submission
  *   thread_local_message_id  the local message id being submitted
  *   client_option            the workspace and the sandbox/authorisation policy
  *   runtime_type             2 — Local_PC; the cloud VM would be 1
  *   agent_task_param         the same facts again, device-side
- *   agent_task_param_change  all false: nothing is being switched mid-thread
+ *   server_do_compare        true — the server cross-checks that identity
  *
  * Paths are computed from THIS machine rather than copied, because the cloud
  * plans against them: a workspace that does not exist here would make the task
- * fail inside the runtime instead of at submit time. `local_device_id` and
- * `local_app_id` reuse the frozen client identity already in {@link CLIENT_PARAMS}
- * — the captured request carries the same two values, so they are the same
- * install identity and not per-request state.
+ * fail inside the runtime instead of at submit time.
+ *
+ * `local_device_id` / `local_app_id` come from {@link CLIENT_PARAMS}, NOT from
+ * the captured browser fingerprint. The two are different identities on
+ * purpose: the fingerprint is the WEB install that owns the session cookies,
+ * while these two are the DESKTOP install the task runtime lives in. The real
+ * client sends `2697515174213273` / `582478` here even though its own query
+ * carries the web ids, so overriding them with the fingerprint values is what
+ * makes `server_do_compare` fail.
  */
 export function buildGeneralTaskParam(
   localMessageId: string,
@@ -462,13 +483,14 @@ export function buildGeneralTaskParam(
     ? join(tmpdir(), 'dsh-doubao-agent-workspace')
     : join(userData, 'Default', '.doubao', 'agent_mode', 'workspace')
   return {
+    action: 0,
     thread_local_message_id: [localMessageId],
     client_option: {
       shared_folder_path: [workspace, agentWorkspace],
       enable_sandbox: true,
       os: process.platform === 'win32' ? 'Windows' : process.platform,
       client_env_id: CLIENT_ENV_ID,
-      sandbox_id: `route-${randomUUID()}`,
+      sandbox_id: `sandbox-${randomUUID()}`,
       workspace,
       agent_workspace: {
         agent_workspace: agentWorkspace,
@@ -477,22 +499,31 @@ export function buildGeneralTaskParam(
       sandbox_auth_type: TASK_SANDBOX_AUTH_ALLOW_ALL,
     },
     runtime_type: TASK_RUNTIME_LOCAL_PC,
-    need_modify_conversation: false,
     agent_task_param: {
       runtime_type: TASK_RUNTIME_LOCAL_PC,
-      device_name: hostname(),
-      workspace,
-      local_device_id: clientParam('device_id'),
-      local_app_id: clientParam('aid'),
       sandbox_auth_type: TASK_SANDBOX_AUTH_ALLOW_ALL,
+      device_name: hostname(),
+      folder_name: '',
+      local_app_id: CLIENT_PARAMS.aid,
+      local_device_id: CLIENT_PARAMS.device_id,
+      workspace,
     },
-    agent_task_param_change: {
-      runtime_changed: false,
-      device_changed: false,
-      sandbox_auth_type_changed: false,
-    },
+    // The client sends this on every task turn: the server cross-checks the
+    // identity it is handed (local_device_id / workspace) against the install
+    // the session was issued to. Omitting it was one difference between a task
+    // that runs and a 710022004.
+    server_do_compare: true,
     ...(prompt !== undefined
-      ? { task_input_json: JSON.stringify({ text: prompt, files: [], skills: [] }) }
+      ? {
+        task_input_json: JSON.stringify({
+          agents_md: { files: [], state: 2 },
+          schema_version: 1,
+          home_dir: homedir() + '\\',
+          project_context: {},
+          pwsh_version: '7.6.4',
+          localConnectors: [],
+        }),
+      }
       : {}),
   }
 }
@@ -521,6 +552,26 @@ export function buildGeneralTaskParam(
  * Deliberately ONLY the prefix: appending extra instructions makes Doubao read
  * them as part of the subject and drop the picture entirely (measured).
  */
+/**
+ * The Seedream model name to put in `chat_ability.ability_param.model`.
+ *
+ * The overlay written by `doubao_imagemodels.py --sync` names the version the
+ * server currently offers, so a new Seedream release needs no code change.
+ * Falls back to the last version verified against the app.
+ */
+export function imageAbilityModel(): string {
+  try {
+    const raw = readFileSync(join(homedir(), '.dsh', 'dsh-connect-doubao', 'image-models.json'), 'utf8')
+    const parsed = JSON.parse(raw) as { model_name?: unknown; label?: unknown }
+    if (typeof parsed.model_name === 'string' && parsed.model_name.trim() !== '') {
+      return parsed.model_name.trim()
+    }
+  } catch {
+    // No overlay: fall through to the known-good name.
+  }
+  return 'Seedream 5.5'
+}
+
 export function withImagePrefix(prompt: string, options: ChatRequestOptions = {}): string {
   const isImageTurn = options.skill === 'imageGen' || options.modelKey === DOUBAO_IMAGE_MODEL_ID
   if (!isImageTurn) return prompt
@@ -697,6 +748,34 @@ export function buildChatBody(prompt: string, options: ChatRequestOptions = {}) 
         reasoning_effort: String(level.level),
         provider_id: '',
       },
+      // The image capability the APP actually sends.
+      //
+      // `ext.input_skill` is no longer enough: measured 2026-12-11 the server
+      // answered 「我目前不能直接生成图片」 for a skill_type:3 turn while the app
+      // itself still drew. The app's own request carries `option.chat_ability`
+      // naming the Seedream model and `reply_message_format: "生成图片：%s"` —
+      // that pair is what routes the turn into the image pipeline. The app sends
+      // NO input_skill for image turns; sending both is 710020202.
+      ...(options.skill === 'imageGen' || options.modelKey === DOUBAO_IMAGE_MODEL_ID
+        ? {
+            chat_ability: {
+              ability_type: 3,
+              ability_param: JSON.stringify({
+                ability_param: {
+                  model: imageAbilityModel(),
+                  ratio: 'auto',
+                  input_box_content: {
+                    // The raw prompt: the 「生成图片：」 form is what the app puts on
+                    // the SENT text, while this field carries the user's own words.
+                    user_input_content: prompt.replace(/^\s*生成图片：/, ''),
+                    reply_message_format: '生成图片：%s',
+                  },
+                },
+                ability_type: 1,
+              }),
+            },
+          }
+        : {}),
     },
     client_meta: {
       local_conversation_id: `local_${randomUUID()}`,
@@ -726,10 +805,17 @@ export function buildChatBody(prompt: string, options: ChatRequestOptions = {}) 
       // reply into a creation block with generated images. A JSON STRING — the
       // client stringifies it the same way, and a nested object is a shape the
       // server never sees from the app.
+      //
+      // NOT for an image turn: measured 2026-12-11, the app's own image request
+      // carries NO `input_skill` at all — only `chat_ability`. Sending both makes
+      // the server reject the turn with 710020202 `common invalid param`.
       ...(() => {
         const encoded = inputSkillOf(options.skill)
-        return encoded === undefined ? {} : { input_skill: encoded }
+        if (encoded === undefined) return {}
+        if (options.skill === 'imageGen') return {}
+        return { input_skill: encoded }
       })(),
+      // The image capability belongs to `option`, not `ext` — see chatAbilityOf().
     },
   }
 }
@@ -1250,17 +1336,21 @@ export async function applyTaskBookkeeping(
 async function runToolLocalResponder(
   uniqueKey: string,
   credentials: DoubaoCredentials,
-  isStreamDone: () => boolean,
+  pollSignal: AbortSignal,
   signal: AbortSignal | undefined,
   declaredTools: readonly InboundTool[],
   onToolCalls: (calls: EmulatedToolCall[]) => void,
 ): Promise<boolean> {
   let localOperationRejected = false
-  const msToken = credentials.pairs.get('msToken')
   // Same identity as the task turn that produced these calls: the session is a
   // web session, and a second identity here would be the same mismatch again.
-  const postToolJson = async (endpoint: string, payload: unknown): Promise<Record<string, any> | undefined> => {
-    const url = buildQueryUrl(endpoint, msToken)
+  const postToolJson = async (endpoint: string, payload: unknown, requestSignal = signal): Promise<Record<string, any> | undefined> => {
+    // Read the token for EVERY poll: each response can roll msToken
+    // (`x-ms-token`), and a task turn may poll for many minutes. Capturing it
+    // once at the start left the query on the login-time value while the
+    // cookie carried the rotated one — after the old token ages out every poll
+    // (and the next model request) is answered with 710022004.
+    const url = buildQueryUrl(endpoint, currentCookieValue(credentials, 'msToken'))
     const headers = buildHeaders(credentials, {
       'content-type': 'application/json',
       accept: 'application/json, text/plain, */*',
@@ -1270,32 +1360,32 @@ async function runToolLocalResponder(
       method: 'POST',
       headers,
       body: JSON.stringify(payload),
-      ...(signal ? { signal } : {}),
+      ...(requestSignal ? { signal: requestSignal } : {}),
     })
-    absorbSetCookies(res.headers)
+    absorbSetCookies(res.headers, credentials)
     const text = await res.text()
     if (!res.ok) throw new Error(`Doubao task endpoint failed with HTTP ${res.status}`)
     return JSON.parse(text) as Record<string, any>
   }
 
   let seq = 0
-  let postStreamPolls = 0
-  while (!signal?.aborted) {
-    if (isStreamDone()) {
-      if (seq === 0 || postStreamPolls >= 8) break
-      postStreamPolls += 1
-    }
+  // A short reply or rejection usually needs no command lookup at all.
+  // Only empty reads back off. Once a command arrives, acknowledge it promptly.
+  let pollMs = 1_000
+  while (!pollSignal.aborted) {
     const msgId = `${uniqueKey}:${clientParam('device_id')}:${clientParam('aid')}:message:${seq}`
     let ack: Record<string, any> | undefined
     try {
-      ack = await postToolJson(TOOL_LOCAL_ACK_ENDPOINT, { msg_ids: [msgId] })
+      await delay(pollMs, pollSignal)
+      if (pollSignal.aborted) break
+      ack = await postToolJson(TOOL_LOCAL_ACK_ENDPOINT, { msg_ids: [msgId] }, pollSignal)
     } catch {
-      // If fetch fails or returns non-JSON (e.g. a stubbed unit-test fetch),
-      // exit quietly so the caller's stream handling is unaffected.
       return localOperationRejected
     }
-    const msg = ack?.code === 0 ? ack?.data?.msgs?.[0] : undefined
+    if (pollSignal.aborted || ack?.code !== 0) break
+    const msg = ack.data?.msgs?.[0]
     if (msg !== undefined) {
+      pollMs = 1_000
       const cmdCall = msg?.body?.cmd_call
       const agentFinished = msg?.body?.agent_finished
       if (cmdCall !== undefined) {
@@ -1419,15 +1509,12 @@ async function runToolLocalResponder(
       seq += 1
       continue
     }
-    await new Promise((resolve) => setTimeout(resolve, 180))
+    pollMs = Math.min(5_000, pollMs * 2)
   }
   return localOperationRejected
 }
 
-/**
- * One attempt, no fallback. Split out so {@link streamChat} can retry a
- * task-mode call as plain chat when the task runtime is not attached.
- */
+/** A single model request on the selected channel. */
 async function streamOnce(
   prompt: string,
   options: ChatRequestOptions & {
@@ -1457,7 +1544,6 @@ async function streamOnce(
     )
   }
 
-  const msToken = credentials.pairs.get('msToken')
   const isTask = taskModeEnabled(options)
   // ONE identity, both modes.
   //
@@ -1476,6 +1562,13 @@ async function streamOnce(
     warnedMissingFingerprint = true
     process.stderr.write('[identity] no web fingerprint; sending with the desktop identity — run: dsh-connect-doubao-doctor --fingerprint\n')
   }
+  // The query must carry the SAME token as the cookie header. `credentials.pairs`
+  // is what was sealed at login; the server rolls msToken on every response
+  // (`x-ms-token`) and `renewals` holds those rotations. Reading the login-time
+  // value here kept the cookie fresh while the query went stale — about twenty
+  // minutes after login the old token stops being accepted and every request
+  // is answered with 710022004.
+  const msToken = currentCookieValue(credentials, 'msToken')
   const url = buildQueryUrl(CHAT_ENDPOINT, msToken, identity)
   const headers = buildHeaders(credentials, { 'content-type': 'application/json' }, identity)
   const bodyObj = buildChatBody(prompt, options)
@@ -1486,7 +1579,7 @@ async function streamOnce(
   const useBrowserRelay = !isTask
     && options.skill === undefined
     && options.modelKey !== DOUBAO_IMAGE_MODEL_ID
-    && (options.forceRelay === true || browserRelayEnabled())
+    && browserRelayEnabled()
 
   let response: Response
   try {
@@ -1513,7 +1606,16 @@ async function streamOnce(
       { transport: true },
     )
   }
+  // Absorb rotations on every answer, including 429/403: a rejection can still
+  // hand back the next valid msToken.
+  absorbSetCookies(response.headers, credentials)
   if (!response.ok) {
+    if (response.status === 429) {
+      pauseModelRequests(response.headers.get('retry-after'))
+      await response.body?.cancel().catch(() => {})
+      throw new DoubaoUpstreamError('豆包暂时限制了请求（HTTP 429）。本轮已停止，不会自动重发。',
+        undefined, false, { httpStatus: 429, kind: 'upstream' })
+    }
     const detail = await response.text().catch(() => '')
     throw new DoubaoUpstreamError(
       `Doubao chat request failed with HTTP ${response.status}. ${detail.slice(0, 200)}`,
@@ -1523,15 +1625,14 @@ async function streamOnce(
     )
   }
 
-  // Fold the server's credential refreshes back into our in-memory jar so the
-  // next call stays authenticated.
-  absorbSetCookies(response.headers)
-
-  let streamDone = false
+  // End pending reads and sleeps with the stream. An already accepted command
+  // can finish its acknowledgement unless the user has cancelled the task.
+  const stopPolling = new AbortController()
+  const pollSignal = options.signal ? AbortSignal.any([stopPolling.signal, options.signal]) : stopPolling.signal
   let taskToolCalls: EmulatedToolCall[] = []
   let localOperationRejected = false
   const responderPromise = isTask
-    ? runToolLocalResponder(uniqueKey, credentials, () => streamDone, options.signal, options.declaredTools ?? [], (calls) => { taskToolCalls = calls })
+    ? runToolLocalResponder(uniqueKey, credentials, pollSignal, options.signal, options.declaredTools ?? [], (calls) => { taskToolCalls = calls })
         .then((rejected) => { localOperationRejected = rejected })
         .catch(() => {})
     : Promise.resolve()
@@ -1545,9 +1646,10 @@ async function streamOnce(
   } catch (error) {
     streamError = error
   } finally {
-    streamDone = true
+    stopPolling.abort()
     await responderPromise
   }
+  if (streamError !== undefined) throw streamError
   if (localOperationRejected && taskToolCalls.length === 0) {
     throw new DoubaoUpstreamError(
       'LOCAL_EXECUTION_UNAVAILABLE: Doubao task mode requested a local operation, but this plugin did not execute it through DSH tools.',
@@ -1556,30 +1658,120 @@ async function streamOnce(
       { kind: 'upstream' },
     )
   }
-  if (streamError !== undefined) throw streamError
   if (result === undefined) throw new Error('Doubao stream ended without a result')
   return taskToolCalls.length > 0 ? { ...result, toolCalls: taskToolCalls } : result
 }
 
+// Local defaults, shared by chat, tasks and image requests in this host.
+const DEFAULT_MODEL_INTERVAL_MS = 8_000
 /**
- * Conservative direct-Node request controls.
+ * Random extra gap added to the minimum interval (0..this value).
  *
- * These are deliberately NOT official Doubao limits. They exist to stop the
- * plugin itself from looking like an automation loop: one request at a time, a
- * quiet gap between attempts, and a persistent circuit breaker after 710022004.
+ * A perfectly periodic 8.000s cadence is itself a machine tell; a little
+ * jitter keeps back-to-back agent steps from looking like a metronome while
+ * never shortening the configured minimum.
  */
+const DEFAULT_INTERVAL_JITTER_MS = 1_500
 /**
- * 8s was chosen while the direct path still presented the DESKTOP identity with
- * web cookies, i.e. while every request was a candidate for a slider challenge.
- * With the captured web identity a plain turn costs ~1.7-4s of upstream time, so
- * the old gap made any second request in the same turn (title, summary, retry)
- * wait up to 8 seconds for no protection it still needed. 2s stays serialized and
- * slower than a human typing a follow-up.
+ * Escalating pauses for a bare 710022004 / HTTP 429 (NOT a slider challenge).
+ *
+ * The first refusal pauses one minute. Repeated refusals mean upstream is
+ * still limiting the account, and poking it again only lengthens the
+ * restriction — so each consecutive strike waits longer. The ladder lives in
+ * a small state file so restarting the host does not reset it to minute one
+ * and immediately hit the same closed door again.
  */
-const DEFAULT_NODE_INTERVAL_MS = 2_000
+const DEFAULT_THROTTLE_STEPS_MS = [60_000, 5 * 60_000, 15 * 60_000, 60 * 60_000] as const
 const DEFAULT_RISK_COOLDOWN_MS = 60 * 60 * 1000
-let nodeQueue: Promise<unknown> = Promise.resolve()
-let lastNodeAttemptAt = 0
+let modelQueue: Promise<void> = Promise.resolve()
+let lastModelAttemptAt = -Infinity
+let pauseUntil = 0
+
+interface ThrottleState {
+  until?: number
+  strikes?: number
+  updatedAt?: string
+}
+
+/**
+ * Where the request-pause state lives.
+ *
+ * Derived from the risk-circuit path so the test harness's per-test / per-pid
+ * temporary circuit file also isolates this state; production resolves to
+ * `~/.dsh/.throttle-doubao-risk-circuit.json`.
+ */
+function throttleStatePath(): string {
+  return process.env.DSH_DOUBAO_THROTTLE_STATE_PATH
+    ?? join(dirname(riskStatePath()), `.throttle-${basename(riskStatePath())}`)
+}
+
+function readThrottleState(): ThrottleState | undefined {
+  try {
+    return JSON.parse(readFileSync(throttleStatePath(), 'utf8')) as ThrottleState
+  } catch {
+    return undefined
+  }
+}
+
+function writeThrottleState(state: ThrottleState): void {
+  const path = throttleStatePath()
+  try {
+    mkdirSync(dirname(path), { recursive: true })
+    writeFileSync(path, JSON.stringify(state), 'utf8')
+  } catch {
+    /* the in-memory pause still protects this process */
+  }
+}
+
+function throttleStepMs(strikes: number): number {
+  const index = Math.min(Math.max(strikes, 1) - 1, DEFAULT_THROTTLE_STEPS_MS.length - 1)
+  return DEFAULT_THROTTLE_STEPS_MS[index] ?? DEFAULT_THROTTLE_STEPS_MS[0]
+}
+
+function pauseModelRequests(retryAfter: string | null = null): void {
+  const now = Date.now()
+  const value = retryAfter?.trim() ?? ''
+  const deadline = /^\d+$/.test(value) ? now + Number(value) * 1000 : Date.parse(value)
+  const previous = readThrottleState()
+  const strikes = (typeof previous?.strikes === 'number' && previous.strikes > 0 ? previous.strikes : 0) + 1
+  const until = Math.max(
+    pauseUntil,
+    now + throttleStepMs(strikes),
+    Number.isSafeInteger(deadline) ? deadline : 0,
+    typeof previous?.until === 'number' ? previous.until : 0,
+  )
+  pauseUntil = until
+  writeThrottleState({ until, strikes, updatedAt: new Date(now).toISOString() })
+  process.stderr.write(`[throttle] paused for ${Math.ceil((until - now) / 1000)}s (strike ${strikes})\n`)
+}
+
+/** Check before the quota preflight and again when a queued turn gets its slot. */
+export function checkModelAvailability(): void {
+  enforceRiskCircuit()
+  const now = Date.now()
+  const persisted = readThrottleState()
+  const until = Math.max(pauseUntil, typeof persisted?.until === 'number' ? persisted.until : 0)
+  const seconds = Math.ceil((until - now) / 1000)
+  if (seconds > 0) {
+    const strikes = typeof persisted?.strikes === 'number' ? persisted.strikes : 0
+    const escalated = strikes > 1 ? `连续第 ${strikes} 次被拒，暂停已自动延长；` : ''
+    throw new DoubaoUpstreamError(`${escalated}上次请求被拒绝，插件还需暂停 ${seconds} 秒。本轮未发送，请稍后手动继续。`,
+      undefined, false, { kind: 'upstream', local: true })
+  }
+}
+
+/** Milliseconds left on the local request pause (0 when none). */
+export function modelThrottleRemainingMs(): number {
+  const persisted = readThrottleState()
+  const until = Math.max(pauseUntil, typeof persisted?.until === 'number' ? persisted.until : 0)
+  return Math.max(0, until - Date.now())
+}
+
+/** Consecutive bare-710022004 / HTTP 429 strikes recorded in the pause state. */
+export function modelThrottleStrikes(): number {
+  const strikes = readThrottleState()?.strikes
+  return typeof strikes === 'number' && strikes > 0 ? strikes : 0
+}
 
 interface RiskCircuitState {
   until?: number
@@ -1625,7 +1817,8 @@ function enforceRiskCircuit(): void {
 }
 
 function openRiskCircuit(error: unknown): void {
-  if (!(error instanceof DoubaoUpstreamError) || error.code !== CODE_RATE_LIMITED) return
+  // The code alone does not warrant a long local cooldown.
+  if (!(error instanceof DoubaoUpstreamError) || !error.rateLimited) return
   const cooldownMs = envDuration('DSH_DOUBAO_RISK_COOLDOWN_MS', DEFAULT_RISK_COOLDOWN_MS)
   if (cooldownMs <= 0) return
   const path = riskStatePath()
@@ -1640,12 +1833,24 @@ export function riskCircuitRemainingMs(): number {
   return remainingRiskCooldown()
 }
 
-/** Clear the local cooldown once a human has cleared the challenge upstream. */
+/**
+ * Clear the local cooldowns (slider circuit + request pause/strikes).
+ *
+ * Called after a successful model call, and by `doctor --resume` once a human
+ * has cleared a challenge upstream. A fresh success is the evidence that the
+ * account is no longer being refused, so the escalation ladder starts over.
+ */
 export function clearRiskCircuit(): void {
+  pauseUntil = 0
   const path = riskStatePath()
   const state = readRiskState()
-  if (state?.until === undefined || state.until <= 0) return
-  writeFileSync(path, JSON.stringify({ until: 0, updatedAt: new Date().toISOString() }), 'utf8')
+  if (state?.until !== undefined && state.until > 0) {
+    writeFileSync(path, JSON.stringify({ until: 0, updatedAt: new Date().toISOString() }), 'utf8')
+  }
+  const throttle = readThrottleState()
+  if (throttle !== undefined && ((throttle.until ?? 0) > 0 || (throttle.strikes ?? 0) > 0)) {
+    writeThrottleState({ until: 0, strikes: 0, updatedAt: new Date().toISOString() })
+  }
 }
 
 function delay(ms: number, signal?: AbortSignal): Promise<void> {
@@ -1667,47 +1872,48 @@ function delay(ms: number, signal?: AbortSignal): Promise<void> {
   })
 }
 
-async function runNodeCall<T>(call: () => Promise<T>, signal?: AbortSignal): Promise<T> {
+/** A cancelled turn never starts a new request, even if queued behind a long stream. */
+async function runModelCall<T>(call: () => Promise<T>, signal?: AbortSignal): Promise<T> {
+  signal?.throwIfAborted()
   const execute = async (): Promise<T> => {
-    enforceRiskCircuit()
-    const interval = envDuration('DSH_DOUBAO_MIN_INTERVAL_MS', DEFAULT_NODE_INTERVAL_MS)
-    const waitMs = Math.max(0, lastNodeAttemptAt + interval - Date.now())
+    signal?.throwIfAborted()
+    checkModelAvailability()
+    const interval = envDuration('DSH_DOUBAO_MIN_INTERVAL_MS', DEFAULT_MODEL_INTERVAL_MS)
+    const jitterMax = envDuration('DSH_DOUBAO_INTERVAL_JITTER_MS', DEFAULT_INTERVAL_JITTER_MS)
+    const jitter = jitterMax > 0 ? randomInt(0, jitterMax + 1) : 0
+    const waitMs = lastModelAttemptAt + interval + jitter - Date.now()
     if (waitMs > 0) {
-      process.stderr.write(`[throttle] waiting ${waitMs}ms before the next Node request\n`)
       await delay(waitMs, signal)
+      signal?.throwIfAborted()
+      checkModelAvailability()
     }
-    enforceRiskCircuit()
-    lastNodeAttemptAt = Date.now()
+    lastModelAttemptAt = Date.now()
     try {
       const result = await call()
       clearRiskCircuit()
       return result
     } catch (error) {
+      if (error instanceof DoubaoUpstreamError && error.code === CODE_RATE_LIMITED
+          && !error.rateLimited && error.kindHint !== 'content_blocked') pauseModelRequests()
       openRiskCircuit(error)
       throw error
     }
   }
-  const run = nodeQueue.then(execute, execute)
-  nodeQueue = run.catch(() => {})
-  return run
+  const run = modelQueue.then(execute)
+  modelQueue = run.then(() => {}, () => {})
+  if (!signal) return run
+  // Stop returns promptly, but the next slot still waits for the active call.
+  const aborted = Promise.withResolvers<never>()
+  const cancel = (): void => aborted.reject(signal.reason)
+  signal.addEventListener('abort', cancel, { once: true })
+  try {
+    return await Promise.race([run, aborted.promise])
+  } finally {
+    signal.removeEventListener('abort', cancel)
+  }
 }
 
-/**
- * Stream one completion and return the assembled reply.
- *
- * Rejects with `DoubaoUpstreamError` when the server answers with a business
- * error frame — notably `710022004 rate limited`, which is risk control asking
- * for a slider CAPTCHA rather than an authentication failure.
- *
- * TASK MODE FALLBACK. Since 0.4.1 a task-mode turn is served by the
- * `tool_local` responder above, so it normally completes. This is now a
- * last-resort net: if the responder cannot satisfy the runtime (upstream change,
- * network failure), the server answers with `710010702 system error` instead of
- * a reply (verified: the stream still names `Agent-GeneralTask`, so the mode
- * itself was accepted). Rather than hand that placeholder to the user, the call
- * is retried ONCE as plain chat — and only when the failed attempt emitted no
- * text, so a fallback can never duplicate a partially streamed answer.
- */
+/** Never resubmit a failed turn on another channel or in a different mode. */
 export async function streamChat(
   prompt: string,
   options: ChatRequestOptions & {
@@ -1716,86 +1922,17 @@ export async function streamChat(
     credentials?: DoubaoCredentials
   } = {},
 ): Promise<DoubaoChatResult> {
-  let emittedText = false
-  const wrapped: StreamCallbacks = {
-    onText: (delta) => {
-      if (delta) emittedText = true
-      options.callbacks?.onText?.(delta)
-    },
-    // Forwarded, or the deep-think deltas die here: consumeStream emits them
-    // through this wrapper, so omitting the field silently swallowed every
-    // reasoning delta and `reasoning_content` was always empty.
-    onThinking: (delta) => options.callbacks?.onThinking?.(delta),
-    onEvent: (event) => options.callbacks?.onEvent?.(event),
-  }
-  const wanted = taskModeEnabled(options)
-  // `forceRelay` is a parameter rather than a process.env toggle so a rescue
-  // cannot leak into a concurrent turn (or into the user's next one).
-  const call = (taskMode: boolean, forceRelay = false): Promise<DoubaoChatResult> => {
-    const useRelay = !taskMode
-      && options.skill === undefined
-      && options.modelKey !== DOUBAO_IMAGE_MODEL_ID
-      && (forceRelay || browserRelayEnabled())
-    const execute = (): Promise<DoubaoChatResult> => useRelay
-      ? streamOnce(prompt, { ...options, callbacks: wrapped, taskMode, forceRelay })
-      : streamOnce(prompt, { ...options, callbacks: wrapped, taskMode })
-    return useRelay ? execute() : runNodeCall(execute, options.signal)
-  }
-  /**
-   * A risk challenge is recoverable WITHOUT a human when the official page can
-   * answer instead: the page signs its own requests with the browser's real TLS
-   * and JS fingerprint, which is the one thing the direct path cannot imitate.
-   * Measured 2026-11-26: the direct path was refused while the very same account
-   * answered normally through the page.
-   *
-   * Never replays a turn that already streamed text, so an answer cannot be
-   * duplicated, and never when the user explicitly forced the direct path.
-   */
-  const rescueThroughOfficialPage = async (error: unknown): Promise<DoubaoChatResult> => {
-    const recoverable = error instanceof DoubaoUpstreamError
-      && !error.local
-      && (error.code === CODE_RATE_LIMITED || error.rateLimited)
-      && !emittedText
-      && !taskModeEnabled(options)
-      && options.skill === undefined
-      && options.modelKey !== DOUBAO_IMAGE_MODEL_ID
-      && process.env.DSH_DOUBAO_BROWSER_RELAY === undefined
-      && !browserRelayEnabled()
-      && browserRelayAvailable()
-    if (!recoverable) throw error
-    process.stderr.write('[risk] 710022004 on the direct path; retrying this turn through the official page\n')
-    try {
-      const result = await call(false, true)
-      clearRiskCircuit()
-      process.stderr.write('[risk] the official page answered; direct requests resume on the next turn\n')
-      return result
-    } catch (relayError) {
-      throw isRiskChallengeFailure(relayError)
-        ? new DoubaoUpstreamError(
-          '豆包风控在两条路径上都要求验证（插件直连与官方页面都被要求过滑块），这是账号级风控，只能由人完成验证。'
-          + '运行 dsh-connect-doubao-doctor --verify 打开官方页面过滑块，再 --resume 解除本地冷却。',
-          CODE_RATE_LIMITED,
-          true,
-          { kind: 'rate_limited' },
-        )
-        : error
-    }
-  }
-  try {
-    return await call(wanted)
-  } catch (error) {
-    const taskRuntimeMissing = error instanceof DoubaoUpstreamError &&
-      (error.code === CODE_TASK_RUNTIME_UNAVAILABLE || /agent_err_real_answer/.test(error.message))
-    if (!wanted || !taskRuntimeMissing || emittedText) return await rescueThroughOfficialPage(error)
-    try {
-      return await call(false)
-    } catch (plainError) {
-      return await rescueThroughOfficialPage(plainError)
-    }
-  }
+  return runModelCall(() => streamOnce(prompt, options), options.signal)
 }
 
 const renewals = new Map<string, string>()
+/** Wait this long after a rotation before sealing it, so one turn writes once. */
+const RENEWAL_PERSIST_DEBOUNCE_MS = 2_000
+/** At most one DPAPI write a minute, however chatty the upstream responses are. */
+const RENEWAL_PERSIST_MIN_INTERVAL_MS = 60_000
+let renewalPersistTimer: ReturnType<typeof setTimeout> | undefined
+let lastRenewalPersistAt = 0
+let pendingPersistBase: DoubaoCredentials | undefined
 
 /**
  * Drop every rotated cookie this module has absorbed.
@@ -1810,26 +1947,127 @@ const renewals = new Map<string, string>()
  */
 export function invalidateRenewals(): void {
   renewals.clear()
+  if (renewalPersistTimer !== undefined) {
+    clearTimeout(renewalPersistTimer)
+    renewalPersistTimer = undefined
+  }
+  pendingPersistBase = undefined
+  lastRenewalPersistAt = 0
 }
 
-/** Record rotated cookies (`x-ms-token`, `bd_sso_hi3jfd`) for the next request. */
-function absorbSetCookies(headers: Headers): void {
+/**
+ * The cookie jar as it stands right now: the login-time pairs with every value
+ * the server rotated onto us since (`x-ms-token`, `Set-Cookie`) overlaid.
+ *
+ * ONE view for EVERY place a cookie-derived value is sent. The cookie header
+ * and the `msToken` query parameter in particular must carry the SAME, current
+ * token — the official page reads both from the same jar. Reading
+ * `credentials.pairs` directly for the query kept sending the login-time token
+ * after the cookie had moved on; once that old token aged out (~20 minutes),
+ * every request was answered with 710022004 while the sealed file still looked
+ * perfectly signed in.
+ */
+export function currentCookiePairs(credentials: DoubaoCredentials): Map<string, string> {
+  const pairs = new Map(credentials.pairs)
+  for (const [name, value] of renewals) pairs.set(name, value)
+  return pairs
+}
+
+/** Newest known value of one cookie; a server rotation beats the login jar. */
+export function currentCookieValue(credentials: DoubaoCredentials, name: string): string | undefined {
+  return renewals.get(name) ?? credentials.pairs.get(name)
+}
+
+function setCookieValues(headers: Headers): string[] {
+  const withGetter = headers as Headers & { getSetCookie?: () => string[] }
+  if (typeof withGetter.getSetCookie === 'function') return withGetter.getSetCookie()
+  const joined = headers.get('set-cookie')
+  return joined === null ? [] : joined.split(/,\s*(?=[A-Za-z0-9_-]+=)/)
+}
+
+/**
+ * Record rotated cookies (`x-ms-token`, `bd_sso_hi3jfd`) for the next request.
+ *
+ * Call on EVERY upstream response — chat, task polls, quota, catalog, checkin.
+ * Missing one rotation leaves the next request with the previous token.
+ */
+export function absorbSetCookies(headers: Headers, credentials?: DoubaoCredentials): void {
+  let changed = false
   const msToken = headers.get('x-ms-token')
-  if (msToken) renewals.set('msToken', msToken)
-  const setCookie = headers.get('set-cookie')
-  if (!setCookie) return
-  for (const part of setCookie.split(/,\s*(?=[A-Za-z0-9_-]+=)/)) {
+  if (msToken !== null && msToken !== '' && renewals.get('msToken') !== msToken) {
+    renewals.set('msToken', msToken)
+    changed = true
+  }
+  for (const part of setCookieValues(headers)) {
     const [pair] = part.split(';')
     if (!pair) continue
     const eq = pair.indexOf('=')
     if (eq <= 0) continue
     const name = pair.slice(0, eq).trim()
     const value = pair.slice(eq + 1).trim()
-    if (name && value) renewals.set(name, value)
+    if (name !== '' && value !== '' && renewals.get(name) !== value) {
+      renewals.set(name, value)
+      changed = true
+    }
+  }
+  if (!changed) return
+  if (credentials !== undefined) pendingPersistBase = credentials
+  scheduleRenewalPersist()
+}
+
+/**
+ * Seal the merged jar (login + rotations) back to the DPAPI store.
+ *
+ * The in-memory `renewals` map dies with the host process. Without this write
+ * the next process starts from the login-time file and sends an msToken that
+ * the server stopped accepting long ago — the same 710022004 that a running
+ * host hits when its query token goes stale. Best-effort: a failed save must
+ * never fail the request that carried the rotation.
+ *
+ * `save` and `base` are injectable so tests can verify the merged jar without
+ * touching Windows DPAPI or the user's real sealed session.
+ */
+export function persistRenewals(
+  save: (pairs: Map<string, string>) => void = saveBrowserCredentials,
+  base?: DoubaoCredentials,
+): boolean {
+  if (renewals.size === 0) return false
+  const credentials = base ?? pendingPersistBase ?? loadDoubaoCredentials()
+  if (!credentials.ok) return false
+  let changed = false
+  for (const [name, value] of renewals) {
+    if (credentials.pairs.get(name) !== value) {
+      changed = true
+      break
+    }
+  }
+  if (!changed) return false
+  try {
+    save(currentCookiePairs(credentials))
+    lastRenewalPersistAt = Date.now()
+    return true
+  } catch {
+    return false
   }
 }
 
-/** Cookie header with any rotated values overlaid. Values never leave memory. */
+function scheduleRenewalPersist(): void {
+  if (process.env.DSH_DOUBAO_DISABLE_RENEWAL_PERSIST === '1') return
+  if (renewalPersistTimer !== undefined) return
+  const now = Date.now()
+  const due = lastRenewalPersistAt === 0
+    ? now + RENEWAL_PERSIST_DEBOUNCE_MS
+    : Math.max(now + RENEWAL_PERSIST_DEBOUNCE_MS, lastRenewalPersistAt + RENEWAL_PERSIST_MIN_INTERVAL_MS)
+  renewalPersistTimer = setTimeout(() => {
+    renewalPersistTimer = undefined
+    const base = pendingPersistBase
+    pendingPersistBase = undefined
+    persistRenewals(saveBrowserCredentials, base)
+  }, Math.max(0, due - now))
+  renewalPersistTimer.unref?.()
+}
+
+/** Cookie header with any rotated values overlaid. */
 export function applyRenewals(header: string): string {
   if (renewals.size === 0) return header
   const pairs = new Map<string, string>()
@@ -1839,6 +2077,34 @@ export function applyRenewals(header: string): string {
   }
   for (const [name, value] of renewals) pairs.set(name, value)
   return [...pairs.entries()].map(([name, value]) => `${name}=${value}`).join('; ')
+}
+
+/** The service may serialize the same business code as a number or decimal string. */
+export function doubaoBusinessCode(value: unknown): number | undefined {
+  if (typeof value === 'string' && /^[0-9]+$/.test(value)) value = Number(value)
+  return typeof value === 'number' && Number.isSafeInteger(value) ? value : undefined
+}
+
+function parseJsonObject(value: unknown): Record<string, unknown> | undefined {
+  if (value !== null && typeof value === 'object' && !Array.isArray(value)) {
+    return value as Record<string, unknown>
+  }
+  if (typeof value !== 'string' || value.trim() === '') return undefined
+  try {
+    const parsed = JSON.parse(value) as unknown
+    if (parsed !== null && typeof parsed === 'object' && !Array.isArray(parsed)) {
+      return parsed as Record<string, unknown>
+    }
+  } catch {
+    /* Unrecognized optional data. */
+  }
+  return undefined
+}
+
+/** The numeric code and generic rate-limit text cannot establish a slider challenge. */
+export function hasDoubaoSliderDecision(extra: unknown): boolean {
+  const decision = parseJsonObject(parseJsonObject(extra)?.decision)
+  return decision?.from === 'shark_admin' && decision.type === 'verify' && decision.subtype === 'slide'
 }
 
 async function consumeStream(
@@ -1879,22 +2145,6 @@ function toFiniteNumber(value: unknown): number | undefined {
   if (typeof value === 'string' && value.trim() !== '') {
     const parsed = Number(value)
     return Number.isFinite(parsed) ? parsed : undefined
-  }
-  return undefined
-}
-
-function parseJsonObject(value: unknown): Record<string, unknown> | undefined {
-  if (value !== null && typeof value === 'object' && !Array.isArray(value)) {
-    return value as Record<string, unknown>
-  }
-  if (typeof value !== 'string' || value.trim() === '') return undefined
-  try {
-    const parsed = JSON.parse(value) as unknown
-    if (parsed !== null && typeof parsed === 'object' && !Array.isArray(parsed)) {
-      return parsed as Record<string, unknown>
-    }
-  } catch {
-    /* best-effort telemetry parse */
   }
   return undefined
 }
@@ -2004,10 +2254,10 @@ function collectTelemetry(payload: unknown, target: DoubaoUpstreamTelemetry): vo
     collectTelemetry(payload, telemetry)
 
     if (name === 'STREAM_ERROR') {
-      const record = payload as { error_code?: number; error_msg?: string }
-      const code = record.error_code
-      const message = record.error_msg ?? 'unknown stream error'
-      const rateLimited = code === 710022004 || /rate limit/i.test(message)
+      const record = parseJsonObject(payload)
+      const code = doubaoBusinessCode(record?.error_code)
+      const message = typeof record?.error_msg === 'string' ? record.error_msg : 'unknown stream error'
+      const sliderChallenge = code === CODE_RATE_LIMITED && hasDoubaoSliderDecision(record?.extra)
       // Content moderation is a different stop than the slider: no retry will
       // clear it, and the user can actually fix the wording.
       if (isContentModerationNotice(message)) {
@@ -2018,13 +2268,14 @@ function collectTelemetry(payload: unknown, target: DoubaoUpstreamTelemetry): vo
           { kind: 'content_blocked' },
         )
       }
-      throw new DoubaoUpstreamError(
-        rateLimited
-          ? '豆包请求触发风控（710022004）。请停止重试并等待风控缓解；如果豆包网页出现人机验证，请完成验证。插件无法绕过风控。'
-          : `Doubao stream error ${code ?? '?'}: ${message}`,
-        code,
-        rateLimited,
-      )
+      if (code === CODE_RATE_LIMITED) {
+        throw new DoubaoUpstreamError(
+          sliderChallenge ? DOUBAO_ERROR_HINTS.rate_limited : REJECTED_REQUEST_HINT,
+          code,
+          sliderChallenge,
+        )
+      }
+      throw new DoubaoUpstreamError(`Doubao stream error ${code ?? '?'}: ${message}`, code)
     }
 
     if (name === 'SSE_ACK') {
@@ -2254,14 +2505,7 @@ export async function chat(
 /**
  * Doubao's failure classes.
  *
- * Deliberately five, not the seven the WorkBuddy route needs: Doubao has a
- * single account with no pool to rotate through, so there is nothing to fail
- * over to and no failover path to classify.
- *
- *   rate_limited     710022004 — risk control wants a slider CAPTCHA. NOT a
- *                    bandwidth limit and NOT transient: the user must clear it
- *                    once in the Doubao client. Retrying in place makes the
- *                    challenge stricter, so this never enters the retry set.
+ *   rate_limited     confirmed verification challenge or its local cooldown.
  *   quota_exhausted  the account's 5-hour or weekly window is spent.
  *   session_dead     credentials unreadable, or the server answers with its
  *                    "session expired" business code. Fix: sign in again.
@@ -2308,8 +2552,9 @@ export type DoubaoErrorKind =
 
 /** The server's business code for "this session is not valid". */
 const CODE_SESSION_DEAD = 710012001
-/** The server's business code for a risk-control slider challenge. */
-const CODE_RATE_LIMITED = 710022004
+/** The business code is shared by several kinds of refusal. */
+export const CODE_RATE_LIMITED = 710022004
+const REJECTED_REQUEST_HINT = '豆包拒绝了这次请求（710022004），具体原因未明。请先检查任务已完成的步骤，等几分钟后再试一次。若反复出现，请在豆包卡片里重新登录一次；若豆包官方页面提示验证，请先手动完成。'
 /**
  * `block_type` of the deep-think container.
  *
@@ -2358,7 +2603,8 @@ export function isInvalidParamFailure(error: unknown): boolean {
  */
 export function classifyDoubaoFailure(error: DoubaoUpstreamError): DoubaoErrorKind {
   if (error.kindHint !== undefined) return error.kindHint
-  if (error.rateLimited || error.code === CODE_RATE_LIMITED) return 'rate_limited'
+  if (error.rateLimited) return 'rate_limited'
+  if (error.code === CODE_RATE_LIMITED) return 'upstream'
   if (error.code === CODE_TASK_RUNTIME_UNAVAILABLE) return 'task_runtime_unavailable'
   if (error.code === CODE_SESSION_DEAD) return 'session_dead'
   if (error.httpStatus === 401 || error.httpStatus === 403) return 'session_dead'
@@ -2377,25 +2623,16 @@ export function classifyDoubaoFailure(error: DoubaoUpstreamError): DoubaoErrorKi
  * abandons the half-received one, so the user is told instead.
  */
 export function isRetryableFailure(error: unknown): boolean {
-  if (!(error instanceof DoubaoUpstreamError)) return false
+  if (!(error instanceof DoubaoUpstreamError) || error.code === CODE_RATE_LIMITED) return false
   if (error.transport) return true
   if (error.httpStatus !== undefined) return error.httpStatus >= 500
   return false
 }
 
-/**
- * User-facing text per class.
- *
- * The slider wording matters: it is the one failure the user can actually fix,
- * and the only place they can fix it is the Doubao desktop client — retrying
- * from the Harness will never clear it.
- */
+/** Actionable messages for explicitly classified failures. */
 export const DOUBAO_ERROR_HINTS: Readonly<Record<DoubaoErrorKind, string>> = {
   rate_limited:
-    '豆包请求触发风控（710022004）—— 这是人机验证（滑块），不是普通限流，插件不会也无法绕过。'
-    + '先对齐网页身份（多数情况就是它引起的）：dsh-connect-doubao-doctor --fingerprint，'
-    + '再 --resume 解除本地冷却；仍被要求验证时用 --verify 打开官方页面人工过滑块；'
-    + '想彻底避开就用 --relay on 让对话请求走真实浏览器。',
+    '豆包要求滑块验证（710022004）。请在豆包官方页面手动完成验证。也可运行 dsh-connect-doubao-doctor --verify 打开验证页面。',
   quota_exhausted:
     '豆包额度已用尽。请等待额度窗口重置，或在豆包客户端查看「订阅与额度管理」。',
   session_dead:
@@ -2404,8 +2641,7 @@ export const DOUBAO_ERROR_HINTS: Readonly<Record<DoubaoErrorKind, string>> = {
     '连接豆包失败（网络或超时）。请检查网络后重试。',
   task_runtime_unavailable:
     '豆包把这个账号路由到了「工作任务」代理，而该任务的执行运行时只存在于豆包客户端进程里，外部客户端接不上。请打开豆包客户端，把输入框上方的开关切回「对话」，然后重试；需要多步执行的话，交给 DSH 自己的工具来做。',
-  upstream:
-    '豆包返回了错误响应（不是网络问题，重试通常无效）。',
+  upstream: '豆包返回了错误响应。',
   content_blocked:
     '豆包的内容审核拦截了这条消息 —— 不是网络、额度或滑块风控的问题。插件不会也无法绕过内容审核。'
     + '请换一种表达、或把问题拆小后重试；如果是误判，在豆包客户端长按该条消息 →「反馈与举报」。'
@@ -2445,7 +2681,7 @@ export function isContentModerationNotice(text: string): boolean {
 export function isRiskChallengeFailure(error: unknown): boolean {
   if (!(error instanceof DoubaoUpstreamError)) return false
   if (error.local) return false
-  return error.code === CODE_RATE_LIMITED || error.rateLimited
+  return error.rateLimited
 }
 
 export function describeDoubaoFailure(error: unknown): string {
@@ -2453,10 +2689,18 @@ export function describeDoubaoFailure(error: unknown): string {
     // The cooldown is OURS, not the server's. Saying "被风控" for a turn that was
     // never sent sends the user to the Doubao web page for a challenge that does
     // not exist; the only useful next step is the local reset.
+    if (error.local && !error.rateLimited) return error.message
     if (error.local) {
       return `${error.message}（如果已经在官方页面完成过人机验证，运行 dsh-connect-doubao-doctor --resume 立即解除本地冷却。）`
     }
-    return `${DOUBAO_ERROR_HINTS[classifyDoubaoFailure(error)]}（${error.message}）`
+    const kind = classifyDoubaoFailure(error)
+    if (kind === 'upstream' && error.code === CODE_RATE_LIMITED) return REJECTED_REQUEST_HINT
+    // A quota rejection is rewritten at the call site into a complete,
+    // actionable sentence (which window is spent, when it resets); wrapping it
+    // in the generic hint again would only bury that detail.
+    if (kind === 'quota_exhausted') return error.message
+    const hint = DOUBAO_ERROR_HINTS[kind]
+    return hint === error.message ? hint : `${hint}（${error.message}）`
   }
   // Not an upstream failure at all — a bug here, not a bad connection.
   return `豆包请求失败：${(error as Error)?.message ?? String(error)}`
@@ -2465,12 +2709,13 @@ export function describeDoubaoFailure(error: unknown): string {
 /** Quick reachability probe that does not consume any inference quota. */
 export async function probeAccount(credentials: DoubaoCredentials): Promise<{ ok: boolean; detail: string }> {
   if (!credentials.ok) return { ok: false, detail: credentials.reason ?? 'no credentials' }
-  const url = buildQueryUrl(ACCOUNT_ENDPOINT)
+  const url = buildQueryUrl(ACCOUNT_ENDPOINT, currentCookieValue(credentials, 'msToken'))
   const headers = buildHeaders(credentials)
   delete headers['content-type']
   delete headers['last-event-id']
   try {
     const response = await fetch(url, { method: 'GET', headers })
+    absorbSetCookies(response.headers, credentials)
     const payload = (await response.json()) as { data?: { name?: string; is_blocked?: number } }
     if (!response.ok) return { ok: false, detail: `HTTP ${response.status}` }
     if (payload.data?.name) return { ok: true, detail: 'signed in' }

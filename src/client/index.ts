@@ -18,9 +18,8 @@ import type { Context } from '@deepseek-ai/cordis'
 // and declare the `slots` / `locale` services. Whichever host line ships them
 // supplies the augmentation; they are never imported at runtime.
 import type {} from '@deepseek-ai/dsh-client-ui-settings/client'
-import type {} from '@deepseek-ai/dsh-client-ui-settings-plugins/client'
 import type {} from '@deepseek-ai/dsh-client-locale/client'
-import type {} from '@deepseek-ai/dsh-client-ui-slots'
+import type {} from '@deepseek-ai/dsh-client-ui-slots/client'
 import type {} from '@deepseek-ai/dsh-client-ui-renderer/client'
 import { DoubaoQuotaCard } from './DoubaoQuotaCard.tsx'
 import type { DoubaoCardInjected } from './DoubaoQuotaCard.tsx'
@@ -34,7 +33,7 @@ import {
 import { NAMESPACE, en, zh, translator } from './locales.ts'
 import type { DoubaoCardKey } from './locales.ts'
 
-declare module '@deepseek-ai/dsh-client-ui-slots' {
+declare module '@deepseek-ai/dsh-client-ui-slots/client' {
   interface LocaleNamespaceMap {
     /** Doubao plugin card copy. */
     'settings.doubao': DoubaoCardKey

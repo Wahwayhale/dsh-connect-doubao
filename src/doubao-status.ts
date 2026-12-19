@@ -22,8 +22,10 @@ import {
 } from './doubao-auth.ts'
 import { browserLogin } from './doubao-auth-browser.ts'
 import { doubaoCatalogEntries, type DoubaoModelInfo } from './doubao-catalog.ts'
+import { DOUBAO_CHECKIN_PATH, doubaoCheckinView, doubaoSignin, invalidateCheckinCache } from './doubao-checkin.ts'
+export { DOUBAO_CHECKIN_PATH } from './doubao-checkin.ts'
 import { invalidateDiscovery } from './doubao-discovery.ts'
-import { invalidateRenewals } from './doubao-upstream.ts'
+import { invalidateBrowserFingerprint, invalidateRenewals } from './doubao-upstream.ts'
 import type { DoubaoCatalogEntry } from './doubao-catalog.ts'
 import type { DoubaoStatsView } from './doubao-stats.ts'
 
@@ -180,6 +182,7 @@ export interface DoubaoQuotaView {
   available: number | null
   fetchedAt: number
   error: string | null
+  errorKind?: 'request_rejected' | 'risk_challenge'
 }
 
 /**
@@ -257,6 +260,7 @@ export async function doubaoQuotaView(options: { force?: boolean } = {}): Promis
     available: remainingTotal(quota),
     fetchedAt: quota.fetchedAt,
     error: quota.error ?? null,
+    ...(quota.errorKind === undefined ? {} : { errorKind: quota.errorKind }),
   }
 }
 
@@ -299,7 +303,7 @@ export interface SettingsLike {
  * with the client-cookie path, and a field with no writer only invites a
  * half-applied change: it would land on disk but reach nothing until a restart.
  */
-const WRITABLE_FIELDS = new Set(['enabledModelIds', 'toolEmulation'])
+const WRITABLE_FIELDS = new Set(['enabledModelIds', 'toolEmulation', 'autoCheckin'])
 
 /** Read and parse a JSON request body, bounded. */
 async function readJsonBody(req: IncomingMessage): Promise<unknown> {
@@ -417,10 +421,7 @@ export function registerDoubaoQuotaRoute(
       if (!guard(req, res, { write: req.method === 'POST' })) return
       // A POST is an explicit user-driven refresh; a GET reads the 5-minute cache.
       const force = req.method === 'POST'
-      if (force) {
-        invalidateQuotaCache()
-        deps.onRefresh?.()
-      }
+      if (force) deps.onRefresh?.()
       try {
         json(res, 200, await doubaoQuotaView(force ? { force: true } : {}))
       } catch (error: unknown) {
@@ -443,11 +444,7 @@ export interface DoubaoCatalogView {
  * Same security posture as the quota route: an allow-list (the static catalog),
  * the same loopback-origin fence, no credential of any kind.
  *
- * `refresh=true` re-reads nothing on purpose — the Doubao catalog is STATIC and
- * cannot be asked upstream which models exist (see `doubao-catalog.ts`). The
- * card's Refresh button therefore re-reads this route, which is the honest
- * behaviour: it refreshes the VIEW, and the card's note tells the user that
- * selection controls picker entries rather than routing.
+ * GET serves the host snapshot. POST explicitly requests a refreshed catalog.
  */
 export function registerDoubaoCatalogRoute(
   ctx: { webServer: WebServerLike },
@@ -466,10 +463,8 @@ export function registerDoubaoCatalogRoute(
         return
       }
       if (!guard(req, res, { write: req.method === 'POST' })) return
-      // A POST drops the discovery memo and triggers a live refresh, so the card's
-      // 刷新 shows models fetched over HTTP or from updated client caches immediately.
+      // Preserve pending reads and the last good snapshot during manual refresh.
       if (req.method === 'POST') {
-        invalidateDiscovery()
         await deps.refreshModels?.()
         deps.onRefreshed?.()
       }
@@ -619,7 +614,12 @@ export function registerDoubaoAuthRoute(
         // session it replaces, so every derived read is stale the moment it lands.
         invalidateCredentialCache()
         invalidateRenewals()
+        // The new sign-in may have come from another browser install and
+        // written a new fingerprint; the next request must use that one, not
+        // the identity this process cached at startup.
+        invalidateBrowserFingerprint()
         invalidateQuotaCache()
+        invalidateCheckinCache()
         invalidateDiscovery()
         deps.onSignedIn?.()
         json(res, 200, authView())
@@ -681,6 +681,63 @@ export function registerDoubaoStatsRoute(
       try {
         deps.reset?.()
         json(res, 200, deps.read())
+      } catch (error: unknown) {
+        json(res, 500, { ok: false, error: safeMessage(error) })
+      }
+    },
+  })
+}
+/**
+ * Register the daily sign-in route.
+ *
+ * GET reads today's state; POST `{"action":"signin"}` performs the sign-in.
+ * A write needs the same `WRITE_HEADER` every other write route demands, so a
+ * cross-site page cannot trigger it.
+ *
+ * Signing in is idempotent upstream: a second press returns
+ * `alreadySigned: true` and grants nothing, so the card does not have to
+ * disable the button to stay safe.
+ */
+export function registerDoubaoCheckinRoute(
+  ctx: { webServer: WebServerLike },
+): () => void {
+  return ctx.webServer.register({
+    kind: 'exact',
+    path: DOUBAO_CHECKIN_PATH,
+    handler: async (req, res) => {
+      if (req.method !== 'GET' && req.method !== 'POST') {
+        json(res, 405, { error: 'method not allowed' })
+        return
+      }
+      if (!guard(req, res, { write: req.method === 'POST' })) return
+
+      if (req.method === 'GET') {
+        try {
+          json(res, 200, await doubaoCheckinView())
+        } catch (error: unknown) {
+          json(res, 500, { ok: false, error: safeMessage(error) })
+        }
+        return
+      }
+
+      let body: unknown
+      try {
+        body = await readJsonBody(req)
+      } catch (error: unknown) {
+        json(res, 400, { error: safeMessage(error) })
+        return
+      }
+      const payload = (body ?? {}) as { action?: unknown }
+      if (payload.action !== 'signin') {
+        json(res, 400, { error: 'action must be "signin"' })
+        return
+      }
+      try {
+        const result = await doubaoSignin()
+        // The card renders the fresh state next to the outcome, so one round
+        // trip is enough: the view is re-read after the write.
+        const view = result.ok ? await doubaoCheckinView().catch(() => undefined) : undefined
+        json(res, 200, { ...result, view })
       } catch (error: unknown) {
         json(res, 500, { ok: false, error: safeMessage(error) })
       }

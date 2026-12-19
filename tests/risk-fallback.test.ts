@@ -1,8 +1,4 @@
-/**
- * A risk challenge on the direct path must not end the turn while the official
- * page can still answer it — measured 2026-11-26: the direct path was refused
- * while the same account answered normally through the page.
- */
+/** Stop on failure. A different delivery channel must not replay the turn. */
 import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -55,17 +51,30 @@ afterEach(() => {
 
 function challenge(): Response {
   return new Response(
-    'id: 1\nevent: STREAM_ERROR\ndata: ' + JSON.stringify({ error_code: 710022004, error_msg: 'rate limit' }) + '\n\n',
+    'id: 1\nevent: STREAM_ERROR\ndata: ' + JSON.stringify({
+      error_code: 710022004,
+      error_msg: 'rate limit',
+      extra: { decision: { from: 'shark_admin', type: 'verify', subtype: 'slide' } },
+    }) + '\n\n',
     { status: 200 },
   )
 }
 
-describe('automatic fallback to the official page', () => {
-  it('answers through the page instead of failing the turn', async () => {
-    vi.stubGlobal('fetch', vi.fn(async () => challenge()))
-    const result = await streamChat('hello', { credentials })
-    expect(result.text).toBe('from-page')
-    expect(relay.calls).toBe(1)
+describe('single submission on failure', () => {
+  it('stops at a challenge even when a second channel is available', async () => {
+    const send = vi.fn(async () => challenge())
+    vi.stubGlobal('fetch', send)
+    await expect(streamChat('hello', { credentials })).rejects.toMatchObject({ code: 710022004 })
+    expect(send).toHaveBeenCalledTimes(1)
+    expect(relay.calls).toBe(0)
+  })
+
+  it('does not replay a failed task as a plain chat or poll after it ended', async () => {
+    const send = vi.fn(async () => new Response('event: STREAM_ERROR\ndata: {"error_code":710010702}\n\n'))
+    vi.stubGlobal('fetch', send)
+    await expect(streamChat('task', { credentials, taskMode: true })).rejects.toMatchObject({ code: 710010702 })
+    expect(send).toHaveBeenCalledTimes(1)
+    expect(relay.calls).toBe(0)
   })
 
   it('does not touch the page when it is unavailable', async () => {
@@ -78,7 +87,10 @@ describe('automatic fallback to the official page', () => {
   it('never falls back for a turn that already streamed text', async () => {
     const partial = 'id: 1\nevent: STREAM_CHUNK\ndata: '
       + JSON.stringify({ content: { content_block: [{ block_type: 10000, content: { text_block: { text: 'partial' } } }] } })
-      + '\n\nid: 2\nevent: STREAM_ERROR\ndata: ' + JSON.stringify({ error_code: 710022004 }) + '\n\n'
+      + '\n\nid: 2\nevent: STREAM_ERROR\ndata: ' + JSON.stringify({
+        error_code: 710022004,
+        extra: { decision: { from: 'shark_admin', type: 'verify', subtype: 'slide' } },
+      }) + '\n\n'
     vi.stubGlobal('fetch', vi.fn(async () => new Response(partial, { status: 200 })))
     await expect(streamChat('hello', { credentials })).rejects.toMatchObject({ code: 710022004 })
     expect(relay.calls).toBe(0)

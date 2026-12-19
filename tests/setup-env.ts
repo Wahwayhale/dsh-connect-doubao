@@ -13,5 +13,10 @@ import { join } from 'node:path'
 process.env.DSH_DOUBAO_RISK_STATE_PATH = join(tmpdir(), `dsh-doubao-test-circuit-${process.pid}.json`)
 process.env.DSH_DOUBAO_RISK_COOLDOWN_MS = '0'
 process.env.DSH_DOUBAO_MIN_INTERVAL_MS = '0'
+// No random gap in tests: timing assertions stay exact. The jitter itself is
+// covered by a dedicated test that opts in.
+process.env.DSH_DOUBAO_INTERVAL_JITTER_MS = '0'
 // A test must never drive (or spawn) a real browser.
 process.env.DSH_DOUBAO_BROWSER_RELAY = '0'
+// A test must never re-seal the user's real session with fixture cookies.
+process.env.DSH_DOUBAO_DISABLE_RENEWAL_PERSIST = '1'

@@ -31,7 +31,11 @@ let statePath = ''
 
 function challengeResponse(): Response {
   return new Response(
-    'id: 1\nevent: STREAM_ERROR\ndata: ' + JSON.stringify({ error_code: 710022004, error_msg: 'rate limit' }) + '\n\n',
+    'id: 1\nevent: STREAM_ERROR\ndata: ' + JSON.stringify({
+      error_code: 710022004,
+      error_msg: 'rate limit',
+      extra: { decision: { from: 'shark_admin', type: 'verify', subtype: 'slide' } },
+    }) + '\n\n',
     { status: 200 },
   )
 }

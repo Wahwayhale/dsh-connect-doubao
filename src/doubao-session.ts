@@ -48,9 +48,8 @@ export interface SessionState {
  * Deliberately long: Doubao threads on the account live for weeks, and every
  * dropped id makes the next turn open a NEW conversation — re-uploading the
  * whole transcript instead of sending the delta, which is exactly what costs
- * quota. A stale id is safe to keep because a continuation the server rejects
- * (710020202) is re-issued as a fresh conversation within the same turn (see
- * the shim), so expiry only needs to bound staleness, not to prevent loops.
+ * quota. The shim forgets a rejected id (710020202) for the next user turn
+ * without automatically resubmitting the current turn.
  */
 export const SESSION_TTL_MS = 7 * 24 * 60 * 60 * 1000
 /** Hard cap, so a long-lived host cannot grow this map without bound. */

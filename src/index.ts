@@ -24,23 +24,26 @@ import {
   registerDoubaoSaveRoute,
   registerDoubaoAuthRoute,
   registerDoubaoStatsRoute,
+  registerDoubaoCheckinRoute,
 } from './doubao-status.ts'
 import { DoubaoStatsTracker } from './doubao-stats.ts'
 import { setProfileOverride } from './doubao-profile.ts'
+import { invalidateQuotaCache } from './doubao-quota.ts'
+import { invalidateCheckinCache } from './doubao-checkin.ts'
 import type { WebServerLike } from './doubao-status.ts'
 import {
   DOUBAO_CONTEXT_WINDOW,
   DOUBAO_MAX_TOKENS,
-  DOUBAO_MODELS,
   DOUBAO_PROVIDER,
   DOUBAO_PROVIDER_DISPLAY_NAME,
-  discoverDoubaoModels,
   enabledModelsOf,
 } from './doubao-catalog.ts'
-import { ENABLED_MODEL_IDS_FIELD, effectiveIds, profileDirOf, toolEmulationOf } from './doubao-config.ts'
+import { Config, autoCheckinOf, effectiveIds, loaderSettings, profileDirOf, toolEmulationOf } from './doubao-config.ts'
+import { registerAutoCheckin } from './doubao-auto-checkin.ts'
+import { modelThrottleRemainingMs, riskCircuitRemainingMs } from './doubao-upstream.ts'
 import { writeStoredSetting, readStoredSettings, withStoredSettings } from './doubao-store.ts'
-import { liveModels, invalidateDiscovery, discoverAllCachedModels, refreshDiscovery } from './doubao-discovery.ts'
-import type { DoubaoSettings } from './doubao-config.ts'
+import { liveModels, invalidateDiscovery, refreshDiscovery } from './doubao-discovery.ts'
+import type { DoubaoLoaderSettings, DoubaoSettings } from './doubao-config.ts'
 
 export const PLUGIN_ID = 'dsh-connect-doubao'
 export const PLUGIN_NAME = 'DSH Connect Doubao'
@@ -108,6 +111,8 @@ export {
 } from './doubao-shim.ts'
 export * from './doubao-tools.ts'
 export * from './doubao-tokens.ts'
+export { registerAutoCheckin, MAX_ATTEMPTS, START_HOUR } from './doubao-auto-checkin.ts'
+export { AUTO_CHECKIN_FIELD, autoCheckinOf } from './doubao-config.ts'
 export * from './doubao-stats.ts'
 export {
   doubaoQuotaView,
@@ -116,11 +121,13 @@ export {
   registerDoubaoSaveRoute,
   registerDoubaoAuthRoute,
   registerDoubaoStatsRoute,
+  registerDoubaoCheckinRoute,
   DOUBAO_QUOTA_PATH,
   DOUBAO_CATALOG_PATH,
   DOUBAO_SAVE_PATH,
   DOUBAO_AUTH_PATH,
   DOUBAO_STATS_PATH,
+  DOUBAO_CHECKIN_PATH,
 } from './doubao-status.ts'
 // `Config` is re-exported (not redefined) from './doubao-config.ts' above: the
 // Loader needs it as a real schemastery schema on this entry module.
@@ -166,17 +173,11 @@ export interface DoubaoPluginContext {
     ): () => void
   }
   inject(names: string[], apply: (webCtx: never) => void): void
-  on(name: string, listener: (config?: DoubaoSettings) => void): unknown
-  effect(fn: () => (() => void) | void): void
+  on(name: 'loader/volatile-update', listener: (paths: readonly (readonly string[])[]) => void): unknown
+  effect(fn: () => () => void): void
   logger: { error(message: string, error?: unknown): void; warn?(message: string, error?: unknown): void }
   get?(name: string): unknown
 }
-
-/**
- * A bare `apply` export (not a `plugin = { ... }` object): the Loader reads
- * `name` / `inject` / `Config` / `apply` as named exports of the entry module.
- * `name` is exported above, next to PLUGIN_ID, which is what it must equal.
- */
 
 /**
  * Services required before the provider may register.
@@ -219,7 +220,7 @@ export function settingsNamespaceOf(ctx: unknown): string {
  * releases the shim's port, the adapter, the directory entry, the discovery
  * callback and the HTTP routes — nothing outlives the plugin.
  */
-export function apply(ctx: DoubaoPluginContext, config: DoubaoSettings = { enabledModelIds: [], toolEmulation: true, profileDir: '' }): void {
+export function apply(ctx: DoubaoPluginContext, config: DoubaoLoaderSettings | DoubaoSettings = Config()): void {
   let shim: ReturnType<typeof createDoubaoShim> | undefined
   let adapterRelease: DoubaoAdapterRelease | undefined
   let directoryRelease: (() => void) | undefined
@@ -228,18 +229,10 @@ export function apply(ctx: DoubaoPluginContext, config: DoubaoSettings = { enabl
 
   // The namespace the host serves, resolved once from the Loader entry.
   const settingsNs = settingsNamespaceOf(ctx)
-  /**
-   * Live config, replaced on every settings write.
-   *
-   * Seeded from the plugin's OWN file, which wins over the Loader config: on
-   * this host line the fiber never reaches ACTIVE, so the Loader can neither
-   * expose nor accept a settings write for this plugin (`No configurable plugin
-   * entry "dsh-connect-doubao"`, measured 2026-11-02). The file is the only
-   * place a save can land, which is why it takes precedence — trusting the
-   * Loader value would resurrect the silent-revert bug for any user who ever
-   * saved a switch.
-   */
-  let current: DoubaoSettings = withStoredSettings(config)
+  // Preserve selections made through the card on earlier hosts. Unsaved fields
+  // follow the Loader's current configuration, including volatile updates.
+  const readSettings = (): DoubaoSettings => withStoredSettings(loaderSettings(config))
+  let current = readSettings()
 
   // Point credential discovery at the user's choice before ANY caller runs.
   // `apply` is the only place that sees the stored settings this early, and the
@@ -288,8 +281,25 @@ export function apply(ctx: DoubaoPluginContext, config: DoubaoSettings = { enabl
       },
     ])
 
+    // Automatic sign-in runs in the HOST, not the card: a closed settings tab
+    // must not stop a schedule the user turned on. The switch is read live, so
+    // flipping it in the card takes effect on the next tick without a restart.
+    const autoCheckin = registerAutoCheckin({
+      enabled: () => autoCheckinOf(current),
+      // A cooldown means upstream just refused this account; a scheduled
+      // sign-in request during it would be one more strike against it. Skip
+      // the tick (without spending an attempt) until the pause is over.
+      paused: () => modelThrottleRemainingMs() > 0 || riskCircuitRemainingMs() > 0,
+      onSettled: (state) => {
+        ctx.logger.warn?.(
+          `dsh-connect-doubao: 自动签到 ${state.date} 结果=${state.outcome ?? 'none'} 尝试=${state.attempts}`,
+        )
+      },
+    })
+
     ctx.effect(() => () => {
       disposed = true
+      autoCheckin.dispose()
       adapterRelease?.()
       directoryRelease?.()
       discoveryRelease?.()
@@ -428,20 +438,20 @@ export function apply(ctx: DoubaoPluginContext, config: DoubaoSettings = { enabl
       ctx.logger.error('dsh-connect-doubao: settings presentation registration failed', error)
     }
 
-    // Re-filter the picker whenever the user saves a different selection.
-    // Cordis hands `apply` a fresh config on every settings write, and this
-    // event is how the host announces a write it accepted elsewhere.
-    const onSettingsChanged = (next?: DoubaoSettings): void => {
-      // Cordis updates the config value the host re-reads; `current` tracks it
-      // so the discovery closure below sees the new selection.
-      if (next !== undefined) current = next
+    // The event carries changed paths. The values live on the original refs.
+    const onSettingsChanged = (): void => {
+      const previousProfile = profileDirOf(current)
+      current = readSettings()
+      if (profileDirOf(current) !== previousProfile) {
+        setProfileOverride(profileDirOf(current))
+        invalidateQuotaCache()
+        invalidateCheckinCache()
+        invalidateDiscovery()
+      }
       setEnabledModelIds(effectiveIds(current))
       notifyAdapters()
     }
-    try {
-      ;(ctx as unknown as { on(name: string, listener: () => void): unknown })
-        .on('loader/volatile-update', onSettingsChanged)
-    } catch { /* the event does not exist on this host line */ }
+    ctx.on('loader/volatile-update', onSettingsChanged)
 
     // Read-only routes. `webServer` can mount after this row (and on Desktop may
     // never mount), so wait reactively instead of sampling ctx.get() once.
@@ -458,25 +468,13 @@ export function apply(ctx: DoubaoPluginContext, config: DoubaoSettings = { enabl
             webServer: (webCtx as unknown as { webServer: WebServerLike }).webServer,
           },
           {
-            // The write goes to the plugin's OWN file. The host settings path is
-            // unusable for this plugin (fiber stuck at LOADING => no
-            // `runtime.Config` => `No configurable plugin entry`), so the file
-            // is the only place a save can land — see ./doubao-store.ts.
+            // Keep the card's existing persistence format across the migration.
             write: (field: string, value: unknown) => { writeStoredSetting(field, value) },
+            // The card distinguishes an absent selection (first run) from [].
+            // Keep the on-disk readback contract, including explicit empty lists.
             read: () => readStoredSettings(),
             diagnostics: () => ({ ...presentationDiag, pluginName: name }),
-            // Keep the live switch in sync with a write made through this route:
-            // the host's own change event is not guaranteed on every line, and a
-            // save that only lands on disk would otherwise take effect at restart.
-            onApplied: (field: string, value: unknown) => {
-              const next: DoubaoSettings = { ...current }
-              if (field === 'enabledModelIds' && Array.isArray(value)) {
-                next.enabledModelIds = value.filter((id): id is string => typeof id === 'string')
-              } else if (field === 'toolEmulation' && typeof value === 'boolean') {
-                next.toolEmulation = value
-              }
-              onSettingsChanged(next)
-            },
+            onApplied: onSettingsChanged,
           },
         )
         const disposeAuth = registerDoubaoAuthRoute(webCtx, {
@@ -490,12 +488,14 @@ export function apply(ctx: DoubaoPluginContext, config: DoubaoSettings = { enabl
           read: () => shim?.stats() ?? stats.snapshot(0),
           reset: () => { shim?.resetStats(); if (shim === undefined) stats.reset() },
         })
+        const disposeCheckin = registerDoubaoCheckinRoute(webCtx)
         ctx.effect(() => () => {
           disposeQuota()
           disposeCatalog()
           disposeSave()
           disposeAuth()
           disposeStats()
+          disposeCheckin()
         })
       } catch (error: unknown) {
         ctx.logger.error('dsh-connect-doubao: web route registration failed', error)
@@ -514,4 +514,5 @@ export function apply(ctx: DoubaoPluginContext, config: DoubaoSettings = { enabl
   }
 }
 
-export default { name, inject, apply }
+// Cordis unwraps a default export before it looks for the configuration schema.
+export default { name, inject, Config, apply }
