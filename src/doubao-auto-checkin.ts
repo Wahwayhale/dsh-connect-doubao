@@ -79,6 +79,12 @@ export interface AutoCheckinOptions {
   enabled: () => boolean
   /** Sign-in implementation; injectable for tests. */
   signin?: typeof doubaoSignin
+  /**
+   * True while a local risk cooldown / request pause is active. A scheduled
+   * sign-in must not poke upstream during it; the tick is skipped without
+   * spending one of the day's attempts.
+   */
+  paused?: () => boolean
   /** Clock, injectable for tests. */
   now?: () => number
   /** Timer period. One minute is enough: the gate is hourly, not to the second. */
@@ -108,6 +114,7 @@ export function registerAutoCheckin(options: AutoCheckinOptions): AutoCheckinHan
     if (!options.enabled()) return state
     if (state.done) return state
     if (running) return state
+    if (options.paused?.() === true) return state
 
     const hour = new Date(current + 8 * 3600 * 1000).getUTCHours()
     if (hour < START_HOUR) return state

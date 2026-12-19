@@ -15,7 +15,7 @@
  *
  * @module dsh-connect-doubao/checkin
  */
-import { browserFingerprint, buildHeaders } from './doubao-upstream.ts'
+import { absorbSetCookies, browserFingerprint, buildHeaders } from './doubao-upstream.ts'
 import { loadDoubaoCredentials } from './doubao-auth.ts'
 
 /** Route path, relative to the plugin mount point. */
@@ -163,6 +163,9 @@ async function postCampaign(
     }, fingerprint),
     body: JSON.stringify(body),
   })
+  // Keep the msToken chain rolling even when the only traffic this minute is a
+  // sign-in / reward read; ignoring its rotation would age the next chat token.
+  absorbSetCookies(response.headers, credentials)
   let payload: Record<string, unknown>
   try {
     payload = (await response.json()) as Record<string, unknown>

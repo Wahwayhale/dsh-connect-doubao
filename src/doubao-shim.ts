@@ -48,7 +48,14 @@ import {
   type DoubaoCredentials,
 } from './doubao-auth.ts'
 import { chat, checkModelAvailability, CODE_RATE_LIMITED, DoubaoUpstreamError, classifyDoubaoFailure, describeDoubaoFailure, isInvalidParamFailure, isRetryableFailure, type ChatRequestOptions, type DoubaoErrorKind, type DoubaoImage } from './doubao-upstream.ts'
-import { fetchQuota, findWindow, millisUntilReset } from './doubao-quota.ts'
+import {
+  describeQuotaExhaustion,
+  describeQuotaPressure,
+  fetchQuota,
+  findWindow,
+  millisUntilReset,
+  quotaNearlyExhausted,
+} from './doubao-quota.ts'
 import {
   DOUBAO_IMAGE_MODEL_ID,
   DOUBAO_MODELS,
@@ -674,6 +681,44 @@ export function overflowIfOversized(error: unknown, prompt: string): unknown {
   )
 }
 
+/**
+ * Explain a bare `710022004` with the account's quota reading.
+ *
+ * Upstream uses the same umbrella code for throttling and for the quota wall,
+ * and in practice a burst of heavy use (~20M tokens) ends with the quota
+ * windows almost spent: the next request is answered with `710022004` while
+ * the plugin could only say "原因未明，等几分钟再试". Re-read the quota after
+ * the rejection; when a main window is spent (or nearly spent) turn the error
+ * into the quota class, so the user is told which allowance is gone and when
+ * it comes back — and the host does not retry a wall that only time removes.
+ *
+ * Only a rejection that ALREADY happened is re-labelled: nothing here blocks a
+ * request pre-emptively, so a reading that lags behind upstream can never
+ * take usable quota away. Anything that is not a bare 710022004 (a real
+ * slider challenge, content moderation, HTTP 429, …) passes through untouched.
+ */
+export async function explainQuotaRejection(error: unknown): Promise<unknown> {
+  if (!(error instanceof DoubaoUpstreamError)) return error
+  if (error.code !== CODE_RATE_LIMITED || error.rateLimited) return error
+  if (error.kindHint !== undefined) return error
+  let quota
+  try {
+    // The preflight for this very request read the quota, so this is the
+    // cached reading: explaining a refusal must not send ANOTHER upstream
+    // request right after the account was just told to back off.
+    quota = await fetchQuota()
+  } catch {
+    return error
+  }
+  if (quota.exhausted) {
+    return new DoubaoUpstreamError(describeQuotaExhaustion(quota), CODE_RATE_LIMITED, false, { kind: 'quota_exhausted' })
+  }
+  if (quotaNearlyExhausted(quota)) {
+    return new DoubaoUpstreamError(describeQuotaPressure(quota), CODE_RATE_LIMITED, false, { kind: 'quota_exhausted' })
+  }
+  return error
+}
+
 export function errorCodeFor(kind: DoubaoErrorKind, retryable: boolean): string {
   // The host's own overflow classifier keys on this exact code; reporting
   // "SERVER" here is what made an oversized prompt look like a broken upstream.
@@ -961,8 +1006,9 @@ export function createDoubaoShim(options: DoubaoShimOptions = {}): DoubaoShim {
         result = await callOnce(upstreamOptions)
       } catch (error) {
         // Forget a rejected thread for the next turn. Never replay this one.
-        if (accounting.isContinuationTurn && isInvalidParamFailure(error)) forget()
-        throw overflowIfOversized(error, prompt)
+        const explained = await explainQuotaRejection(error)
+        if (accounting.isContinuationTurn && isInvalidParamFailure(explained)) forget()
+        throw overflowIfOversized(explained, prompt)
       }
       // Only a completed turn teaches us the thread id; a failed one leaves the
       // previous mapping alone so the next attempt can still continue it.
@@ -1182,8 +1228,7 @@ export function createDoubaoShim(options: DoubaoShimOptions = {}): DoubaoShim {
       if (res.destroyed || res.writableEnded) return
       if (quota.exhausted) {
         res.setHeader('x-should-retry', 'false')
-        writeOpenAIError(res, 429, 'quota_exhausted',
-          '豆包额度已用尽。请等待额度窗口重置，或在豆包客户端中查看额度状态。')
+        writeOpenAIError(res, 429, 'quota_exhausted', describeQuotaExhaustion(quota))
         return
       }
 
@@ -1316,14 +1361,15 @@ export function createDoubaoShim(options: DoubaoShimOptions = {}): DoubaoShim {
         try {
           result = await chat(prompt, upstreamOptions)
         } catch (error) {
-          if (isContinuationTurn && isInvalidParamFailure(error)) sessions.forget(sessionKey)
+          const explained = await explainQuotaRejection(error)
+          if (isContinuationTurn && isInvalidParamFailure(explained)) sessions.forget(sessionKey)
           statsTracker.recordFailure({
             model: sent.id,
             durationMs: Math.max(0, Date.now() - chatStartedAt),
           })
           // Same relabel as the streaming path: an oversized body is the
           // host's cue to compact, not an upstream parameter error.
-          throw overflowIfOversized(error, prompt)
+          throw overflowIfOversized(explained, prompt)
         }
         const completedAt = Date.now()
         remember(result.conversationId)

@@ -2,7 +2,7 @@
   "name": "dsh-connect-doubao",
   "displayName": "DSH Connect Doubao",
   "description": "在 Windows x64 上将豆包接入 DeepSeek Harness 0.3，支持对话、工作任务、Seedream 生图、用量统计和按需刷新的额度面板。模型请求按顺序发送，失败后停止自动重试。",
-  "version": "0.8.6",
+  "version": "0.8.7",
   "license": "MIT",
   "keywords": [
     "dsh-plugin",

@@ -40,6 +40,7 @@ import {
 } from './doubao-catalog.ts'
 import { Config, autoCheckinOf, effectiveIds, loaderSettings, profileDirOf, toolEmulationOf } from './doubao-config.ts'
 import { registerAutoCheckin } from './doubao-auto-checkin.ts'
+import { modelThrottleRemainingMs, riskCircuitRemainingMs } from './doubao-upstream.ts'
 import { writeStoredSetting, readStoredSettings, withStoredSettings } from './doubao-store.ts'
 import { liveModels, invalidateDiscovery, refreshDiscovery } from './doubao-discovery.ts'
 import type { DoubaoLoaderSettings, DoubaoSettings } from './doubao-config.ts'
@@ -285,6 +286,10 @@ export function apply(ctx: DoubaoPluginContext, config: DoubaoLoaderSettings | D
     // flipping it in the card takes effect on the next tick without a restart.
     const autoCheckin = registerAutoCheckin({
       enabled: () => autoCheckinOf(current),
+      // A cooldown means upstream just refused this account; a scheduled
+      // sign-in request during it would be one more strike against it. Skip
+      // the tick (without spending an attempt) until the pause is over.
+      paused: () => modelThrottleRemainingMs() > 0 || riskCircuitRemainingMs() > 0,
       onSettled: (state) => {
         ctx.logger.warn?.(
           `dsh-connect-doubao: 自动签到 ${state.date} 结果=${state.outcome ?? 'none'} 尝试=${state.attempts}`,

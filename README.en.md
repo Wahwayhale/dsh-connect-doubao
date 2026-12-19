@@ -7,7 +7,7 @@
 > There is exactly one way in: **one browser QR sign-in**. Windows x64 only — the
 > session is sealed locally with Windows DPAPI.
 
-**0.8.6 requires DSH `>=0.3.0-rc.1 <0.4.0-0`.** If you use DSH 0.2, keep plugin version 0.8.5.
+**0.8.7 requires DSH `>=0.3.0-rc.1 <0.4.0-0`.** If you use DSH 0.2, keep plugin version 0.8.5.
 The update preserves your sign-in and settings. Chat, task and image requests share a queue
 with at least eight seconds between starts by default. The screenshots below show an earlier version.
 

@@ -28,7 +28,7 @@
  * and one that reports neither simply has no such row.
  */
 import { loadDoubaoCredentials, type DoubaoCredentials } from './doubao-auth.ts'
-import { buildHeaders, buildQueryUrl, CODE_RATE_LIMITED, doubaoBusinessCode, hasDoubaoSliderDecision, QUOTA_ENDPOINT } from './doubao-upstream.ts'
+import { absorbSetCookies, buildHeaders, buildQueryUrl, CODE_RATE_LIMITED, currentCookieValue, doubaoBusinessCode, hasDoubaoSliderDecision, QUOTA_ENDPOINT } from './doubao-upstream.ts'
 
 /** Quota results are cached briefly so a chatty session does not hammer the API. */
 export const QUOTA_TTL_MS = 5 * 60 * 1000
@@ -190,27 +190,57 @@ let cache: QuotaCache = {}
  * Never throws: an unreachable endpoint yields a `DoubaoQuota` carrying an
  * `error`, because a quota panel failure must not take down a chat request.
  */
+export interface RawQuotaSection {
+  usage_exhausted?: boolean
+  window_limit_groups?: Array<{ feature_group_name?: string; window_limits?: RawWindowLimit[] }>
+}
+
 export interface RawQuotaData {
-  window_limit_section?: {
-    usage_exhausted?: boolean
-    window_limit_groups?: Array<{ feature_group_name?: string; window_limits?: RawWindowLimit[] }>
-  }
-  enterprise_window_limit_section?: {
-    usage_exhausted?: boolean
-    window_limit_groups?: Array<{ feature_group_name?: string; window_limits?: RawWindowLimit[] }>
-  }
-  incentive_quota_section?: {
-    usage_exhausted?: boolean
-    window_limit_groups?: Array<{ feature_group_name?: string; window_limits?: RawWindowLimit[] }>
-  }
+  window_limit_section?: RawQuotaSection
+  enterprise_window_limit_section?: RawQuotaSection
+  incentive_quota_section?: RawQuotaSection
   current_subscription?: { display?: { short_name?: string; product_name?: string } }
   member_info?: { hasActiveSubscription?: boolean }
 }
 
 /**
- * Only report the account as exhausted when all active quota entitlements say
- * so: an exhausted promotional bonus must not block turns while the main
- * window still has headroom.
+ * Whether one raw window reports itself as fully consumed.
+ *
+ * The section-level `usage_exhausted` flag is NOT enough: the main section can
+ * carry several windows at once (the monthly package and the 7-day rolling
+ * cap). Hitting EITHER cap blocks further turns, while the section flag can
+ * still be false because the other window has headroom. A user who has spent
+ * ~20M tokens in a burst typically lands exactly here — the weekly cap is
+ * spent, the monthly balance is not — and the next request is answered with
+ * the umbrella code 710022004 ("rate limit") instead of a quota message.
+ */
+function rawWindowFull(raw: RawWindowLimit): boolean {
+  if (typeof raw.used_percent === 'number' && Number.isFinite(raw.used_percent) && raw.used_percent >= 100) {
+    return true
+  }
+  const used = parseAmount(raw.used_amount)
+  const total = parseAmount(raw.total_amount)
+  return used !== undefined && total !== undefined && total > 0 && used >= total
+}
+
+function anyWindowFull(section: RawQuotaSection | undefined): boolean {
+  for (const group of section?.window_limit_groups ?? []) {
+    for (const raw of group.window_limits ?? []) {
+      if (rawWindowFull(raw)) return true
+    }
+  }
+  return false
+}
+
+/**
+ * Only report the account as exhausted when ALL active entitlements are
+ * blocked: an exhausted promotional bonus must not block turns while the main
+ * allowance still has headroom (and a remaining bonus can keep serving turns
+ * after the main allowance runs out).
+ *
+ * Inside the main allowance, however, the windows are STACKED caps — the
+ * monthly package AND the rolling windows must both have headroom — so any
+ * single full window blocks that entitlement.
  */
 export function evaluateQuotaExhausted(data: RawQuotaData | undefined): boolean {
   const hasActiveGroups = (section?: {
@@ -221,19 +251,112 @@ export function evaluateQuotaExhausted(data: RawQuotaData | undefined): boolean 
   const enterpriseExhausted = data?.enterprise_window_limit_section?.usage_exhausted
   const incentiveExhausted = data?.incentive_quota_section?.usage_exhausted
 
+  const windowBlocked = windowExhausted === true || anyWindowFull(data?.window_limit_section)
+  const enterpriseBlocked = enterpriseExhausted === true || anyWindowFull(data?.enterprise_window_limit_section)
+  const incentiveBlocked = incentiveExhausted === true || anyWindowFull(data?.incentive_quota_section)
+
   const activeFlags: boolean[] = []
-  if (typeof windowExhausted === 'boolean') activeFlags.push(windowExhausted)
+  if (typeof windowExhausted === 'boolean' || hasActiveGroups(data?.window_limit_section)) {
+    activeFlags.push(windowBlocked)
+  }
   if (typeof enterpriseExhausted === 'boolean' && hasActiveGroups(data?.enterprise_window_limit_section)) {
-    activeFlags.push(enterpriseExhausted)
+    activeFlags.push(enterpriseBlocked)
   }
   if (typeof incentiveExhausted === 'boolean' && hasActiveGroups(data?.incentive_quota_section)) {
-    activeFlags.push(incentiveExhausted)
+    activeFlags.push(incentiveBlocked)
   }
-  const fallbackFlags = [windowExhausted, enterpriseExhausted, incentiveExhausted].filter(
-    (flag): flag is boolean => typeof flag === 'boolean',
-  )
+  const fallbackFlags: boolean[] = []
+  if (typeof windowExhausted === 'boolean') fallbackFlags.push(windowBlocked)
+  if (typeof enterpriseExhausted === 'boolean') fallbackFlags.push(enterpriseBlocked)
+  if (typeof incentiveExhausted === 'boolean') fallbackFlags.push(incentiveBlocked)
   const flags = activeFlags.length > 0 ? activeFlags : fallbackFlags
   return flags.length > 0 && flags.every(Boolean)
+}
+
+/** Human names for the quota windows, used when explaining a rejection. */
+const QUOTA_WINDOW_LABELS: Readonly<Record<QuotaWindowType, string>> = {
+  package: '套餐额度',
+  five_hour: '5 小时额度',
+  weekly: '近 7 天额度',
+  incentive: '活动赠送额度',
+}
+
+/** Windows that cap the whole account on their own. */
+const MAIN_QUOTA_WINDOWS: ReadonlySet<QuotaWindowType> = new Set(['package', 'five_hour', 'weekly'])
+
+function isWindowFull(window: QuotaWindow): boolean {
+  if (window.usedPercent >= 100) return true
+  return window.usedAmount !== undefined
+    && window.totalAmount !== undefined
+    && window.totalAmount > 0
+    && window.usedAmount >= window.totalAmount
+}
+
+/**
+ * The busiest main quota window, as a 0-100 percentage. Falls back to every
+ * window when the plan reports only promotional grants.
+ */
+export function quotaPressure(quota: DoubaoQuota): number {
+  const main = quota.windows.filter((window) => MAIN_QUOTA_WINDOWS.has(window.type))
+  const considered = main.length > 0 ? main : quota.windows
+  return considered.reduce((max, window) => Math.max(max, window.usedPercent), 0)
+}
+
+/**
+ * Whether a bare 710022004 is most likely the quota wall rather than an
+ * ordinary throttle. Field reports (and the sibling fork's changelog) put the
+ * wall at "quota nearly spent": upstream starts answering 710022004 while the
+ * windows are almost full. Only consulted AFTER upstream already refused — the
+ * preflight must not block usable quota.
+ */
+export const QUOTA_PRESSURE_THRESHOLD = 90
+export function quotaNearlyExhausted(quota: DoubaoQuota, threshold: number = QUOTA_PRESSURE_THRESHOLD): boolean {
+  return quotaPressure(quota) >= threshold
+}
+
+function quotaWindowName(window: QuotaWindow): string {
+  // `label` is the server's feature_group_name ("general" for the main
+  // windows), which means nothing to a user; only the promotional grants
+  // carry a human label (「活动赠送额度」).
+  return window.type === 'incentive'
+    ? (window.label ?? QUOTA_WINDOW_LABELS.incentive)
+    : QUOTA_WINDOW_LABELS[window.type]
+}
+
+/**
+ * An actionable sentence for an exhausted quota, naming the spent window(s)
+ * and when they come back. Used both by the preflight and to explain a bare
+ * 710022004 that turned out to be the quota wall.
+ */
+export function describeQuotaExhaustion(quota: DoubaoQuota, now: number = Date.now()): string {
+  const full = quota.windows.filter(isWindowFull)
+  const names = [...new Set(full.map(quotaWindowName))]
+  const deadlines = full.map((window) => window.resetsAt).filter((at) => at > now)
+  const latest = deadlines.length > 0 ? Math.max(...deadlines) : undefined
+  const head = names.length > 0 ? `豆包额度已用尽（${names.join('、')}）` : '豆包额度已用尽'
+  return latest !== undefined
+    ? `${head}，约 ${formatDuration(latest - now)} 后恢复。请等待额度重置后再试，或在豆包客户端查看「订阅与额度管理」。`
+    : `${head}。请等待额度重置后再试，或在豆包客户端「订阅与额度管理」查看恢复时间。`
+}
+
+/**
+ * An actionable sentence for the quota wall BEFORE it is fully spent — the
+ * state in which upstream already answers 710022004.
+ */
+export function describeQuotaPressure(quota: DoubaoQuota, now: number = Date.now()): string {
+  const main = quota.windows.filter((window) => MAIN_QUOTA_WINDOWS.has(window.type))
+  const considered = main.length > 0 ? main : quota.windows
+  const busiest = considered.reduce<QuotaWindow | undefined>(
+    (best, window) => (best === undefined || window.usedPercent > best.usedPercent ? window : best),
+    undefined,
+  )
+  if (busiest === undefined) return describeQuotaExhaustion(quota, now)
+  if (busiest.usedPercent >= 100) return describeQuotaExhaustion(quota, now)
+  const percent = Math.round(busiest.usedPercent)
+  const reset = busiest.resetUnknown === true || busiest.resetsAt <= now
+    ? ''
+    : `，约 ${formatDuration(busiest.resetsAt - now)} 后恢复`
+  return `豆包额度即将用尽（${quotaWindowName(busiest)}已用 ${percent}%${reset}），豆包已暂时限制请求。请等待额度恢复后再试，或在豆包客户端查看「订阅与额度管理」。`
 }
 
 const QUOTA_REQUEST_TIMEOUT_MS = 15_000
@@ -254,7 +377,10 @@ export async function fetchQuota(
   const current = cache
   if (current.pending) return current.pending
   if (current.result && current.completedAt !== undefined) {
-    const ttl = current.result.error !== undefined
+    // An exhausted reading is re-read after a minute, not five: a reset, a
+    // top-up or an upgrade must become visible quickly instead of pinning the
+    // account behind a stale "used up" verdict.
+    const ttl = current.result.error !== undefined || current.result.exhausted
       ? QUOTA_FAILURE_TTL_MS
       : options.force ? MIN_REFRESH_MS : QUOTA_TTL_MS
     if (Date.now() - current.completedAt < ttl) return current.result
@@ -287,12 +413,15 @@ async function readQuota(options: { credentials?: DoubaoCredentials; signal?: Ab
       ? AbortSignal.timeout(QUOTA_REQUEST_TIMEOUT_MS)
       : undefined
     const signal = combineSignals(options.signal, timeoutSignal)
-    const response = await fetch(buildQueryUrl(QUOTA_ENDPOINT, credentials.pairs.get('msToken')), {
+    const response = await fetch(buildQueryUrl(QUOTA_ENDPOINT, currentCookieValue(credentials, 'msToken')), {
       method: 'POST',
       headers: buildHeaders(credentials, { 'content-type': 'application/json' }),
       body: JSON.stringify({ product_line: 'membership' }),
       ...(signal === undefined ? {} : { signal }),
     })
+    // A quota read is also an upstream turn: keep any msToken rotation it
+    // returns, or the next chat request would replay the previous token.
+    absorbSetCookies(response.headers, credentials)
     if (!response.ok) {
       const error = response.status === 401 || response.status === 403
         ? `HTTP ${response.status} (session rejected)`

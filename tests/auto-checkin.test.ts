@@ -52,6 +52,23 @@ describe('auto checkin scheduler', () => {
     handle.dispose()
   })
 
+  it('skips scheduled ticks during a risk cooldown without spending attempts', async () => {
+    const signin = okSignin()
+    let paused = true
+    const handle = registerAutoCheckin({ enabled: () => true, signin, paused: () => paused, now: () => BEIJING_10AM })
+    await handle.tick()
+    expect(signin).not.toHaveBeenCalled()
+    expect(handle.state().attempts).toBe(0)
+    expect(handle.state().done).toBe(false)
+
+    // Once the pause is over the same day's budget is still intact.
+    paused = false
+    await handle.tick()
+    expect(signin).toHaveBeenCalledTimes(1)
+    expect(handle.state().outcome).toBe('signed')
+    handle.dispose()
+  })
+
   it('waits an hour before retrying a transient failure', async () => {
     let now = BEIJING_10AM
     const signin = vi.fn().mockResolvedValue({

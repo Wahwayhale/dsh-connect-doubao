@@ -7,7 +7,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { REQUIRED_COOKIE_NAMES, type DoubaoCredentials } from '../src/doubao-auth.ts'
-import { classifyDoubaoFailure, describeDoubaoFailure, DoubaoUpstreamError, isRetryableFailure, riskCircuitRemainingMs, streamChat } from '../src/doubao-upstream.ts'
+import { classifyDoubaoFailure, clearRiskCircuit, describeDoubaoFailure, DoubaoUpstreamError, isRetryableFailure, riskCircuitRemainingMs, streamChat } from '../src/doubao-upstream.ts'
 import { createDoubaoShim } from '../src/doubao-shim.ts'
 
 const credentials: DoubaoCredentials = {
@@ -45,6 +45,9 @@ beforeEach(() => {
   process.env.DSH_DOUBAO_RISK_COOLDOWN_MS = '60000'
   process.env.DSH_DOUBAO_MIN_INTERVAL_MS = '0'
   delete process.env.DSH_DOUBAO_TASK
+  // Fresh process state for every case: the escalating pause is in-memory AND
+  // persisted, and a case that ended on a 5-minute strike must not leak it.
+  clearRiskCircuit()
 })
 
 afterEach(() => {

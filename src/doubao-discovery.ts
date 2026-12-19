@@ -42,8 +42,10 @@ import { findDoubaoUserDataDir, loadDoubaoCredentials } from './doubao-auth.ts'
 import { listDoubaoProfiles } from './doubao-profile.ts'
 import {
   ACTION_BAR_BRIEF_LIST_ENDPOINT,
+  absorbSetCookies,
   buildHeaders,
   buildQueryUrl,
+  currentCookieValue,
   DEFAULT_BOT_ID,
 } from './doubao-upstream.ts'
 import {
@@ -564,7 +566,7 @@ export async function refreshDiscovery(options: { force?: boolean; now?: number 
     if (credentials.ok) {
       try {
         const response = await fetch(
-          buildQueryUrl(ACTION_BAR_BRIEF_LIST_ENDPOINT, credentials.pairs.get('msToken')),
+          buildQueryUrl(ACTION_BAR_BRIEF_LIST_ENDPOINT, currentCookieValue(credentials, 'msToken')),
           {
             method: 'POST',
             headers: buildHeaders(credentials, { 'content-type': 'application/json' }),
@@ -572,6 +574,7 @@ export async function refreshDiscovery(options: { force?: boolean; now?: number 
             signal: AbortSignal.timeout(15_000),
           },
         )
+        absorbSetCookies(response.headers, credentials)
         if (response.ok) {
           const parsed = parseBriefListResponse(await response.json())
           if (generation === discoveryGeneration && parsed.length > 0) {

@@ -25,7 +25,7 @@ import { doubaoCatalogEntries, type DoubaoModelInfo } from './doubao-catalog.ts'
 import { DOUBAO_CHECKIN_PATH, doubaoCheckinView, doubaoSignin, invalidateCheckinCache } from './doubao-checkin.ts'
 export { DOUBAO_CHECKIN_PATH } from './doubao-checkin.ts'
 import { invalidateDiscovery } from './doubao-discovery.ts'
-import { invalidateRenewals } from './doubao-upstream.ts'
+import { invalidateBrowserFingerprint, invalidateRenewals } from './doubao-upstream.ts'
 import type { DoubaoCatalogEntry } from './doubao-catalog.ts'
 import type { DoubaoStatsView } from './doubao-stats.ts'
 
@@ -614,6 +614,10 @@ export function registerDoubaoAuthRoute(
         // session it replaces, so every derived read is stale the moment it lands.
         invalidateCredentialCache()
         invalidateRenewals()
+        // The new sign-in may have come from another browser install and
+        // written a new fingerprint; the next request must use that one, not
+        // the identity this process cached at startup.
+        invalidateBrowserFingerprint()
         invalidateQuotaCache()
         invalidateCheckinCache()
         invalidateDiscovery()

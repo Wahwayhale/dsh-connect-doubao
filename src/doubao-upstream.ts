@@ -18,16 +18,17 @@
  * Frames are three lines — `id:`, `event:`, `data:` — followed by a blank
  * line, so a generic `data:`-only SSE parser silently drops everything.
  */
-import { randomUUID } from 'node:crypto'
+import { randomInt, randomUUID } from 'node:crypto'
 import { readInstalledClientIdentity } from './doubao-client-identity.ts'
 import { appendFileSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { appendFile, mkdir, writeFile } from 'node:fs/promises'
 import { hostname, homedir, tmpdir } from 'node:os'
 import { browserRelayChat, browserRelayEnabled } from './doubao-browser-relay.ts'
-import { dirname, isAbsolute, join, relative as relativeTo } from 'node:path'
+import { basename, dirname, isAbsolute, join, relative as relativeTo } from 'node:path'
 import {
   findDoubaoUserDataDir,
   loadDoubaoCredentials,
+  saveBrowserCredentials,
   CORE_AUTH_COOKIE_NAMES,
   REQUIRED_COOKIE_NAMES,
   type DoubaoCredentials,
@@ -146,6 +147,20 @@ export function browserFingerprint(): DoubaoBrowserFingerprint | null {
     cachedBrowserFingerprint = null
   }
   return cachedBrowserFingerprint
+}
+
+/**
+ * Drop the cached web identity.
+ *
+ * A successful sign-in writes a NEW fingerprint (it may belong to another
+ * browser install, hence another device_id/UA). Keeping the old cached object
+ * in this process would pair the freshly issued cookies with the previous
+ * identity — exactly the mismatch 710022004 is made of. The login route calls
+ * this right after saving the new session.
+ */
+export function invalidateBrowserFingerprint(): void {
+  cachedBrowserFingerprint = undefined
+  warnedMissingFingerprint = false
 }
 
 function clientParam(name: keyof typeof CLIENT_PARAMS): string {
@@ -1327,11 +1342,15 @@ async function runToolLocalResponder(
   onToolCalls: (calls: EmulatedToolCall[]) => void,
 ): Promise<boolean> {
   let localOperationRejected = false
-  const msToken = credentials.pairs.get('msToken')
   // Same identity as the task turn that produced these calls: the session is a
   // web session, and a second identity here would be the same mismatch again.
   const postToolJson = async (endpoint: string, payload: unknown, requestSignal = signal): Promise<Record<string, any> | undefined> => {
-    const url = buildQueryUrl(endpoint, msToken)
+    // Read the token for EVERY poll: each response can roll msToken
+    // (`x-ms-token`), and a task turn may poll for many minutes. Capturing it
+    // once at the start left the query on the login-time value while the
+    // cookie carried the rotated one — after the old token ages out every poll
+    // (and the next model request) is answered with 710022004.
+    const url = buildQueryUrl(endpoint, currentCookieValue(credentials, 'msToken'))
     const headers = buildHeaders(credentials, {
       'content-type': 'application/json',
       accept: 'application/json, text/plain, */*',
@@ -1343,7 +1362,7 @@ async function runToolLocalResponder(
       body: JSON.stringify(payload),
       ...(requestSignal ? { signal: requestSignal } : {}),
     })
-    absorbSetCookies(res.headers)
+    absorbSetCookies(res.headers, credentials)
     const text = await res.text()
     if (!res.ok) throw new Error(`Doubao task endpoint failed with HTTP ${res.status}`)
     return JSON.parse(text) as Record<string, any>
@@ -1525,7 +1544,6 @@ async function streamOnce(
     )
   }
 
-  const msToken = credentials.pairs.get('msToken')
   const isTask = taskModeEnabled(options)
   // ONE identity, both modes.
   //
@@ -1544,6 +1562,13 @@ async function streamOnce(
     warnedMissingFingerprint = true
     process.stderr.write('[identity] no web fingerprint; sending with the desktop identity — run: dsh-connect-doubao-doctor --fingerprint\n')
   }
+  // The query must carry the SAME token as the cookie header. `credentials.pairs`
+  // is what was sealed at login; the server rolls msToken on every response
+  // (`x-ms-token`) and `renewals` holds those rotations. Reading the login-time
+  // value here kept the cookie fresh while the query went stale — about twenty
+  // minutes after login the old token stops being accepted and every request
+  // is answered with 710022004.
+  const msToken = currentCookieValue(credentials, 'msToken')
   const url = buildQueryUrl(CHAT_ENDPOINT, msToken, identity)
   const headers = buildHeaders(credentials, { 'content-type': 'application/json' }, identity)
   const bodyObj = buildChatBody(prompt, options)
@@ -1581,6 +1606,9 @@ async function streamOnce(
       { transport: true },
     )
   }
+  // Absorb rotations on every answer, including 429/403: a rejection can still
+  // hand back the next valid msToken.
+  absorbSetCookies(response.headers, credentials)
   if (!response.ok) {
     if (response.status === 429) {
       pauseModelRequests(response.headers.get('retry-after'))
@@ -1596,10 +1624,6 @@ async function streamOnce(
       { httpStatus: response.status },
     )
   }
-
-  // Fold the server's credential refreshes back into our in-memory jar so the
-  // next call stays authenticated.
-  absorbSetCookies(response.headers)
 
   // End pending reads and sleeps with the stream. An already accepted command
   // can finish its acknowledgement unless the user has cancelled the task.
@@ -1640,27 +1664,113 @@ async function streamOnce(
 
 // Local defaults, shared by chat, tasks and image requests in this host.
 const DEFAULT_MODEL_INTERVAL_MS = 8_000
-const REQUEST_PAUSE_MS = 60_000
+/**
+ * Random extra gap added to the minimum interval (0..this value).
+ *
+ * A perfectly periodic 8.000s cadence is itself a machine tell; a little
+ * jitter keeps back-to-back agent steps from looking like a metronome while
+ * never shortening the configured minimum.
+ */
+const DEFAULT_INTERVAL_JITTER_MS = 1_500
+/**
+ * Escalating pauses for a bare 710022004 / HTTP 429 (NOT a slider challenge).
+ *
+ * The first refusal pauses one minute. Repeated refusals mean upstream is
+ * still limiting the account, and poking it again only lengthens the
+ * restriction — so each consecutive strike waits longer. The ladder lives in
+ * a small state file so restarting the host does not reset it to minute one
+ * and immediately hit the same closed door again.
+ */
+const DEFAULT_THROTTLE_STEPS_MS = [60_000, 5 * 60_000, 15 * 60_000, 60 * 60_000] as const
 const DEFAULT_RISK_COOLDOWN_MS = 60 * 60 * 1000
 let modelQueue: Promise<void> = Promise.resolve()
 let lastModelAttemptAt = -Infinity
 let pauseUntil = 0
 
+interface ThrottleState {
+  until?: number
+  strikes?: number
+  updatedAt?: string
+}
+
+/**
+ * Where the request-pause state lives.
+ *
+ * Derived from the risk-circuit path so the test harness's per-test / per-pid
+ * temporary circuit file also isolates this state; production resolves to
+ * `~/.dsh/.throttle-doubao-risk-circuit.json`.
+ */
+function throttleStatePath(): string {
+  return process.env.DSH_DOUBAO_THROTTLE_STATE_PATH
+    ?? join(dirname(riskStatePath()), `.throttle-${basename(riskStatePath())}`)
+}
+
+function readThrottleState(): ThrottleState | undefined {
+  try {
+    return JSON.parse(readFileSync(throttleStatePath(), 'utf8')) as ThrottleState
+  } catch {
+    return undefined
+  }
+}
+
+function writeThrottleState(state: ThrottleState): void {
+  const path = throttleStatePath()
+  try {
+    mkdirSync(dirname(path), { recursive: true })
+    writeFileSync(path, JSON.stringify(state), 'utf8')
+  } catch {
+    /* the in-memory pause still protects this process */
+  }
+}
+
+function throttleStepMs(strikes: number): number {
+  const index = Math.min(Math.max(strikes, 1) - 1, DEFAULT_THROTTLE_STEPS_MS.length - 1)
+  return DEFAULT_THROTTLE_STEPS_MS[index] ?? DEFAULT_THROTTLE_STEPS_MS[0]
+}
+
 function pauseModelRequests(retryAfter: string | null = null): void {
   const now = Date.now()
   const value = retryAfter?.trim() ?? ''
   const deadline = /^\d+$/.test(value) ? now + Number(value) * 1000 : Date.parse(value)
-  pauseUntil = Math.max(pauseUntil, now + REQUEST_PAUSE_MS, Number.isSafeInteger(deadline) ? deadline : 0)
+  const previous = readThrottleState()
+  const strikes = (typeof previous?.strikes === 'number' && previous.strikes > 0 ? previous.strikes : 0) + 1
+  const until = Math.max(
+    pauseUntil,
+    now + throttleStepMs(strikes),
+    Number.isSafeInteger(deadline) ? deadline : 0,
+    typeof previous?.until === 'number' ? previous.until : 0,
+  )
+  pauseUntil = until
+  writeThrottleState({ until, strikes, updatedAt: new Date(now).toISOString() })
+  process.stderr.write(`[throttle] paused for ${Math.ceil((until - now) / 1000)}s (strike ${strikes})\n`)
 }
 
 /** Check before the quota preflight and again when a queued turn gets its slot. */
 export function checkModelAvailability(): void {
   enforceRiskCircuit()
-  const seconds = Math.ceil((pauseUntil - Date.now()) / 1000)
+  const now = Date.now()
+  const persisted = readThrottleState()
+  const until = Math.max(pauseUntil, typeof persisted?.until === 'number' ? persisted.until : 0)
+  const seconds = Math.ceil((until - now) / 1000)
   if (seconds > 0) {
-    throw new DoubaoUpstreamError(`上次请求被拒绝，插件还需暂停 ${seconds} 秒。本轮未发送，请稍后手动继续。`,
+    const strikes = typeof persisted?.strikes === 'number' ? persisted.strikes : 0
+    const escalated = strikes > 1 ? `连续第 ${strikes} 次被拒，暂停已自动延长；` : ''
+    throw new DoubaoUpstreamError(`${escalated}上次请求被拒绝，插件还需暂停 ${seconds} 秒。本轮未发送，请稍后手动继续。`,
       undefined, false, { kind: 'upstream', local: true })
   }
+}
+
+/** Milliseconds left on the local request pause (0 when none). */
+export function modelThrottleRemainingMs(): number {
+  const persisted = readThrottleState()
+  const until = Math.max(pauseUntil, typeof persisted?.until === 'number' ? persisted.until : 0)
+  return Math.max(0, until - Date.now())
+}
+
+/** Consecutive bare-710022004 / HTTP 429 strikes recorded in the pause state. */
+export function modelThrottleStrikes(): number {
+  const strikes = readThrottleState()?.strikes
+  return typeof strikes === 'number' && strikes > 0 ? strikes : 0
 }
 
 interface RiskCircuitState {
@@ -1723,12 +1833,24 @@ export function riskCircuitRemainingMs(): number {
   return remainingRiskCooldown()
 }
 
-/** Clear the local cooldown once a human has cleared the challenge upstream. */
+/**
+ * Clear the local cooldowns (slider circuit + request pause/strikes).
+ *
+ * Called after a successful model call, and by `doctor --resume` once a human
+ * has cleared a challenge upstream. A fresh success is the evidence that the
+ * account is no longer being refused, so the escalation ladder starts over.
+ */
 export function clearRiskCircuit(): void {
+  pauseUntil = 0
   const path = riskStatePath()
   const state = readRiskState()
-  if (state?.until === undefined || state.until <= 0) return
-  writeFileSync(path, JSON.stringify({ until: 0, updatedAt: new Date().toISOString() }), 'utf8')
+  if (state?.until !== undefined && state.until > 0) {
+    writeFileSync(path, JSON.stringify({ until: 0, updatedAt: new Date().toISOString() }), 'utf8')
+  }
+  const throttle = readThrottleState()
+  if (throttle !== undefined && ((throttle.until ?? 0) > 0 || (throttle.strikes ?? 0) > 0)) {
+    writeThrottleState({ until: 0, strikes: 0, updatedAt: new Date().toISOString() })
+  }
 }
 
 function delay(ms: number, signal?: AbortSignal): Promise<void> {
@@ -1757,7 +1879,9 @@ async function runModelCall<T>(call: () => Promise<T>, signal?: AbortSignal): Pr
     signal?.throwIfAborted()
     checkModelAvailability()
     const interval = envDuration('DSH_DOUBAO_MIN_INTERVAL_MS', DEFAULT_MODEL_INTERVAL_MS)
-    const waitMs = lastModelAttemptAt + interval - Date.now()
+    const jitterMax = envDuration('DSH_DOUBAO_INTERVAL_JITTER_MS', DEFAULT_INTERVAL_JITTER_MS)
+    const jitter = jitterMax > 0 ? randomInt(0, jitterMax + 1) : 0
+    const waitMs = lastModelAttemptAt + interval + jitter - Date.now()
     if (waitMs > 0) {
       await delay(waitMs, signal)
       signal?.throwIfAborted()
@@ -1802,6 +1926,13 @@ export async function streamChat(
 }
 
 const renewals = new Map<string, string>()
+/** Wait this long after a rotation before sealing it, so one turn writes once. */
+const RENEWAL_PERSIST_DEBOUNCE_MS = 2_000
+/** At most one DPAPI write a minute, however chatty the upstream responses are. */
+const RENEWAL_PERSIST_MIN_INTERVAL_MS = 60_000
+let renewalPersistTimer: ReturnType<typeof setTimeout> | undefined
+let lastRenewalPersistAt = 0
+let pendingPersistBase: DoubaoCredentials | undefined
 
 /**
  * Drop every rotated cookie this module has absorbed.
@@ -1816,26 +1947,127 @@ const renewals = new Map<string, string>()
  */
 export function invalidateRenewals(): void {
   renewals.clear()
+  if (renewalPersistTimer !== undefined) {
+    clearTimeout(renewalPersistTimer)
+    renewalPersistTimer = undefined
+  }
+  pendingPersistBase = undefined
+  lastRenewalPersistAt = 0
 }
 
-/** Record rotated cookies (`x-ms-token`, `bd_sso_hi3jfd`) for the next request. */
-function absorbSetCookies(headers: Headers): void {
+/**
+ * The cookie jar as it stands right now: the login-time pairs with every value
+ * the server rotated onto us since (`x-ms-token`, `Set-Cookie`) overlaid.
+ *
+ * ONE view for EVERY place a cookie-derived value is sent. The cookie header
+ * and the `msToken` query parameter in particular must carry the SAME, current
+ * token — the official page reads both from the same jar. Reading
+ * `credentials.pairs` directly for the query kept sending the login-time token
+ * after the cookie had moved on; once that old token aged out (~20 minutes),
+ * every request was answered with 710022004 while the sealed file still looked
+ * perfectly signed in.
+ */
+export function currentCookiePairs(credentials: DoubaoCredentials): Map<string, string> {
+  const pairs = new Map(credentials.pairs)
+  for (const [name, value] of renewals) pairs.set(name, value)
+  return pairs
+}
+
+/** Newest known value of one cookie; a server rotation beats the login jar. */
+export function currentCookieValue(credentials: DoubaoCredentials, name: string): string | undefined {
+  return renewals.get(name) ?? credentials.pairs.get(name)
+}
+
+function setCookieValues(headers: Headers): string[] {
+  const withGetter = headers as Headers & { getSetCookie?: () => string[] }
+  if (typeof withGetter.getSetCookie === 'function') return withGetter.getSetCookie()
+  const joined = headers.get('set-cookie')
+  return joined === null ? [] : joined.split(/,\s*(?=[A-Za-z0-9_-]+=)/)
+}
+
+/**
+ * Record rotated cookies (`x-ms-token`, `bd_sso_hi3jfd`) for the next request.
+ *
+ * Call on EVERY upstream response — chat, task polls, quota, catalog, checkin.
+ * Missing one rotation leaves the next request with the previous token.
+ */
+export function absorbSetCookies(headers: Headers, credentials?: DoubaoCredentials): void {
+  let changed = false
   const msToken = headers.get('x-ms-token')
-  if (msToken) renewals.set('msToken', msToken)
-  const setCookie = headers.get('set-cookie')
-  if (!setCookie) return
-  for (const part of setCookie.split(/,\s*(?=[A-Za-z0-9_-]+=)/)) {
+  if (msToken !== null && msToken !== '' && renewals.get('msToken') !== msToken) {
+    renewals.set('msToken', msToken)
+    changed = true
+  }
+  for (const part of setCookieValues(headers)) {
     const [pair] = part.split(';')
     if (!pair) continue
     const eq = pair.indexOf('=')
     if (eq <= 0) continue
     const name = pair.slice(0, eq).trim()
     const value = pair.slice(eq + 1).trim()
-    if (name && value) renewals.set(name, value)
+    if (name !== '' && value !== '' && renewals.get(name) !== value) {
+      renewals.set(name, value)
+      changed = true
+    }
+  }
+  if (!changed) return
+  if (credentials !== undefined) pendingPersistBase = credentials
+  scheduleRenewalPersist()
+}
+
+/**
+ * Seal the merged jar (login + rotations) back to the DPAPI store.
+ *
+ * The in-memory `renewals` map dies with the host process. Without this write
+ * the next process starts from the login-time file and sends an msToken that
+ * the server stopped accepting long ago — the same 710022004 that a running
+ * host hits when its query token goes stale. Best-effort: a failed save must
+ * never fail the request that carried the rotation.
+ *
+ * `save` and `base` are injectable so tests can verify the merged jar without
+ * touching Windows DPAPI or the user's real sealed session.
+ */
+export function persistRenewals(
+  save: (pairs: Map<string, string>) => void = saveBrowserCredentials,
+  base?: DoubaoCredentials,
+): boolean {
+  if (renewals.size === 0) return false
+  const credentials = base ?? pendingPersistBase ?? loadDoubaoCredentials()
+  if (!credentials.ok) return false
+  let changed = false
+  for (const [name, value] of renewals) {
+    if (credentials.pairs.get(name) !== value) {
+      changed = true
+      break
+    }
+  }
+  if (!changed) return false
+  try {
+    save(currentCookiePairs(credentials))
+    lastRenewalPersistAt = Date.now()
+    return true
+  } catch {
+    return false
   }
 }
 
-/** Cookie header with any rotated values overlaid. Values never leave memory. */
+function scheduleRenewalPersist(): void {
+  if (process.env.DSH_DOUBAO_DISABLE_RENEWAL_PERSIST === '1') return
+  if (renewalPersistTimer !== undefined) return
+  const now = Date.now()
+  const due = lastRenewalPersistAt === 0
+    ? now + RENEWAL_PERSIST_DEBOUNCE_MS
+    : Math.max(now + RENEWAL_PERSIST_DEBOUNCE_MS, lastRenewalPersistAt + RENEWAL_PERSIST_MIN_INTERVAL_MS)
+  renewalPersistTimer = setTimeout(() => {
+    renewalPersistTimer = undefined
+    const base = pendingPersistBase
+    pendingPersistBase = undefined
+    persistRenewals(saveBrowserCredentials, base)
+  }, Math.max(0, due - now))
+  renewalPersistTimer.unref?.()
+}
+
+/** Cookie header with any rotated values overlaid. */
 export function applyRenewals(header: string): string {
   if (renewals.size === 0) return header
   const pairs = new Map<string, string>()
@@ -2322,7 +2554,7 @@ export type DoubaoErrorKind =
 const CODE_SESSION_DEAD = 710012001
 /** The business code is shared by several kinds of refusal. */
 export const CODE_RATE_LIMITED = 710022004
-const REJECTED_REQUEST_HINT = '豆包拒绝了这次请求（710022004），具体原因未明。请先检查任务已完成的步骤，等几分钟后再试一次。若豆包官方页面提示验证，请先手动完成。'
+const REJECTED_REQUEST_HINT = '豆包拒绝了这次请求（710022004），具体原因未明。请先检查任务已完成的步骤，等几分钟后再试一次。若反复出现，请在豆包卡片里重新登录一次；若豆包官方页面提示验证，请先手动完成。'
 /**
  * `block_type` of the deep-think container.
  *
@@ -2463,6 +2695,10 @@ export function describeDoubaoFailure(error: unknown): string {
     }
     const kind = classifyDoubaoFailure(error)
     if (kind === 'upstream' && error.code === CODE_RATE_LIMITED) return REJECTED_REQUEST_HINT
+    // A quota rejection is rewritten at the call site into a complete,
+    // actionable sentence (which window is spent, when it resets); wrapping it
+    // in the generic hint again would only bury that detail.
+    if (kind === 'quota_exhausted') return error.message
     const hint = DOUBAO_ERROR_HINTS[kind]
     return hint === error.message ? hint : `${hint}（${error.message}）`
   }
@@ -2473,12 +2709,13 @@ export function describeDoubaoFailure(error: unknown): string {
 /** Quick reachability probe that does not consume any inference quota. */
 export async function probeAccount(credentials: DoubaoCredentials): Promise<{ ok: boolean; detail: string }> {
   if (!credentials.ok) return { ok: false, detail: credentials.reason ?? 'no credentials' }
-  const url = buildQueryUrl(ACCOUNT_ENDPOINT)
+  const url = buildQueryUrl(ACCOUNT_ENDPOINT, currentCookieValue(credentials, 'msToken'))
   const headers = buildHeaders(credentials)
   delete headers['content-type']
   delete headers['last-event-id']
   try {
     const response = await fetch(url, { method: 'GET', headers })
+    absorbSetCookies(response.headers, credentials)
     const payload = (await response.json()) as { data?: { name?: string; is_blocked?: number } }
     if (!response.ok) return { ok: false, detail: `HTTP ${response.status}` }
     if (payload.data?.name) return { ok: true, detail: 'signed in' }
