@@ -108,6 +108,7 @@ export {
   fitPromptToByteBudget,
   overflowIfOversized,
   type DoubaoShim,
+  type PromptByteBudgetOptions,
 } from './doubao-shim.ts'
 export * from './doubao-tools.ts'
 export * from './doubao-tokens.ts'

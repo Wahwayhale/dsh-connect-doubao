@@ -315,6 +315,8 @@ export interface DoubaoUpstreamErrorMeta {
    * challenge, and recovery logic would try to "rescue" a turn that never ran.
    */
   local?: boolean
+  /** Exact UTF-8 bytes of the serialized JSON body actually sent upstream. */
+  requestBodyBytes?: number
 }
 
 export class DoubaoUpstreamError extends Error {
@@ -323,6 +325,7 @@ export class DoubaoUpstreamError extends Error {
   readonly truncated: boolean
   readonly kindHint: DoubaoErrorKind | undefined
   readonly local: boolean
+  readonly requestBodyBytes: number | undefined
 
   constructor(
     message: string,
@@ -337,6 +340,7 @@ export class DoubaoUpstreamError extends Error {
     this.truncated = meta.truncated === true
     this.kindHint = meta.kind
     this.local = meta.local === true
+    this.requestBodyBytes = meta.requestBodyBytes
   }
 }
 
@@ -818,6 +822,19 @@ export function buildChatBody(prompt: string, options: ChatRequestOptions = {}) 
       // The image capability belongs to `option`, not `ext` — see chatAbilityOf().
     },
   }
+}
+
+/** Exact UTF-8 byte length of the serialized JSON request body sent to Doubao. */
+export function measureChatBodyBytes(prompt: string, options: ChatRequestOptions = {}): number {
+  return Buffer.byteLength(JSON.stringify(buildChatBody(prompt, options)), 'utf8')
+}
+
+/**
+ * Exact UTF-8 byte length of the JSON request envelope for `options` with an
+ * empty prompt, capturing chat/task/image metadata without guessing.
+ */
+export function measureChatBodyEnvelopeBytes(options: ChatRequestOptions = {}): number {
+  return measureChatBodyBytes('', options)
 }
 
 /* ------------------------------------------------------------------ *
@@ -1574,6 +1591,7 @@ async function streamOnce(
   const bodyObj = buildChatBody(prompt, options)
   const uniqueKey = bodyObj.option.unique_key
   const body = JSON.stringify(bodyObj)
+  const requestBodyBytes = Buffer.byteLength(body, 'utf8')
   // Image turns and task turns keep their specialized channels. Ordinary chat
   // can use the official page itself, including its model selection and signing.
   const useBrowserRelay = !isTask
@@ -1621,7 +1639,7 @@ async function streamOnce(
       `Doubao chat request failed with HTTP ${response.status}. ${detail.slice(0, 200)}`,
       undefined,
       false,
-      { httpStatus: response.status },
+      { httpStatus: response.status, requestBodyBytes },
     )
   }
 
@@ -1642,6 +1660,7 @@ async function streamOnce(
   try {
     result = await consumeStream(response, options.callbacks, {
       harvestNotifyText: isTask,
+      requestBodyBytes,
     })
   } catch (error) {
     streamError = error
@@ -2110,7 +2129,7 @@ export function hasDoubaoSliderDecision(extra: unknown): boolean {
 async function consumeStream(
   response: Response,
   callbacks?: StreamCallbacks,
-  options: { harvestNotifyText?: boolean } = {},
+  options: { harvestNotifyText?: boolean; requestBodyBytes?: number } = {},
 ): Promise<DoubaoChatResult> {
   const reader = response.body?.getReader()
   if (!reader) throw new DoubaoUpstreamError('Doubao returned an empty response body.')
@@ -2258,6 +2277,9 @@ function collectTelemetry(payload: unknown, target: DoubaoUpstreamTelemetry): vo
       const code = doubaoBusinessCode(record?.error_code)
       const message = typeof record?.error_msg === 'string' ? record.error_msg : 'unknown stream error'
       const sliderChallenge = code === CODE_RATE_LIMITED && hasDoubaoSliderDecision(record?.extra)
+      const bodyMeta = options.requestBodyBytes !== undefined
+        ? { requestBodyBytes: options.requestBodyBytes }
+        : {}
       // Content moderation is a different stop than the slider: no retry will
       // clear it, and the user can actually fix the wording.
       if (isContentModerationNotice(message)) {
@@ -2265,7 +2287,7 @@ function collectTelemetry(payload: unknown, target: DoubaoUpstreamTelemetry): vo
           `豆包内容审核拦截了这条消息：${message}`,
           code,
           false,
-          { kind: 'content_blocked' },
+          { kind: 'content_blocked', ...bodyMeta },
         )
       }
       if (code === CODE_RATE_LIMITED) {
@@ -2273,9 +2295,10 @@ function collectTelemetry(payload: unknown, target: DoubaoUpstreamTelemetry): vo
           sliderChallenge ? DOUBAO_ERROR_HINTS.rate_limited : REJECTED_REQUEST_HINT,
           code,
           sliderChallenge,
+          bodyMeta,
         )
       }
-      throw new DoubaoUpstreamError(`Doubao stream error ${code ?? '?'}: ${message}`, code)
+      throw new DoubaoUpstreamError(`Doubao stream error ${code ?? '?'}: ${message}`, code, false, bodyMeta)
     }
 
     if (name === 'SSE_ACK') {
