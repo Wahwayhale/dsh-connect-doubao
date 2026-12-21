@@ -47,7 +47,21 @@ import {
   loadDoubaoCredentials,
   type DoubaoCredentials,
 } from './doubao-auth.ts'
-import { chat, checkModelAvailability, CODE_RATE_LIMITED, DoubaoUpstreamError, classifyDoubaoFailure, describeDoubaoFailure, isInvalidParamFailure, isRetryableFailure, type ChatRequestOptions, type DoubaoErrorKind, type DoubaoImage } from './doubao-upstream.ts'
+import {
+  chat,
+  checkModelAvailability,
+  CODE_RATE_LIMITED,
+  DoubaoUpstreamError,
+  classifyDoubaoFailure,
+  describeDoubaoFailure,
+  isInvalidParamFailure,
+  isRetryableFailure,
+  measureChatBodyBytes,
+  measureChatBodyEnvelopeBytes,
+  type ChatRequestOptions,
+  type DoubaoErrorKind,
+  type DoubaoImage,
+} from './doubao-upstream.ts'
 import {
   describeQuotaExhaustion,
   describeQuotaPressure,
@@ -67,7 +81,8 @@ import {
 import { liveModels } from './doubao-discovery.ts'
 import { browserRelayEnabled } from './doubao-browser-relay.ts'
 import {
-  buildToolContract,
+  fitToolContractToBudget,
+  jsonStringValueBytes,
   parseToolCalls,
   toolResultAsText,
   type EmulatedToolCall,
@@ -576,12 +591,58 @@ export function buildPrompt(
 }
 
 /**
- * Room left under the hard body ceiling for the JSON envelope, headers and the
- * fields the shim adds around the prompt (model keys, client_meta, ext).
+ * Room left under the default raw-prompt target for callers that invoke
+ * `fitPromptToByteBudget` without an explicit measured envelope.
  */
 const DOUBAO_BODY_SAFETY_BYTES = 8_192
-/** Conservative prompt target, below the measured 256 KiB rejection wall. */
+/** Conservative raw-prompt target for standalone `fitPromptToByteBudget` calls. */
 const DOUBAO_PROMPT_BUDGET_BYTES = 220_000
+/**
+ * Margin kept below Doubao's 256 KiB hard ceiling for per-request envelope
+ * variation (timestamps, UUIDs) when budgeting against the full JSON body.
+ */
+const DOUBAO_WIRE_BODY_SAFETY_BYTES = 2_048
+/** Conservative envelope fallback when a caller omits `envelopeBytes`. */
+const DOUBAO_DEFAULT_ENVELOPE_BYTES = 4_096
+/**
+ * Floor reserved for the user's conversation messages when tool emulation is on,
+ * so a large MCP/DSH tool list compresses before it can starve or wipe the turn.
+ */
+const MIN_CONVERSATION_BUDGET_BYTES = 32_768
+
+export interface PromptByteBudgetOptions {
+  /** Ceiling on raw UTF-8 bytes of `prompt + contract` (defaults to 211,808). */
+  maxPromptBytes?: number
+  /** Ceiling on full JSON-serialized request body UTF-8 bytes (defaults to 260,096). */
+  maxBodyBytes?: number
+  /** Measured UTF-8 bytes of `JSON.stringify(buildChatBody('', options))`. */
+  envelopeBytes?: number
+}
+
+/**
+ * Keep the longest suffix of `text` that satisfies `fits`, using binary search
+ * on UTF-16 indices while never splitting a surrogate pair.
+ */
+function sliceTailToBudget(text: string, fits: (candidate: string) => boolean): string {
+  if (fits(text)) return text
+  if (!fits('')) return ''
+  const sliceFrom = (index: number): string => {
+    let start = index
+    if (start > 0 && start < text.length) {
+      const code = text.charCodeAt(start)
+      if (code >= 0xdc00 && code <= 0xdfff) start += 1
+    }
+    return text.slice(start)
+  }
+  let low = 0
+  let high = text.length
+  while (low < high) {
+    const mid = Math.floor((low + high) / 2)
+    if (fits(sliceFrom(mid))) high = mid
+    else low = mid + 1
+  }
+  return sliceFrom(low)
+}
 
 /**
  * Fit the outgoing transcript under Doubao's byte ceiling, dropping the OLDEST
@@ -589,11 +650,10 @@ const DOUBAO_PROMPT_BUDGET_BYTES = 220_000
  *
  * This is the backstop the token-based compactor cannot provide. Compaction
  * reasons in TOKENS against the declared window, but the server rejects on the
- * UTF-8 BYTES of the finished request — and the finished request includes the
- * tool contract, which is appended after the transcript and is invisible to the
- * token meter (131 real DSH schemas measure ~139 KB on their own). So a session
- * can sit comfortably under the token threshold and still be rejected, which is
- * exactly the loop this ends.
+ * UTF-8 BYTES of the finished request — and the finished request includes both
+ * the appended tool contract AND JSON string escaping / envelope overhead from
+ * `JSON.stringify(buildChatBody(...))`. Checking both raw prompt bytes and full
+ * serialized JSON body bytes ensures neither ceiling can be crossed silently.
  *
  * Keeps the newest turns and always keeps the final message, because that is
  * the turn being answered. Truncating an earlier turn is lossy; dropping the
@@ -602,27 +662,87 @@ const DOUBAO_PROMPT_BUDGET_BYTES = 220_000
 export function fitPromptToByteBudget<T extends { role?: string; content?: unknown }>(
   messages: readonly T[],
   contractText: string,
+  options: PromptByteBudgetOptions = {},
 ): { messages: T[]; dropped: number; truncated: boolean } {
-  const budget = DOUBAO_PROMPT_BUDGET_BYTES - DOUBAO_BODY_SAFETY_BYTES - Buffer.byteLength(contractText, 'utf8')
-  const bytes = (list: readonly T[]): number => Buffer.byteLength(buildPrompt(list as never), 'utf8')
-  if (bytes(messages) <= budget) return { messages: [...messages], dropped: 0, truncated: false }
   if (messages.length === 0) return { messages: [], dropped: 0, truncated: false }
+  const rawLimit = options.maxPromptBytes ?? (DOUBAO_PROMPT_BUDGET_BYTES - DOUBAO_BODY_SAFETY_BYTES)
+  const bodyLimit = options.maxBodyBytes ?? (DOUBAO_MAX_BODY_BYTES - DOUBAO_WIRE_BODY_SAFETY_BYTES)
+  const envelopeBytes = options.envelopeBytes ?? DOUBAO_DEFAULT_ENVELOPE_BYTES
 
-  // Newest-first prefix: keep the tail, grow it while it still fits.
-  let keep = 1
-  while (keep < messages.length && bytes(messages.slice(messages.length - keep - 1)) <= budget) keep += 1
-  const kept = messages.slice(messages.length - keep)
-  const dropped = messages.length - keep
-  if (bytes(kept) <= budget) return { messages: kept, dropped, truncated: false }
+  const fitsPromptBody = (promptBody: string): boolean => {
+    const full = contractText === '' ? promptBody : `${promptBody}${contractText}`
+    return Buffer.byteLength(full, 'utf8') <= rawLimit
+      && envelopeBytes + jsonStringValueBytes(full) <= bodyLimit
+  }
+  const fitsMessages = (list: readonly T[]): boolean => fitsPromptBody(buildPrompt(list as never))
 
-  // A single message is still over budget. Cut its text, keeping the tail (the
-  // end of the last user message is what the turn is about).
-  const last = kept[kept.length - 1]!
-  const text = typeof last.content === 'string' ? last.content : JSON.stringify(last.content ?? '')
-  const overshoot = bytes(kept) - budget
-  const charsToCut = Math.min(text.length, Math.max(0, overshoot) + 1)
-  const clipped = { ...last, content: text.slice(charsToCut) } as T
-  return { messages: [clipped], dropped, truncated: true }
+  if (fitsMessages(messages)) return { messages: [...messages], dropped: 0, truncated: false }
+
+  // Binary-search the largest newest-first suffix that fits intact.
+  let keep = 0
+  if (fitsMessages(messages.slice(messages.length - 1))) {
+    let low = 1
+    let high = messages.length - 1
+    while (low < high) {
+      const mid = Math.ceil((low + high) / 2)
+      if (fitsMessages(messages.slice(messages.length - mid))) low = mid
+      else high = mid - 1
+    }
+    keep = low
+  }
+  if (keep >= 1) {
+    return {
+      messages: messages.slice(messages.length - keep),
+      dropped: messages.length - keep,
+      truncated: false,
+    }
+  }
+
+  // Even the single final message does not fit. Clip its text safely on UTF-8
+  // byte & surrogate-pair boundaries, keeping the tail (the end of the last
+  // user message is what the turn is about).
+  const last = messages[messages.length - 1]!
+  const dropped = messages.length - 1
+  const plainText = flattenContent(last.content)
+  const emptySameShape = { ...last, content: '' } as T
+
+  if (fitsMessages([emptySameShape])) {
+    const clippedText = sliceTailToBudget(plainText, (candidate) =>
+      fitsMessages([{ ...last, content: candidate } as T]),
+    )
+    if (clippedText !== '' || buildPrompt([emptySameShape as never]) !== '') {
+      return {
+        messages: [{ ...last, content: clippedText } as T],
+        dropped,
+        truncated: true,
+      }
+    }
+  }
+
+  // The message carries oversized `tool_calls` (or a shape that still overflows
+  // with empty `content`): flatten it to plain text and drop `tool_calls` so
+  // the single turn can still fit under the ceiling.
+  const stripped = { ...last, content: '' } as Record<string, unknown>
+  delete stripped.tool_calls
+  const strippedMsg = stripped as T
+  if (!fitsMessages([strippedMsg])) {
+    return { messages: [], dropped: messages.length, truncated: true }
+  }
+  const rendered = buildPrompt([last as never])
+  const rolePrefix = last.role !== undefined && last.role !== 'user' && last.role !== 'tool'
+    ? `[${last.role}] `
+    : ''
+  const rawFallbackText = rolePrefix !== '' && rendered.startsWith(rolePrefix)
+    ? rendered.slice(rolePrefix.length)
+    : rendered
+  const clippedFallback = sliceTailToBudget(rawFallbackText, (candidate) =>
+    fitsMessages([{ ...strippedMsg, content: candidate } as T]),
+  )
+  return {
+    messages: [{ ...strippedMsg, content: clippedFallback } as T],
+    dropped,
+    truncated: true,
+  }
 }
 
 export interface DoubaoShimOptions {
@@ -658,26 +778,36 @@ export interface DoubaoShimOptions {
 const DOUBAO_MAX_BODY_BYTES = 262_144
 
 /**
- * Re-label an invalid-param rejection as a context overflow when the prompt is
- * provably over the ceiling.
+ * Re-label an invalid-param rejection as a context overflow when the prompt OR
+ * the full serialized JSON request body is provably over the 256 KiB ceiling.
  *
- * The two causes share one server code, so the size is what tells them apart —
- * and the size is something we can measure locally before spending a retry.
+ * The two causes share one server code (`710020202`), so the measured size is
+ * what tells them apart — including JSON escaping expansion and the
+ * `buildChatBody` envelope, not only raw prompt UTF-8 bytes.
  */
-export function overflowIfOversized(error: unknown, prompt: string): unknown {
+export function overflowIfOversized(
+  error: unknown,
+  prompt: string,
+  bodyBytes?: number,
+): unknown {
   if (!isInvalidParamFailure(error)) return error
-  const bytes = Buffer.byteLength(prompt, 'utf8')
+  const promptBytes = Buffer.byteLength(prompt, 'utf8')
+  const errorBodyBytes = error instanceof DoubaoUpstreamError ? error.requestBodyBytes : undefined
+  const serializedBodyBytes = Math.max(bodyBytes ?? 0, errorBodyBytes ?? 0)
+  const bytes = Math.max(promptBytes, serializedBodyBytes)
   if (bytes <= DOUBAO_MAX_BODY_BYTES) return error
+  const sizeDetail = serializedBodyBytes > promptBytes
+    ? `豆包请求体 ${serializedBodyBytes} 字节（prompt ${promptBytes} 字节），超过上限 ${DOUBAO_MAX_BODY_BYTES} 字节（256 KiB）。`
+    : `豆包请求体 ${bytes} 字节，超过上限 ${DOUBAO_MAX_BODY_BYTES} 字节（256 KiB）。`
   // The English marker is load-bearing: the host classifies overflow by matching
   // provider wording, and a purely Chinese sentence matches none of its
   // patterns — the failure would reach the user as an unclassified error even
   // though we know exactly what it is.
   return new DoubaoUpstreamError(
-    `context window exceeded: 豆包请求体 ${bytes} 字节，超过上限 ${DOUBAO_MAX_BODY_BYTES} 字节（256 KiB）。`
-      + '请压缩上下文或缩短单条消息后重试。',
+    `context window exceeded: ${sizeDetail}请压缩上下文或缩短单条消息后重试。`,
     undefined,
     false,
-    { kind: 'context_overflow' },
+    { kind: 'context_overflow', requestBodyBytes: bytes },
   )
 }
 
@@ -936,6 +1066,7 @@ export function createDoubaoShim(options: DoubaoShimOptions = {}): DoubaoShim {
       isContinuationTurn: boolean
       cachedPrefixMessages: number
       emulatedContractText: string
+      requestBodyBytes: number
     },
   ): Promise<void> {
     res.writeHead(200, {
@@ -1005,10 +1136,12 @@ export function createDoubaoShim(options: DoubaoShimOptions = {}): DoubaoShim {
       try {
         result = await callOnce(upstreamOptions)
       } catch (error) {
-        // Forget a rejected thread for the next turn. Never replay this one.
+        // Forget a rejected thread for the next turn when it is a genuine
+        // param/session rejection (not a body-size overflow). Never replay.
         const explained = await explainQuotaRejection(error)
-        if (accounting.isContinuationTurn && isInvalidParamFailure(explained)) forget()
-        throw overflowIfOversized(explained, prompt)
+        const mapped = overflowIfOversized(explained, prompt, accounting.requestBodyBytes)
+        if (accounting.isContinuationTurn && isInvalidParamFailure(mapped)) forget()
+        throw mapped
       }
       // Only a completed turn teaches us the thread id; a failed one leaves the
       // previous mapping alone so the next attempt can still continue it.
@@ -1259,16 +1392,49 @@ export function createDoubaoShim(options: DoubaoShimOptions = {}): DoubaoShim {
       const useDelta = delta.length > 0
       const isContinuationTurn = continuing && useDelta
       const outgoing = useDelta ? delta : (parsed.messages ?? [])
-      // The tool contract is appended to the prompt, so it has to be known before
-      // the transcript is fitted under the byte ceiling.
+      const bodyOptions: ChatRequestOptions = {
+        ...selectedOptions,
+        ...isContinuationTurn ? { conversationId: known.conversationId, continueConversation: true } : {},
+      }
+      const wireBodyLimit = DOUBAO_MAX_BODY_BYTES - DOUBAO_WIRE_BODY_SAFETY_BYTES
+      const envelopeBytes = measureChatBodyEnvelopeBytes(bodyOptions)
+      const maxSerializedPromptBytes = Math.max(0, wireBodyLimit - envelopeBytes)
+
+      // The tool contract is appended to the prompt, so it must share the full
+      // serialized JSON body budget with the conversation transcript instead of
+      // starving the user's message or pushing the wire body past 256 KiB.
       const emulate = !imageModel && emulationOn() && (parsed.tools?.length ?? 0) > 0
-      const emulatedContractText = emulate ? buildToolContract(parsed.tools ?? []) : ''
+      let emulatedContractText = ''
+      if (emulate) {
+        const outgoingSerializedBytes = jsonStringValueBytes(buildPrompt(outgoing))
+        const conversationReserve = Math.min(
+          Math.max(outgoingSerializedBytes + 256, MIN_CONVERSATION_BUDGET_BYTES),
+          Math.floor(maxSerializedPromptBytes * 0.5),
+        )
+        const contractBudget = Math.max(
+          Math.min(MIN_CONVERSATION_BUDGET_BYTES, maxSerializedPromptBytes),
+          maxSerializedPromptBytes - conversationReserve,
+        )
+        const contractFit = fitToolContractToBudget(parsed.tools ?? [], contractBudget)
+        emulatedContractText = contractFit.text
+        if (contractFit.level > 0 || contractFit.omittedTools > 0) {
+          process.stderr.write(
+            `[fit-tools] level=${contractFit.level} omitted=${contractFit.omittedTools} `
+              + `contract=${Buffer.byteLength(emulatedContractText, 'utf8')}B `
+              + `escaped=${jsonStringValueBytes(emulatedContractText)}B budget=${contractBudget}B\n`,
+          )
+        }
+      }
       // Hard backstop: compaction reasons in tokens against the declared window,
-      // but Doubao rejects on request BYTES — and the contract is invisible to
-      // the token meter. Trim the oldest turns here rather than let the turn fail.
+      // but Doubao rejects on serialized request BYTES — and the tool contract
+      // plus JSON escaping are invisible to the token meter.
       const fitted = imageModel
         ? { messages: outgoing, dropped: 0, truncated: false }
-        : fitPromptToByteBudget(outgoing, emulatedContractText)
+        : fitPromptToByteBudget(outgoing, emulatedContractText, {
+            envelopeBytes,
+            maxBodyBytes: wireBodyLimit,
+            maxPromptBytes: wireBodyLimit,
+          })
       if (fitted.dropped > 0 || fitted.truncated) {
         // Never silent: a dropped prefix changes what the model can see.
         process.stderr.write(
@@ -1295,6 +1461,7 @@ export function createDoubaoShim(options: DoubaoShimOptions = {}): DoubaoShim {
       const prompt = emulate
         ? `${promptBody}${emulatedContractText}`
         : promptBody
+      const requestBodyBytes = measureChatBodyBytes(prompt, bodyOptions)
       // Diagnosis for "why did it answer something unrelated": the prompt is the
       // only thing we control, so being able to see exactly what went upstream is
       // the difference between debugging and guessing.
@@ -1362,14 +1529,15 @@ export function createDoubaoShim(options: DoubaoShimOptions = {}): DoubaoShim {
           result = await chat(prompt, upstreamOptions)
         } catch (error) {
           const explained = await explainQuotaRejection(error)
-          if (isContinuationTurn && isInvalidParamFailure(explained)) sessions.forget(sessionKey)
+          const mapped = overflowIfOversized(explained, prompt, requestBodyBytes)
+          if (isContinuationTurn && isInvalidParamFailure(mapped)) sessions.forget(sessionKey)
           statsTracker.recordFailure({
             model: sent.id,
             durationMs: Math.max(0, Date.now() - chatStartedAt),
           })
           // Same relabel as the streaming path: an oversized body is the
           // host's cue to compact, not an upstream parameter error.
-          throw overflowIfOversized(explained, prompt)
+          throw mapped
         }
         const completedAt = Date.now()
         remember(result.conversationId)
@@ -1461,6 +1629,7 @@ export function createDoubaoShim(options: DoubaoShimOptions = {}): DoubaoShim {
           isContinuationTurn,
           cachedPrefixMessages,
           emulatedContractText,
+          requestBodyBytes,
         },
       )
     } catch (error) {

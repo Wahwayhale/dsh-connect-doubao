@@ -50,6 +50,56 @@ const FENCE_RE = new RegExp(
 
 const JSON_FENCE_RE = /(?:^|\r?\n)\s*```\s*json\s*\r?\n([\s\S]*?)\r?\n\s*```\s*/gi
 
+const TOOL_CONTRACT_HEADER = [
+  '',
+  '',
+  '你是执行型助手，只能通过本次 DSH 请求明确列出的工具操作当前工作区。可用工具：',
+].join('\n')
+
+const TOOL_CONTRACT_FOOTER_LINES = [
+  '',
+  '需要调用工具时，可先用一句话告诉用户当前要做的步骤，然后输出一个代码围栏，语言标记为 ' + TOOL_FENCE_LANGUAGE + '，' +
+    '围栏内放恰好一个 JSON 对象：{"name":"<工具名>","arguments":{...}}。',
+  '只调用上面的工具名，不要伪造工具或绕过 DSH 权限。执行结果会以 [tool result] 开头的消息回给你，然后你继续推进。',
+  '向用户显示简短进度与操作结果，不输出隐藏的逐步思维链。',
+  '',
+  '硬性规则：',
+  '- 需要文件操作时，先用一句简短进度说明，再调用工具；不要长篇计划或贴代码让用户手工执行。',
+  '- 严禁在回复里声称「已完成」「已修改」——除非你真的执行了工具调用并收到 [tool result]。没有结果就等于没做。',
+  '- 不要把修改后的代码贴给用户让他自己粘贴；直接调用工具去改。',
+  '- 一次只调用一个工具；JSON 必须严格合法（双引号、无注释、无尾逗号）。',
+  '- 不要重复刚刚已经做过的调用。',
+  // MEASURED: without this rule the model chains several blind edits, and
+  // because `old_string` must be unique, edit N invalidates the text edit N+1
+  // was computed against. The observed run made 4 edits, 2 failed with
+  // 「出现 75 次」/「出现 0 次」, and left a corrupted file. Reading after every
+  // mutation is what keeps a multi-step edit honest.
+  '- 每次修改文件之后，先重新读取该文件，再决定下一步；不要凭记忆连续拼接多次改动。',
+  '- 全部完成后，用下列格式说明你做了什么（不要只说「已修改」）：',
+  '  **改了哪个文件** → 具体改了什么（哪个函数/哪一行），为什么这么改。',
+  '  报告新增/删除行数时，必须引用工具结果中的 diff 或统计；没有数据就明确写「工具未提供」，不能估算。',
+  '  如果有多处改动，逐条列出。',
+] as const
+
+const SCHEMA_NOISE_KEYS = new Set([
+  '$schema',
+  '$id',
+  '$comment',
+  'title',
+  'examples',
+  'default',
+])
+
+/**
+ * Exact UTF-8 bytes `text` occupies when encoded as a JSON string value
+ * (excluding the surrounding quotes). Quotes, backslashes and newlines expand
+ * inside `JSON.stringify(body)`, so measuring raw UTF-8 alone undercounts
+ * JSON-heavy prompts and tool schemas by 20–40%.
+ */
+export function jsonStringValueBytes(text: string): number {
+  return Buffer.byteLength(JSON.stringify(text), 'utf8') - 2
+}
+
 /**
  * Render the tool contract appended to the prompt.
  *
@@ -68,47 +118,221 @@ const JSON_FENCE_RE = /(?:^|\r?\n)\s*```\s*json\s*\r?\n([\s\S]*?)\r?\n\s*```\s*/
  * and a soft prompt measurably produces the hallucination.
  */
 export function buildToolContract(tools: readonly InboundTool[]): string {
-  const usable = tools
-    .filter((tool) => tool.type === 'function')
-    .map((tool) => tool.function?.name)
-    .filter((name): name is string => typeof name === 'string' && name !== '')
+  const usable = usableToolsOf(tools)
   if (usable.length === 0) return ''
-  const lines = tools
-    .filter((tool) => tool.type === 'function' && typeof tool.function?.name === 'string')
-    .map((tool) => {
-      const fn = tool.function
-      const schema = fn?.parameters === undefined ? '' : ` — 参数: ${JSON.stringify(fn.parameters)}`
-      const desc = fn?.description === undefined ? '' : ` — ${fn.description}`
-      return `- ${fn?.name}${desc}${schema}`
-    })
+  const lines = usable.map((tool) => {
+    const fn = tool.function!
+    const schema = fn.parameters === undefined ? '' : ` — 参数: ${JSON.stringify(fn.parameters)}`
+    const desc = fn.description === undefined ? '' : ` — ${fn.description}`
+    return `- ${fn.name}${desc}${schema}`
+  })
+  return assembleToolContract(lines)
+}
+
+export interface ToolContractFitResult {
+  text: string
+  /**
+   * 0 = full verbatim contract;
+   * 1 = pruned JSON schema metadata & shortened descriptions;
+   * 2 = compact function-signature lines (removes JSON schema quoting overhead);
+   * 3 = minimal `name(required...)` lines, truncated with an omission notice if needed.
+   */
+  level: 0 | 1 | 2 | 3
+  omittedTools: number
+}
+
+/**
+ * Build a tool contract that fits within `maxBytes` (measured with
+ * `measureBytes`, defaulting to JSON-escaped UTF-8 bytes).
+ *
+ * Small toolsets keep the verbatim Level-0 contract untouched. Large host/MCP
+ * toolsets degrade progressively so the contract never exhausts Doubao's
+ * 256 KiB request ceiling or starves the user's message.
+ */
+export function fitToolContractToBudget(
+  tools: readonly InboundTool[],
+  maxBytes: number,
+  options: { measureBytes?: (text: string) => number } = {},
+): ToolContractFitResult {
+  const usable = usableToolsOf(tools)
+  if (usable.length === 0) return { text: '', level: 0, omittedTools: 0 }
+  if (maxBytes <= 0) return { text: '', level: 3, omittedTools: usable.length }
+  const measure = options.measureBytes ?? jsonStringValueBytes
+
+  const full = buildToolContract(usable)
+  if (measure(full) <= maxBytes) return { text: full, level: 0, omittedTools: 0 }
+
+  // Level 1: strip pure documentation keys ($schema/title/examples/default) and
+  // shorten verbose descriptions while preserving full JSON Schema structure.
+  for (const [toolDescCap, propDescCap] of [[160, 60], [80, 0]] as const) {
+    const lines = usable.map((tool) => formatPrunedSchemaToolLine(tool, toolDescCap, propDescCap))
+    const candidate = assembleToolContract(lines)
+    if (measure(candidate) <= maxBytes) return { text: candidate, level: 1, omittedTools: 0 }
+  }
+
+  // Level 2: compact `name(arg*:type, ...)` signatures — eliminates JSON Schema
+  // syntax and quote-escaping inflation while keeping all parameter names/types.
+  const signatureNote = '（参数签名中 * 表示必填字段，调用时仍按 JSON 对象传入对应参数名。）'
+  for (const descCap of [60, 0] as const) {
+    const lines = usable.map((tool) => formatCompactSignatureLine(tool, descCap))
+    const candidate = assembleToolContract(lines, signatureNote)
+    if (measure(candidate) <= maxBytes) return { text: candidate, level: 2, omittedTools: 0 }
+  }
+
+  // Level 3: minimal `name(req1, req2)` lines; binary-search the largest prefix
+  // that fits alongside the omission notice so the ceiling is never exceeded.
+  const minimalLines = usable.map(formatMinimalToolLine)
+  const allMinimal = assembleToolContract(minimalLines)
+  if (measure(allMinimal) <= maxBytes) return { text: allMinimal, level: 3, omittedTools: 0 }
+
+  const candidateForCount = (count: number): string => {
+    const omitted = usable.length - count
+    const notice = `（注：受豆包 256 KiB 请求体上限限制，其余 ${omitted} 个工具定义已省略。）`
+    return assembleToolContract(minimalLines.slice(0, count), notice)
+  }
+
+  if (measure(candidateForCount(1)) > maxBytes) {
+    return { text: '', level: 3, omittedTools: usable.length }
+  }
+
+  let low = 1
+  let high = usable.length - 1
+  while (low < high) {
+    const mid = Math.ceil((low + high) / 2)
+    if (measure(candidateForCount(mid)) <= maxBytes) low = mid
+    else high = mid - 1
+  }
+  return {
+    text: candidateForCount(low),
+    level: 3,
+    omittedTools: usable.length - low,
+  }
+}
+
+function usableToolsOf(tools: readonly InboundTool[]): InboundTool[] {
+  return tools.filter(
+    (tool) => tool.type === 'function' && typeof tool.function?.name === 'string' && tool.function.name !== '',
+  )
+}
+
+function assembleToolContract(lines: readonly string[], note?: string): string {
   return [
-    '',
-    '',
-    '你是执行型助手，只能通过本次 DSH 请求明确列出的工具操作当前工作区。可用工具：',
+    TOOL_CONTRACT_HEADER,
     ...lines,
-    '',
-    '需要调用工具时，可先用一句话告诉用户当前要做的步骤，然后输出一个代码围栏，语言标记为 ' + TOOL_FENCE_LANGUAGE + '，' +
-      '围栏内放恰好一个 JSON 对象：{"name":"<工具名>","arguments":{...}}。',
-    '只调用上面的工具名，不要伪造工具或绕过 DSH 权限。执行结果会以 [tool result] 开头的消息回给你，然后你继续推进。',
-    '向用户显示简短进度与操作结果，不输出隐藏的逐步思维链。',
-    '',
-    '硬性规则：',
-    '- 需要文件操作时，先用一句简短进度说明，再调用工具；不要长篇计划或贴代码让用户手工执行。',
-    '- 严禁在回复里声称「已完成」「已修改」——除非你真的执行了工具调用并收到 [tool result]。没有结果就等于没做。',
-    '- 不要把修改后的代码贴给用户让他自己粘贴；直接调用工具去改。',
-    '- 一次只调用一个工具；JSON 必须严格合法（双引号、无注释、无尾逗号）。',
-    '- 不要重复刚刚已经做过的调用。',
-    // MEASURED: without this rule the model chains several blind edits, and
-    // because `old_string` must be unique, edit N invalidates the text edit N+1
-    // was computed against. The observed run made 4 edits, 2 failed with
-    // 「出现 75 次」/「出现 0 次」, and left a corrupted file. Reading after every
-    // mutation is what keeps a multi-step edit honest.
-    '- 每次修改文件之后，先重新读取该文件，再决定下一步；不要凭记忆连续拼接多次改动。',
-    '- 全部完成后，用下列格式说明你做了什么（不要只说「已修改」）：',
-    '  **改了哪个文件** → 具体改了什么（哪个函数/哪一行），为什么这么改。',
-    '  报告新增/删除行数时，必须引用工具结果中的 diff 或统计；没有数据就明确写「工具未提供」，不能估算。',
-    '  如果有多处改动，逐条列出。',
+    ...(note ? [note] : []),
+    ...TOOL_CONTRACT_FOOTER_LINES,
   ].join('\n')
+}
+
+function truncateCharsSafe(text: string, maxChars: number): string {
+  if (maxChars <= 0) return ''
+  if (text.length <= maxChars) return text
+  let end = maxChars
+  // Never split a UTF-16 surrogate pair at the truncation boundary.
+  const prev = text.charCodeAt(end - 1)
+  if (prev >= 0xd800 && prev <= 0xdbff) end -= 1
+  return text.slice(0, Math.max(0, end)).trimEnd() + '…'
+}
+
+function summarizeDescription(description: string | undefined, maxChars: number): string {
+  if (typeof description !== 'string' || maxChars <= 0) return ''
+  const collapsed = description.replace(/\s+/g, ' ').trim()
+  if (collapsed === '') return ''
+  return truncateCharsSafe(collapsed, maxChars)
+}
+
+function compactJsonSchema(value: unknown, maxDescChars: number, depth = 0): unknown {
+  if (depth > 16 || value === null || typeof value !== 'object') return value
+  if (Array.isArray(value)) {
+    return value.map((item) => compactJsonSchema(item, maxDescChars, depth + 1))
+  }
+  const src = value as Record<string, unknown>
+  const out: Record<string, unknown> = {}
+  for (const [key, child] of Object.entries(src)) {
+    if (SCHEMA_NOISE_KEYS.has(key)) continue
+    if (key === 'additionalProperties' && child === true) continue
+    if (key === 'description') {
+      const short = summarizeDescription(typeof child === 'string' ? child : undefined, maxDescChars)
+      if (short !== '') out.description = short
+      continue
+    }
+    if (key === 'properties' && isJsonObject(child)) {
+      const compactProps: Record<string, unknown> = {}
+      for (const [propName, propSchema] of Object.entries(child)) {
+        compactProps[propName] = compactJsonSchema(propSchema, maxDescChars, depth + 1)
+      }
+      out.properties = compactProps
+      continue
+    }
+    out[key] = compactJsonSchema(child, maxDescChars, depth + 1)
+  }
+  return out
+}
+
+function formatPrunedSchemaToolLine(tool: InboundTool, toolDescCap: number, propDescCap: number): string {
+  const fn = tool.function!
+  const desc = summarizeDescription(fn.description, toolDescCap)
+  const descPart = desc === '' ? '' : ` — ${desc}`
+  const schemaPart = fn.parameters === undefined
+    ? ''
+    : ` — 参数: ${JSON.stringify(compactJsonSchema(fn.parameters, propDescCap))}`
+  return `- ${fn.name}${descPart}${schemaPart}`
+}
+
+function compactTypeLabel(schema: unknown, depth = 0): string {
+  if (!isJsonObject(schema) || depth > 4) return 'any'
+  if (Array.isArray(schema.enum) && schema.enum.length > 0) {
+    const shown = schema.enum.slice(0, 6).map((v) => String(v)).join('|')
+    const more = schema.enum.length > 6 ? '|…' : ''
+    return `enum[${shown}${more}]`
+  }
+  if ('const' in schema) return `const(${String(schema.const)})`
+  if (Array.isArray(schema.anyOf) && schema.anyOf.length > 0) {
+    return schema.anyOf.slice(0, 3).map((part) => compactTypeLabel(part, depth + 1)).join('|')
+  }
+  if (Array.isArray(schema.oneOf) && schema.oneOf.length > 0) {
+    return schema.oneOf.slice(0, 3).map((part) => compactTypeLabel(part, depth + 1)).join('|')
+  }
+  const type = Array.isArray(schema.type) ? schema.type.join('|') : typeof schema.type === 'string' ? schema.type : ''
+  if (type === 'array') {
+    const itemType = isJsonObject(schema.items) ? compactTypeLabel(schema.items, depth + 1) : 'any'
+    return `array<${itemType}>`
+  }
+  if (type === 'object' || isJsonObject(schema.properties)) {
+    const props = isJsonObject(schema.properties) ? Object.keys(schema.properties) : []
+    if (props.length === 0) return 'object'
+    const preview = props.slice(0, 5).join(',')
+    const more = props.length > 5 ? ',…' : ''
+    return `object{${preview}${more}}`
+  }
+  return type || 'any'
+}
+
+function formatCompactSignatureLine(tool: InboundTool, descCap: number): string {
+  const fn = tool.function!
+  const params = isJsonObject(fn.parameters) ? fn.parameters : undefined
+  const props = params && isJsonObject(params.properties) ? params.properties : {}
+  const required = new Set(
+    params && Array.isArray(params.required)
+      ? params.required.filter((k): k is string => typeof k === 'string')
+      : [],
+  )
+  const argSpecs = Object.entries(props).map(([name, propSchema]) => {
+    const mark = required.has(name) ? '*' : '?'
+    return `${name}${mark}:${compactTypeLabel(propSchema)}`
+  })
+  const desc = summarizeDescription(fn.description, descCap)
+  const descPart = desc === '' ? '' : ` — ${desc}`
+  return `- ${fn.name}(${argSpecs.join(', ')})${descPart}`
+}
+
+function formatMinimalToolLine(tool: InboundTool): string {
+  const fn = tool.function!
+  const params = isJsonObject(fn.parameters) ? fn.parameters : undefined
+  const required = params && Array.isArray(params.required)
+    ? params.required.filter((k): k is string => typeof k === 'string')
+    : []
+  return `- ${fn.name}(${required.join(', ')})`
 }
 
 /**

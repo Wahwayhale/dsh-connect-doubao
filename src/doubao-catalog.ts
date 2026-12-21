@@ -36,25 +36,24 @@ export const DOUBAO_PROVIDER_DISPLAY_NAME = '豆包（Doubao）'
 /**
  * How much context a Doubao conversation holds, in tokens.
  *
- * NOT 256k. Doubao's real ceiling is on the request BODY: 262,144 UTF-8 bytes,
- * measured 2026-11-22 (262,144 ASCII characters pass, 262,145 fail). The
- * server answers an oversized body with 710020202 "common invalid param", not
- * with a context-length error, so a window that merely *looks* like 256k
- * silently breaks the host's compaction: it would let history grow to a
- * threshold of ~158k tokens — roughly 475 KB of Chinese — and every request
- * past the byte wall fails with no way back.
+ * Matches Doubao's server-side 256k conversation window (`total_window_size:
+ * 256000`, `input_token_limit: "256k"`).
  *
- * The estimator prices whitespace at 0.25 tokens/char, i.e. the worst case is
- * 4 UTF-8 bytes per token. The host's default compaction trigger for this
- * window is `min(W × 0.8, W − O − 65536)` = 54,272 tokens, i.e. 217,088 bytes
- * in the worst case — under the 262,144-byte wall with room for the tool
- * contract. A smaller window is NOT safe: at 64k the default headroom alone
- * (65,536) exceeds `W − O`, the compaction policy fails to resolve, and no
- * automatic compaction runs at all.
+ * Earlier releases lowered this to 128k because the shim had no tool-contract
+ * compression and could not budget full JSON-escaped wire bodies under
+ * Doubao's 262,144-byte per-request ceiling. In practice, tool-heavy hosts
+ * (measured on DS Bot 0.4.15 / DSH 0.2.2-rc.5: 173 declared tools = 221 KB)
+ * estimate ~65k–79k tokens for tools + system prompt alone, which already
+ * exceeds DSH's compaction threshold at 128k (`128,000 - 65,536 = 62,464`) and
+ * makes DSH abort with `MODEL_SWITCH_FAILED` before the request ever reaches
+ * the shim.
  *
- * The shim's own byte-budget fitter is the backstop when this still overflows.
+ * Keeping the declared window at 256k lets DSH dispatch turns normally, while
+ * server-side continuation (`conversationId` + delta) preserves multi-turn
+ * state and the shim's `fitToolContractToBudget` + `fitPromptToByteBudget`
+ * strictly cap every serialized HTTP request body under 256 KiB.
  */
-export const DOUBAO_CONTEXT_WINDOW = 128_000
+export const DOUBAO_CONTEXT_WINDOW = 256_000
 
 /**
  * Output ceiling, in tokens.
