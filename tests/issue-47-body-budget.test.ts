@@ -14,6 +14,7 @@
  */
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { REQUIRED_COOKIE_NAMES, type DoubaoCredentials } from '../src/doubao-auth.ts'
+import { DOUBAO_CONTEXT_WINDOW, DOUBAO_MAX_TOKENS } from '../src/doubao-catalog.ts'
 import {
   buildPrompt,
   createDoubaoShim,
@@ -445,5 +446,13 @@ describe('issue #47 — request body 256 KiB budget & 710020202 prevention', () 
     expect(jsonStringValueBytes(l3.text)).toBeLessThanOrEqual(l3Budget)
     expect(l3.text).toContain(`其余 ${l3.omittedTools} 个工具定义已省略`)
     expect(l3.text).toContain(TOOL_FENCE_LANGUAGE)
+  })
+
+  it('declares a context window large enough that tool-heavy hosts (e.g. ~80k static tokens) are not blocked before reaching the shim', () => {
+    // DSH computes compaction threshold from `W - headroom` (65,536) or `W - O - 65,536`.
+    // At 128k that yields 62,464 / 54,272, which blocks DS Bot 0.4.15 (173 tools ≈ 79k tokens)
+    // with MODEL_SWITCH_FAILED before the shim can compress the tool contract.
+    expect(DOUBAO_CONTEXT_WINDOW).toBe(256_000)
+    expect(DOUBAO_CONTEXT_WINDOW - DOUBAO_MAX_TOKENS - 65_536).toBeGreaterThan(100_000)
   })
 })
