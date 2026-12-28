@@ -316,6 +316,14 @@ npm run check       # all of the above
 > `Cannot use import statement outside a module` and fails the whole web boot
 > (`1 entry did not activate`). `tests/client-bundle-format.test.ts` pins that rule.
 
+### Contributing & Pull Requests
+
+**Contributions from everyone are welcome**: fork this repository and open a Pull Request to upstream `main`. Full rules are in [CONTRIBUTING.md](CONTRIBUTING.md).
+
+- **Reviewed and merged by the author**: all PRs go to the author ([@Wahwayhale](https://github.com/Wahwayhale)), who reviews the code and test results and decides whether to merge. Please do not self-merge.
+- **You must state what was updated**: fill in the auto-loaded [PR template](.github/PULL_REQUEST_TEMPLATE.md) — what was added/changed/fixed, the main files touched, before/after behavior, and verification results. **PRs that submit code without describing the changes will not be merged.**
+- Run `npm run check` before submitting.
+
 ---
 
 ## Known limitations (please set expectations honestly)

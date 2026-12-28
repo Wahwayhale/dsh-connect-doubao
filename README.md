@@ -358,6 +358,14 @@ npm run check       # 以上全部
 > 并让整个 web boot 失败（`1 entry did not activate`）。
 > `tests/client-bundle-format.test.ts` 钉住了这条规则。
 
+### 贡献与 Pull Request
+
+**允许所有人贡献**：欢迎 Fork 本仓库并向上游 `main` 提交 Pull Request，完整规则见 [CONTRIBUTING.md](CONTRIBUTING.md)。
+
+- **由作者检查合并**：所有 PR 提交给作者本人（[@Wahwayhale](https://github.com/Wahwayhale)），由作者审核代码与测试结果后决定是否合并；贡献者不要自行合并。
+- **必须说明更新了什么**：请按自动填入的 [PR 模板](.github/PULL_REQUEST_TEMPLATE.md) 写清具体新增/修改/修复的内容、主要改动文件、行为前后对比和验证结果。**只提交代码而不说明更新内容的 PR 不予合并。**
+- 提交前请运行 `npm run check`。
+
 ---
 
 ## 已知限制（请如实预期）
