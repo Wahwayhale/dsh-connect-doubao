@@ -153,6 +153,100 @@ describe('parseToolCalls', () => {
     ])
     expect(new Set(out.calls.map((c) => c.id)).size).toBe(2)
   })
+
+  it('extracts an inline doubao-tool fence glued directly after prose (issue #55)', () => {
+    const declared = [{
+      type: 'function',
+      function: { name: 'blackpig_query', parameters: { type: 'object', properties: {} } },
+    }]
+    const reply = '…然后按照工作区的备份流程来备份这个会话。```doubao-tool\n{"name":"blackpig_query","arguments":{}}\n```'
+    const out = parseToolCalls(reply, declared)
+    expect(out.calls).toHaveLength(1)
+    expect(out.calls[0]?.name).toBe('blackpig_query')
+    expect(out.calls[0]?.arguments).toBe('{}')
+    expect(out.rejectedCalls).toBe(false)
+    expect(out.text).toBe('…然后按照工作区的备份流程来备份这个会话。')
+  })
+
+  it('separates surrounding prose cleanly when removing an inline doubao-tool fence', () => {
+    const withNewlineAfter = parseToolCalls(
+      '前文。   ```doubao-tool\n{"name":"read_file","arguments":{"path":"a.txt"}}\n```\n后文。',
+      tools,
+    )
+    expect(withNewlineAfter.calls).toHaveLength(1)
+    expect(withNewlineAfter.text).toBe('前文。\n后文。')
+
+    const gluedAfter = parseToolCalls(
+      '前文。```doubao-tool\n{"name":"read_file","arguments":{"path":"a.txt"}}\n```后文。',
+      tools,
+    )
+    expect(gluedAfter.calls).toHaveLength(1)
+    expect(gluedAfter.text).toBe('前文。\n后文。')
+  })
+
+  it('parses single-line inline fences and fences without a newline before closing backticks', () => {
+    const singleLine = parseToolCalls(
+      '前文。```doubao-tool {"name":"read_file","arguments":{"path":"a.txt"}}```',
+      tools,
+    )
+    expect(singleLine.calls).toHaveLength(1)
+    expect(singleLine.calls[0]?.arguments).toBe('{"path":"a.txt"}')
+    expect(singleLine.text).toBe('前文。')
+
+    const noClosingNewline = parseToolCalls(
+      '前文。```doubao-tool\n{"name":"read_file","arguments":{"path":"b.txt"}}```',
+      tools,
+    )
+    expect(noClosingNewline.calls).toHaveLength(1)
+    expect(noClosingNewline.calls[0]?.arguments).toBe('{"path":"b.txt"}')
+    expect(noClosingNewline.text).toBe('前文。')
+  })
+
+  it('does not truncate on triple backticks inside JSON string arguments', () => {
+    const content = '示例：\n```ts\nconsole.log(1)\n```'
+    const payload = JSON.stringify({ name: 'write_file', arguments: { path: 'doc.md', content } })
+
+    const blockOut = parseToolCalls('```doubao-tool\n' + payload + '\n```', tools)
+    expect(blockOut.rejectedCalls).toBe(false)
+    expect(blockOut.calls).toHaveLength(1)
+    expect(JSON.parse(blockOut.calls[0]!.arguments)).toEqual({ path: 'doc.md', content })
+
+    const inlineOut = parseToolCalls('写入说明。```doubao-tool\n' + payload + '\n```完成。', tools)
+    expect(inlineOut.rejectedCalls).toBe(false)
+    expect(inlineOut.calls).toHaveLength(1)
+    expect(JSON.parse(inlineOut.calls[0]!.arguments)).toEqual({ path: 'doc.md', content })
+    expect(inlineOut.text).toBe('写入说明。\n完成。')
+  })
+
+  it('supports inline json fallback while preserving ordinary inline json fences', () => {
+    const gluedJson = parseToolCalls(
+      '查询一下。```json\n{"name":"read_file","arguments":{"path":"c.ts"}}\n```',
+      tools,
+    )
+    expect(gluedJson.calls).toHaveLength(1)
+    expect(gluedJson.calls[0]?.name).toBe('read_file')
+    expect(gluedJson.calls[0]?.arguments).toBe('{"path":"c.ts"}')
+    expect(gluedJson.text).toBe('查询一下。')
+
+    const mixed = parseToolCalls(
+      '示例```json\n{"hello":"world"}\n```然后调用```json\n{"name":"read_file","arguments":{"path":"d.ts"}}\n```',
+      tools,
+    )
+    expect(mixed.calls).toHaveLength(1)
+    expect(mixed.calls[0]?.arguments).toBe('{"path":"d.ts"}')
+    expect(mixed.text).toBe('示例```json\n{"hello":"world"}\n```然后调用')
+  })
+
+  it('ignores prose mentions, 4-backtick openers, and unclosed fences', () => {
+    const mention = '请不要直接输出 ```doubao-tool 围栏，先说明你的计划。'
+    expect(parseToolCalls(mention, tools)).toEqual({ calls: [], text: mention, rejectedCalls: false })
+
+    const fourTicks = '````doubao-tool\n{"name":"read_file","arguments":{"path":"a.txt"}}\n````'
+    expect(parseToolCalls(fourTicks, tools)).toEqual({ calls: [], text: fourTicks, rejectedCalls: false })
+
+    const unclosed = '前文。```doubao-tool\n{"name":"read_file","arguments":{"path":"a.txt"}}'
+    expect(parseToolCalls(unclosed, tools)).toEqual({ calls: [], text: unclosed, rejectedCalls: false })
+  })
 })
 
 describe('taskWorkspaceOperationsToDshCalls', () => {

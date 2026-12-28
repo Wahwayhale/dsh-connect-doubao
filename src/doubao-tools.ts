@@ -43,12 +43,77 @@ export interface EmulatedToolCall {
 /** The fence the model is told to use, and that we parse back. */
 export const TOOL_FENCE_LANGUAGE = 'doubao-tool'
 
-const FENCE_RE = new RegExp(
-  `^\\s*\`\`\`\\s*${TOOL_FENCE_LANGUAGE}\\s*\\r?\\n([\\s\\S]*?)\\r?\\n\\s*\`\`\`\\s*`,
-  'm',
+interface MatchedFence {
+  start: number
+  end: number
+  body: string
+}
+
+const TOOL_FENCE_OPEN_RE = new RegExp(
+  `(?<!\`)\\\`\\\`\\\`[ \\t]*${TOOL_FENCE_LANGUAGE}(?:[ \\t]*\\r?\\n|[ \\t]*(?=[{\\[]))`,
+  'i',
 )
 
-const JSON_FENCE_RE = /(?:^|\r?\n)\s*```\s*json\s*\r?\n([\s\S]*?)\r?\n\s*```\s*/gi
+const JSON_FENCE_OPEN_RE = /(?<!`)```[ \t]*json(?:[ \t]*\r?\n|[ \t]*(?=[{\[]))/i
+
+function findClosingFence(text: string, from: number): number {
+  let inString = false
+  let escaped = false
+  for (let i = from; i < text.length; i++) {
+    const ch = text[i]
+    if (ch === '\n' || ch === '\r') {
+      inString = false
+      escaped = false
+      continue
+    }
+    if (inString) {
+      if (escaped) {
+        escaped = false
+      } else if (ch === '\\') {
+        escaped = true
+      } else if (ch === '"') {
+        inString = false
+      }
+      continue
+    }
+    if (ch === '"') {
+      inString = true
+      continue
+    }
+    if (
+      ch === '`'
+      && text[i + 1] === '`'
+      && text[i + 2] === '`'
+      && (i === 0 || text[i - 1] !== '`')
+      && text[i + 3] !== '`'
+    ) {
+      return i
+    }
+  }
+  return -1
+}
+
+function findNextFence(text: string, openRe: RegExp, searchFrom = 0): MatchedFence | null {
+  const re = new RegExp(openRe.source, openRe.flags.includes('g') ? openRe.flags : `${openRe.flags}g`)
+  re.lastIndex = searchFrom
+  const match = re.exec(text)
+  if (match === null) return null
+  const start = match.index
+  const bodyStart = start + match[0].length
+  const closeStart = findClosingFence(text, bodyStart)
+  if (closeStart === -1) return null
+  return { start, end: closeStart + 3, body: text.slice(bodyStart, closeStart) }
+}
+
+function stripFenceSpan(text: string, start: number, end: number): string {
+  const before = text.slice(0, start).replace(/[ \t]+$/, '')
+  const after = text.slice(end).replace(/^[ \t]+/, '')
+  if (before === '') return after.replace(/^\r?\n/, '')
+  if (after === '') return before
+  if (before.endsWith('\n')) return before + after.replace(/^\r?\n/, '')
+  if (/^\r?\n/.test(after)) return before + after
+  return `${before}\n${after}`
+}
 
 /**
  * Render the tool contract appended to the prompt.
@@ -130,24 +195,34 @@ export function parseToolCalls(
   let rejectedCalls = false
   let rest = text
   for (;;) {
-    const match = FENCE_RE.exec(rest)
+    const match = findNextFence(rest, TOOL_FENCE_OPEN_RE)
     if (match === null) break
-    const raw = (match[1] ?? '').trim()
-    rest = (rest.slice(0, match.index) + rest.slice(match.index + match[0].length)).trim()
+    const raw = match.body.trim()
+    rest = stripFenceSpan(rest, match.start, match.end)
     const parsed = parseCallJsonList(raw, false, declaredTools)
     rejectedCalls ||= parsed.rejected
     for (const call of parsed.calls) calls.push({ id: makeId(calls.length), ...call })
   }
+  rest = rest.trim()
   // Fallback only for JSON objects that look like tool calls. Ordinary JSON code
   // fences stay visible and do not get mistaken for a function invocation.
   if (calls.length === 0 && rest.includes('```')) {
-    rest = rest.replace(JSON_FENCE_RE, (fullMatch, body: string) => {
-      const parsed = parseCallJsonList((body ?? '').trim(), true, declaredTools)
-      if (parsed.calls.length === 0 && !parsed.rejected) return fullMatch
+    let cursor = 0
+    for (;;) {
+      const match = findNextFence(rest, JSON_FENCE_OPEN_RE, cursor)
+      if (match === null) break
+      const parsed = parseCallJsonList(match.body.trim(), true, declaredTools)
+      if (parsed.calls.length === 0 && !parsed.rejected) {
+        cursor = match.end
+        continue
+      }
       rejectedCalls ||= parsed.rejected
       for (const call of parsed.calls) calls.push({ id: makeId(calls.length), ...call })
-      return ''
-    }).trim()
+      const nextBeforeLen = rest.slice(0, match.start).replace(/[ \t]+$/, '').length
+      rest = stripFenceSpan(rest, match.start, match.end)
+      cursor = nextBeforeLen
+    }
+    rest = rest.trim()
   }
   const cleanText = rejectedCalls
     ? [rest, '工具调用未执行：调用未在本次 DSH 工具列表中，或参数不符合声明。'].filter(Boolean).join('\n\n')
