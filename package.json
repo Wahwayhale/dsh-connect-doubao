@@ -1,8 +1,8 @@
 {
   "name": "dsh-connect-doubao",
   "displayName": "DSH Connect Doubao",
-  "description": "在 Windows x64 上将豆包接入 DeepSeek Harness 0.3，支持对话、工作任务、Seedream 生图、用量统计和按需刷新的额度面板。模型请求按顺序发送，失败后停止自动重试。",
-  "version": "0.8.7",
+  "description": "在 Windows x64 上将豆包接入 DeepSeek Harness 0.3/0.4，支持对话、工作任务、Seedream 生图、用量统计和按需刷新的额度面板。模型请求按顺序发送，失败后停止自动重试。",
+  "version": "0.8.8",
   "license": "MIT",
   "keywords": [
     "dsh-plugin",
@@ -15,7 +15,7 @@
   "type": "module",
   "engines": {
     "node": "^22.19.0 || >=24.0.0",
-    "dsh": ">=0.3.0-rc.1 <0.4.0-0"
+    "dsh": ">=0.3.0-rc.1 <0.4.0 || >=0.4.0-0 <0.5.0-0"
   },
   "main": "lib/index.js",
   "types": "lib/index.d.ts",
@@ -76,9 +76,9 @@
   },
   "peerDependencies": {
     "@deepseek-ai/cordis": "^4.2.0",
-    "@deepseek-ai/dsh-host-webserver": ">=0.3.0-rc.1 <0.4.0-0",
-    "@deepseek-ai/dsh-llm": ">=0.3.0-rc.1 <0.4.0-0",
-    "@deepseek-ai/dsh-llm-pi-ai": ">=0.3.0-rc.1 <0.4.0-0",
+    "@deepseek-ai/dsh-host-webserver": ">=0.3.0-rc.1 <0.4.0 || >=0.4.0-0 <0.5.0-0",
+    "@deepseek-ai/dsh-llm": ">=0.3.0-rc.1 <0.4.0 || >=0.4.0-0 <0.5.0-0",
+    "@deepseek-ai/dsh-llm-pi-ai": ">=0.3.0-rc.1 <0.4.0 || >=0.4.0-0 <0.5.0-0",
     "@deepseek-ai/schemastery": ">=3.20.0 <4.0.0",
     "@earendil-works/pi-ai": "^1.9.0",
     "react": "^19.0.0"
@@ -89,17 +89,17 @@
     }
   },
   "devDependencies": {
-    "@deepseek-ai/cordis": "4.2.0",
-    "@deepseek-ai/cordis-plugin-loader": "1.2.0",
-    "@deepseek-ai/dsh-client-locale": "0.3.0-rc.1",
-    "@deepseek-ai/dsh-client-ui-renderer": "0.3.0-rc.1",
-    "@deepseek-ai/dsh-client-ui-settings": "0.3.0-rc.1",
-    "@deepseek-ai/dsh-client-ui-slots": "0.3.0-rc.1",
-    "@deepseek-ai/dsh-host-webserver": "0.3.0-rc.1",
-    "@deepseek-ai/dsh-llm": "0.3.0-rc.1",
-    "@deepseek-ai/dsh-llm-pi-ai": "0.3.0-rc.1",
-    "@deepseek-ai/schemastery": "~3.20.0",
-    "@earendil-works/pi-ai": "1.9.0",
+    "@deepseek-ai/cordis": "4.3.0",
+    "@deepseek-ai/cordis-plugin-loader": "1.3.0",
+    "@deepseek-ai/dsh-client-locale": "0.4.0-rc.1",
+    "@deepseek-ai/dsh-client-ui-renderer": "0.4.0-rc.1",
+    "@deepseek-ai/dsh-client-ui-settings": "0.4.0-rc.1",
+    "@deepseek-ai/dsh-client-ui-slots": "0.4.0-rc.1",
+    "@deepseek-ai/dsh-host-webserver": "0.4.0-rc.1",
+    "@deepseek-ai/dsh-llm": "0.4.0-rc.1",
+    "@deepseek-ai/dsh-llm-pi-ai": "0.4.0-rc.1",
+    "@deepseek-ai/schemastery": "~3.21.0",
+    "@earendil-works/pi-ai": "1.11.0",
     "@types/node": "^22.20.0",
     "@types/react": "^19.0.0",
     "react": "^19.0.0",

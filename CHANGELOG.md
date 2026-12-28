@@ -4,6 +4,23 @@
 
 ---
 
+## 0.8.8 — 2026-12-28
+
+> 适配 DeepSeek Harness `0.4.0-rc.1`，同时保留 DSH 0.3 支持；官方 `@deepseek-ai/*` 运行期依赖仍全部走宿主提供的 `peerDependencies`。
+
+### DSH 0.4 兼容
+
+- **`engines.dsh` 与官方 DSH peer 范围放宽**：改为 `>=0.3.0-rc.1 <0.4.0 || >=0.4.0-0 <0.5.0-0`。第二个分支把带预发布标签的比较符放在 `0.4.0` 元组上，使标准 node-semver（npm/pnpm 的 `ERESOLVE` 检查）与 DSH 运行时版本检查都能匹配 `0.4.0-rc.1`，同时继续拒绝未适配的 `0.5.0` 预发布。此前 `>=0.3.0-rc.1 <0.4.0-0` 会让 DSH 0.4 直接以 `incompatible-version` 拒载整个 bundle。
+- **编译基线对齐宿主 0.4.0-rc.1**：devDependencies 更新为 `@deepseek-ai/dsh-* 0.4.0-rc.1`、`@deepseek-ai/cordis 4.3.0`、`@deepseek-ai/cordis-plugin-loader 1.3.0`、`@deepseek-ai/schemastery ~3.21.0`、`@earendil-works/pi-ai 1.11.0`。peerDependencies 保持兼容（`cordis ^4.2.0`、`schemastery >=3.20.0 <4.0.0`、`pi-ai ^1.9.0` 均覆盖宿主当前版本）。
+- **HTTP 路由权限说明同步 0.4 行为**：DSH 0.4 的 `webServer.register` 默认 `auth: 'required'`（要求已认证的 DSH Peer），未带会话凭据的请求返回 `401 unauthorized`；插件原有的 loopback Host / Origin / `sec-fetch-site` / 自定义写请求头校验保留，设置卡片请求继续使用 `credentials: 'same-origin'`。市场条目中「HTTP 路由无 DSH 权限校验」的旧声明随之移除。
+
+### 验证
+
+- `npm run check`（宿主与客户端 `tsc` 类型检查、`tsdown` 构建、40 个测试文件 365 例、127 键双语校验）全部通过；客户端 bundle 冒烟（`__ModuleLoader__` CJS 包装与 `apply` 导出）通过。
+- 在真实 DSH `0.4.0-rc.1` desktop profile（`link:` 安装）重载验证：bundle 版本识别为 `0.8.8` 且无兼容性错误，宿主行 `include:dsh-connect-doubao` 为 `active`，`Config` 状态为 `schema`，客户端 `settings.section` 出现活跃项 `dsh-connect-doubao`，HTTP 路由已挂载并受 `401` 认证门保护。
+
+---
+
 ## 0.8.7 — 2026-12-19
 
 > 修两类「用久了才暴露」的问题：累计约 20M token 后撞上额度墙，却被报成原因未明的 `710022004`；以及服务端滚动续期的 `msToken` 只更新了 Cookie、没更新 URL 查询参数。

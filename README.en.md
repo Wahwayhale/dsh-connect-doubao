@@ -7,7 +7,7 @@
 > There is exactly one way in: **one browser QR sign-in**. Windows x64 only — the
 > session is sealed locally with Windows DPAPI.
 
-**0.8.7 requires DSH `>=0.3.0-rc.1 <0.4.0-0`.** If you use DSH 0.2, keep plugin version 0.8.5.
+**0.8.8 supports DSH 0.3 and DSH 0.4** (`>=0.3.0-rc.1 <0.4.0` or `>=0.4.0-0 <0.5.0-0`, verified on DSH `0.4.0-rc.1`). If you use DSH 0.2, keep plugin version 0.8.5.
 The update preserves your sign-in and settings. Chat, task and image requests share a queue
 with at least eight seconds between starts by default. The screenshots below show an earlier version.
 
@@ -198,7 +198,7 @@ DSH (pi-ai provider)
    `reasoning_content` is forwarded when present; hidden reasoning is not guaranteed.
 5. **Read-only routes** — `/plugins/dsh-connect-doubao/quota` and `/catalog` serve quota
    and catalog from an **explicit allow-list** (no upstream field is passed through),
-   and refuse non-loopback origins.
+   and refuse non-loopback origins. On DSH 0.4 these routes default to `auth: 'required'` and demand an authenticated DSH session.
 
 ---
 
@@ -223,8 +223,8 @@ dsh plugin --profile desktop add "E:\path\to\dsh-connect-doubao"
 
 | Component | Version |
 | --- | --- |
-| DeepSeek Harness | `>=0.3.0-rc.1 <0.4.0-0` |
-| `@earendil-works/pi-ai` | `>=0.85.0 <0.88.0` (host runs `0.87.1`) |
+| DeepSeek Harness | `>=0.3.0-rc.1 <0.4.0` or `>=0.4.0-0 <0.5.0-0` (verified on `0.4.0-rc.1`) |
+| `@earendil-works/pi-ai` | `^1.9.0` (host `0.4.0-rc.1` runs `1.11.0`) |
 | Node.js | `^22.19.0 \|\| >=24.0.0` |
 
 All official `@deepseek-ai/*` dependencies are declared as **`peerDependencies`**
