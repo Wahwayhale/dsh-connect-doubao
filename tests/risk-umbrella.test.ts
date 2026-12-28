@@ -28,6 +28,11 @@ const SLIDER = {
   error_msg: 'rate limit',
   extra: { decision: { from: 'shark_admin', type: 'verify', subtype: 'slide' } },
 }
+const SEMANTIC_REASONING = {
+  error_code: 710022004,
+  error_msg: 'rate limit',
+  extra: { decision: { from: 'shark_admin', type: 'verify', subtype: 'semantic_reasoning' } },
+}
 const THROTTLE = { error_code: 710022004, error_msg: 'rate limit' }
 
 let directory = ''
@@ -74,6 +79,23 @@ describe('710022004 umbrella code', () => {
     expect(classifyDoubaoFailure(error as never)).toBe('rate_limited')
     expect(riskCircuitRemainingMs()).toBeGreaterThan(0)
     expect(describeDoubaoFailure(error)).toContain('--verify')
+  })
+
+  it.each([
+    SEMANTIC_REASONING,
+    { ...SEMANTIC_REASONING, error_code: '710022004', extra: JSON.stringify({ decision: JSON.stringify(SEMANTIC_REASONING.extra.decision) }) },
+  ])('recognizes structured and JSON-encoded semantic_reasoning verification decisions %#', async (payload) => {
+    vi.stubGlobal('fetch', vi.fn(async () => streamError(payload)))
+    const error = await streamChat('hello', { credentials }).catch((caught: unknown) => caught)
+    expect(error).toMatchObject({ code: 710022004, rateLimited: true, verifySubtype: 'semantic_reasoning' })
+    expect(classifyDoubaoFailure(error as never)).toBe('rate_limited')
+    expect(isRetryableFailure(error)).toBe(false)
+    expect(riskCircuitRemainingMs()).toBeGreaterThan(0)
+    const message = describeDoubaoFailure(error)
+    expect(message).toContain('语义推理')
+    expect(message).toContain('710022004')
+    expect(message).toContain('--verify')
+    expect(message).not.toMatch(/滑块|原因未明/)
   })
 
   it('keeps a refusal with no verification evidence out of the slider cooldown', async () => {
@@ -135,6 +157,8 @@ describe('710022004 umbrella code', () => {
     { ...THROTTLE, extra: { decision: { type: 'unknown' } } },
     { ...THROTTLE, extra: { decision: { type: 'verify', subtype: 'slide' } } },
     { ...THROTTLE, extra: { decision: { from: 'other', type: 'verify', subtype: 'slide' } } },
+    { ...THROTTLE, extra: { decision: { type: 'verify', subtype: 'semantic_reasoning' } } },
+    { ...THROTTLE, extra: { decision: { from: 'other', type: 'verify', subtype: 'semantic_reasoning' } } },
     { ...THROTTLE, extra: { decision: { from: 'shark_admin', type: 'verify', subtype: 'other' } } },
     { ...THROTTLE, extra: { decision: 'unrecognized' } },
   ])('handles ambiguous feedback without claiming a slider or a missing field %#', async (payload) => {
@@ -167,6 +191,35 @@ describe('710022004 umbrella code', () => {
       expect(body).toContain('710022004')
       expect(body).toContain('几分钟')
       expect(body).not.toMatch(/extra[.]decision|--verify|--resume|rate limit|SERVER|RISK_CHALLENGE/i)
+      if (stream) expect(body.trimEnd().endsWith('data: [DONE]')).toBe(true)
+    } finally {
+      await shim.close()
+    }
+  })
+
+  it.each([false, true])('returns RISK_CHALLENGE and opens cooldown for verify/semantic_reasoning, stream=%s', async (stream) => {
+    const localFetch = globalThis.fetch
+    const upstream = vi.fn(async () => streamError(SEMANTIC_REASONING))
+    vi.stubGlobal('fetch', async (url: string | URL) => String(url).includes('/chat/completion')
+      ? upstream() : Response.json({ code: 0, data: {} }))
+    const shim = createDoubaoShim({ resolveCredentials: () => credentials })
+    try {
+      const response = await localFetch(await shim.baseUrl() + '/v1/chat/completions', {
+        method: 'POST',
+        headers: { authorization: `Bearer ${shim.token()}`, 'content-type': 'application/json' },
+        body: JSON.stringify({ stream, model: '0', messages: [{ role: 'user', content: 'hi' }] }),
+      })
+      const body = await response.text()
+      expect(upstream).toHaveBeenCalledTimes(1)
+      // `KIND_STATUS.rate_limited` intentionally uses 409 rather than 429 so the host will not retry.
+      expect(response.status).toBe(stream ? 200 : 409)
+      if (!stream) expect(response.headers.get('x-should-retry')).toBe('false')
+      expect(body).toContain('RISK_CHALLENGE')
+      expect(body).toContain('710022004')
+      expect(body).toContain('语义推理')
+      expect(body).toContain('--verify')
+      expect(body).not.toMatch(/DOUBAO_REQUEST_REJECTED|原因未明|滑块/)
+      expect(riskCircuitRemainingMs()).toBeGreaterThan(0)
       if (stream) expect(body.trimEnd().endsWith('data: [DONE]')).toBe(true)
     } finally {
       await shim.close()

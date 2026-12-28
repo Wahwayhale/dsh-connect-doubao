@@ -140,6 +140,8 @@ describe('quota error & classifier fixes', () => {
       { body: { code: 710022004, extra: { decision: { type: 'verify', subtype: 'slide' } } }, expectedState: 'request_rejected' },
       { body: { code: 710022004, msg: 'extra.decision: rate limit', extra: { decision: 'unknown' } }, expectedState: 'request_rejected' },
       { body: { code: 710022004, extra: { decision: { from: 'shark_admin', type: 'verify', subtype: 'slide' } } }, expectedState: 'risk_challenge' },
+      { body: { code: 710022004, extra: { decision: { from: 'shark_admin', type: 'verify', subtype: 'semantic_reasoning' } } }, expectedState: 'risk_challenge' },
+      { body: { code: 710022004, extra: { decision: { type: 'verify', subtype: 'semantic_reasoning' } } }, expectedState: 'request_rejected' },
       { body: { code: 50001, msg: 'quota backend down', data: null }, expectedState: 'network' },
       { body: { code: 0, data: null }, expectedState: 'network' },
     ] as const
@@ -163,6 +165,14 @@ describe('quota error & classifier fixes', () => {
         ...(quota.errorKind && { errorKind: quota.errorKind }),
       }
       expect(classifyQuotaView(view)).toBe(testCase.expectedState)
+      if (
+        testCase.expectedState === 'risk_challenge'
+        && 'extra' in testCase.body
+        && testCase.body.extra.decision.subtype === 'semantic_reasoning'
+      ) {
+        expect(view.error).toContain('semantic_reasoning')
+        expect(view.error).not.toMatch(/slider/i)
+      }
       if (testCase.expectedState === 'request_rejected') {
         expect(view.error).not.toMatch(/rate limit|extra[.]decision|slider|risk challenge/i)
         const legacy = { ...view }

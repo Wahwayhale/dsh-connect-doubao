@@ -307,6 +307,8 @@ export interface DoubaoUpstreamErrorMeta {
   truncated?: boolean
   /** Classify as this kind regardless of code/status. */
   kind?: DoubaoErrorKind
+  /** Recognized `shark_admin` human-verification subtype when `rateLimited` is true. */
+  verifySubtype?: DoubaoVerifySubtype
   /**
    * The plugin refused the turn locally, before any byte reached the network.
    *
@@ -322,6 +324,7 @@ export class DoubaoUpstreamError extends Error {
   readonly transport: boolean
   readonly truncated: boolean
   readonly kindHint: DoubaoErrorKind | undefined
+  readonly verifySubtype: DoubaoVerifySubtype | undefined
   readonly local: boolean
 
   constructor(
@@ -336,6 +339,7 @@ export class DoubaoUpstreamError extends Error {
     this.transport = meta.transport === true
     this.truncated = meta.truncated === true
     this.kindHint = meta.kind
+    this.verifySubtype = meta.verifySubtype
     this.local = meta.local === true
   }
 }
@@ -2101,10 +2105,42 @@ function parseJsonObject(value: unknown): Record<string, unknown> | undefined {
   return undefined
 }
 
-/** The numeric code and generic rate-limit text cannot establish a slider challenge. */
-export function hasDoubaoSliderDecision(extra: unknown): boolean {
+/**
+ * Observed `shark_admin` `type: "verify"` subtypes that require human
+ * verification. Kept as an explicit allow-list rather than matching arbitrary
+ * unknown subtypes so unrecognised `extra.decision` shapes still stay in the
+ * generic refusal bucket.
+ */
+export type DoubaoVerifySubtype = 'slide' | 'semantic_reasoning'
+
+const DOUBAO_VERIFY_SUBTYPES: ReadonlySet<string> = new Set<DoubaoVerifySubtype>([
+  'slide',
+  'semantic_reasoning',
+])
+
+/** Return the recognized `shark_admin` human-verification subtype, or undefined. */
+export function doubaoVerifyDecisionSubtype(extra: unknown): DoubaoVerifySubtype | undefined {
   const decision = parseJsonObject(parseJsonObject(extra)?.decision)
-  return decision?.from === 'shark_admin' && decision.type === 'verify' && decision.subtype === 'slide'
+  if (decision?.from !== 'shark_admin' || decision.type !== 'verify') return undefined
+  const subtype = typeof decision.subtype === 'string' ? decision.subtype.trim() : ''
+  return DOUBAO_VERIFY_SUBTYPES.has(subtype) ? (subtype as DoubaoVerifySubtype) : undefined
+}
+
+/** The numeric code and generic rate-limit text cannot establish a human-verification challenge. */
+export function hasDoubaoVerifyDecision(extra: unknown): boolean {
+  return doubaoVerifyDecisionSubtype(extra) !== undefined
+}
+
+/** Backwards-compatible alias kept exported for existing callers. */
+export function hasDoubaoSliderDecision(extra: unknown): boolean {
+  return hasDoubaoVerifyDecision(extra)
+}
+
+function verifyChallengeMessage(subtype: DoubaoVerifySubtype): string {
+  if (subtype === 'semantic_reasoning') {
+    return '豆包要求语义推理人机验证（710022004）。请在豆包官方页面手动完成验证。也可运行 dsh-connect-doubao-doctor --verify 打开验证页面。'
+  }
+  return DOUBAO_ERROR_HINTS.rate_limited
 }
 
 async function consumeStream(
@@ -2257,7 +2293,8 @@ function collectTelemetry(payload: unknown, target: DoubaoUpstreamTelemetry): vo
       const record = parseJsonObject(payload)
       const code = doubaoBusinessCode(record?.error_code)
       const message = typeof record?.error_msg === 'string' ? record.error_msg : 'unknown stream error'
-      const sliderChallenge = code === CODE_RATE_LIMITED && hasDoubaoSliderDecision(record?.extra)
+      const verifySubtype = code === CODE_RATE_LIMITED ? doubaoVerifyDecisionSubtype(record?.extra) : undefined
+      const verifyChallenge = verifySubtype !== undefined
       // Content moderation is a different stop than the slider: no retry will
       // clear it, and the user can actually fix the wording.
       if (isContentModerationNotice(message)) {
@@ -2270,9 +2307,10 @@ function collectTelemetry(payload: unknown, target: DoubaoUpstreamTelemetry): vo
       }
       if (code === CODE_RATE_LIMITED) {
         throw new DoubaoUpstreamError(
-          sliderChallenge ? DOUBAO_ERROR_HINTS.rate_limited : REJECTED_REQUEST_HINT,
+          verifyChallenge ? verifyChallengeMessage(verifySubtype) : REJECTED_REQUEST_HINT,
           code,
-          sliderChallenge,
+          verifyChallenge,
+          verifySubtype === undefined ? {} : { verifySubtype },
         )
       }
       throw new DoubaoUpstreamError(`Doubao stream error ${code ?? '?'}: ${message}`, code)
@@ -2699,6 +2737,7 @@ export function describeDoubaoFailure(error: unknown): string {
     // actionable sentence (which window is spent, when it resets); wrapping it
     // in the generic hint again would only bury that detail.
     if (kind === 'quota_exhausted') return error.message
+    if (kind === 'rate_limited' && error.verifySubtype !== undefined) return error.message
     const hint = DOUBAO_ERROR_HINTS[kind]
     return hint === error.message ? hint : `${hint}（${error.message}）`
   }

@@ -28,7 +28,7 @@
  * and one that reports neither simply has no such row.
  */
 import { loadDoubaoCredentials, type DoubaoCredentials } from './doubao-auth.ts'
-import { absorbSetCookies, buildHeaders, buildQueryUrl, CODE_RATE_LIMITED, currentCookieValue, doubaoBusinessCode, hasDoubaoSliderDecision, QUOTA_ENDPOINT } from './doubao-upstream.ts'
+import { absorbSetCookies, buildHeaders, buildQueryUrl, CODE_RATE_LIMITED, currentCookieValue, doubaoBusinessCode, doubaoVerifyDecisionSubtype, QUOTA_ENDPOINT } from './doubao-upstream.ts'
 
 /** Quota results are cached briefly so a chatty session does not hammer the API. */
 export const QUOTA_TTL_MS = 5 * 60 * 1000
@@ -444,12 +444,17 @@ async function readQuota(options: { credentials?: DoubaoCredentials; signal?: Ab
           : ''
       if (code === CODE_RATE_LIMITED) {
         // The quota endpoint also has an explicit legacy slide-verification message.
-        const verified = hasDoubaoSliderDecision(payload.extra)
+        const verifySubtype = doubaoVerifyDecisionSubtype(payload.extra)
+        const verified = verifySubtype !== undefined
           || (payload.extra == null && msg.trim().toLowerCase() === 'slide verify')
         return {
           exhausted: false, windows: [], fetchedAt: now,
           errorKind: verified ? 'risk_challenge' : 'request_rejected',
-          error: verified ? 'Doubao slider verification required (710022004)' : 'Doubao quota request rejected (710022004)',
+          error: verified
+            ? (verifySubtype === 'semantic_reasoning'
+                ? 'Doubao human verification required (semantic_reasoning, 710022004)'
+                : 'Doubao slider verification required (710022004)')
+            : 'Doubao quota request rejected (710022004)',
         }
       }
       const error = code === 710012001
