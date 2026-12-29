@@ -15,6 +15,37 @@
 /** Route the card reads, relative to the Harness web server origin. */
 export const DOUBAO_QUOTA_PATH = '/plugins/dsh-connect-doubao/quota'
 
+/** Per-model-call points consumption ledger route. */
+export const DOUBAO_POINTS_USAGE_PATH = '/plugins/dsh-connect-doubao/points-usage'
+
+export interface PointsUsageEntryView {
+  id: string
+  at: number
+  model: string
+  modelName: string
+  points: number | null
+  inputTokens: number
+  outputTokens: number
+  durationMs: number
+}
+
+export interface PointsUsageModelSummaryView {
+  model: string
+  modelName: string
+  calls: number
+  points: number
+}
+
+export interface PointsUsageView {
+  ok: boolean
+  updatedAt: number
+  totalCalls: number
+  measuredCount: number
+  totalMeasuredPoints: number
+  byModel: PointsUsageModelSummaryView[]
+  entries: PointsUsageEntryView[]
+}
+
 /** One consumption window as the card consumes it. */
 export interface DoubaoQuotaWindowView {
   /** Percent of this window already consumed, 0-100. */
@@ -58,6 +89,8 @@ export interface DoubaoQuotaView {
    * the app's own 「可用额度」 headline. Null when nothing reports amounts.
    */
   available: number | null
+  /** Official `quota_remaining_amount` remaining points when reported, else `available`. */
+  remainingPoints?: number | null
   /** Epoch ms when this reading was taken. */
   fetchedAt: number
   /** Host-side failure text, or null. */
@@ -268,6 +301,20 @@ export function clampPercent(value: number | undefined): number {
 /** Host route that reports the session and runs a browser sign-in on POST. */
 export const DOUBAO_AUTH_PATH = '/plugins/dsh-connect-doubao/auth'
 
+/** Host route that reports official Doubao CLI login state and runs QR login. */
+export const DOUBAO_CLI_PATH = '/plugins/dsh-connect-doubao/cli'
+
+/** Payload `GET|POST {DOUBAO_CLI_PATH}` returns. Never carries cookies. */
+export interface DoubaoCliView {
+  ok: boolean
+  loggedIn: boolean
+  version: string | null
+  detail: string | null
+  loginPending: boolean
+  /** `data:image/png;base64,...` of the live QR code while scanning. */
+  qrDataUrl: string | null
+}
+
 /**
  * Payload `GET|POST {DOUBAO_AUTH_PATH}` returns. Counts and instants only.
  *
@@ -407,6 +454,18 @@ export interface DoubaoCheckinView {
   /** Coarse failure class; null on success. Never a raw upstream string. */
   reason: string | null
   detail: string | null
+  /** Live host auto-checkin scheduler status, attached by the `/checkin` route. */
+  auto?: DoubaoAutoCheckinStatusView
+}
+
+export interface DoubaoAutoCheckinStatusView {
+  enabled: boolean
+  date: string
+  attempts: number
+  lastAttemptAt: number
+  done: boolean
+  outcome: 'signed' | 'already' | 'failed' | null
+  reason: string | null
 }
 
 /** What `POST {"action":"signin"}` answers. */
@@ -421,6 +480,7 @@ export interface DoubaoSignedInView {
   detail: string | null
   /** Fresh state after the write; absent when the re-read failed. */
   view?: DoubaoCheckinView
+  auto?: DoubaoAutoCheckinStatusView
 }
 
 /** Format large token totals compactly for the card UI. */

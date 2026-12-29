@@ -13,7 +13,7 @@ import {
 } from '../src/doubao-auth.ts'
 import { browserCandidates } from '../src/doubao-auth-browser.ts'
 import { fetchQuota, invalidateQuotaCache } from '../src/doubao-quota.ts'
-import { applyRenewals, invalidateRenewals } from '../src/doubao-upstream.ts'
+import { applyRenewals, invalidateRenewals } from '../src/doubao-account-http.ts'
 import { classifyQuotaView, type DoubaoQuotaView } from '../src/client/contract.ts'
 import { zh, en } from '../src/client/locales.ts'
 

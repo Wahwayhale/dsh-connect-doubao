@@ -54,7 +54,10 @@ export const DOUBAO_PROVIDER_DISPLAY_NAME = '豆包（Doubao）'
  *
  * The shim's own byte-budget fitter is the backstop when this still overflows.
  */
-export const DOUBAO_CONTEXT_WINDOW = 128_000
+export const DOUBAO_CONTEXT_WINDOW = 256_000
+
+/** Upstream `total_window_size` for `person-*` third-party models on Doubao (measured 2026-12-29). */
+export const DOUBAO_PERSON_MODEL_WINDOW = 300_000
 
 /**
  * Output ceiling, in tokens.
@@ -341,6 +344,8 @@ export interface DoubaoModelInfo {
    * publishes 低/中/高, so one shared list is wrong for at least one of them.
    */
   reasoningOptions?: readonly DoubaoReasoningOption[]
+  /** Upstream context window (`total_window_size`) for this model, when known. */
+  contextWindow?: number
 }
 
 /** A menu tag that states a price multiplier or a campaign. */
@@ -493,7 +498,7 @@ export function discoverDoubaoModels(
   return models.map((model) => ({
     id: model.id,
     name: model.badge === undefined ? model.name : `${model.name} · ${model.badge}`,
-    contextWindow: DOUBAO_CONTEXT_WINDOW,
+    contextWindow: model.contextWindow ?? DOUBAO_CONTEXT_WINDOW,
     maxTokens: DOUBAO_MAX_TOKENS,
     // Text-only: this route sends one Doubao text_block and never forwards
     // image parts, so advertising otherwise would be a lie the picker honours.

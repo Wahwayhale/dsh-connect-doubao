@@ -14,13 +14,19 @@
  *   - A successful or already-signed result stops the day.
  *   - A failure the clock cannot fix (expired session, risk challenge) also
  *     stops the day: retrying an expired session six times just burns requests.
+ *   - Once the attempt cap is exhausted, the day settles IMMEDIATELY on the
+ *     failing attempt with `outcome = 'failed'` (not one hour later with null).
  *
- * The attempt counter is per Beijing date and resets with the date, so the
- * schedule self-heals at midnight without any cleanup.
+ * Day state is persisted to a tiny local JSON file so plugin hot-reloads and DSH
+ * restarts do not reset the daily attempt budget or erase the outcome shown on
+ * the card. State is also synced when the user signs in manually via the card.
  *
  * @module dsh-connect-doubao/auto-checkin
  */
-import { doubaoSignin } from './doubao-checkin.ts'
+import { mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs'
+import { homedir } from 'node:os'
+import { dirname, join } from 'node:path'
+import { doubaoSignin, type DoubaoAutoCheckinStatus } from './doubao-checkin.ts'
 
 /** First hour of the day a sign-in is attempted, Beijing time. */
 export const START_HOUR = 9
@@ -30,6 +36,9 @@ export const RETRY_INTERVAL_MS = 60 * 60 * 1000
 
 /** Attempts allowed per Beijing date before the day is given up. */
 export const MAX_ATTEMPTS = 3
+
+/** Default delay after scheduler start before the first catch-up tick. */
+export const INITIAL_TICK_DELAY_MS = 3_000
 
 /**
  * Failure classes that a later retry cannot fix.
@@ -41,7 +50,7 @@ export const MAX_ATTEMPTS = 3
 const FATAL_REASONS = new Set(['login_expired', 'risk_control'])
 
 /** What the scheduler remembers between ticks. */
-interface DayState {
+export interface DayState {
   /** Beijing date this state belongs to, `YYYY-MM-DD`. */
   date: string
   attempts: number
@@ -51,6 +60,8 @@ interface DayState {
   done: boolean
   /** Last outcome, for the card to show. */
   outcome: 'signed' | 'already' | 'failed' | null
+  /** Last failure reason code (`login_expired` / `network_error` / ...), for UI & diagnostics. */
+  reason: string | null
 }
 
 function beijingDate(now = Date.now()): string {
@@ -59,7 +70,43 @@ function beijingDate(now = Date.now()): string {
 
 /** Fresh state for a date that has not been attempted yet. */
 function freshState(date: string): DayState {
-  return { date, attempts: 0, lastAttemptAt: 0, done: false, outcome: null }
+  return { date, attempts: 0, lastAttemptAt: 0, done: false, outcome: null, reason: null }
+}
+
+export function defaultAutoCheckinStateFile(): string {
+  return join(homedir(), '.dsh', 'dsh-connect-doubao-autocheckin.json')
+}
+
+function loadPersistedState(file: string, today: string): DayState | undefined {
+  try {
+    const parsed: unknown = JSON.parse(readFileSync(file, 'utf8'))
+    if (parsed === null || typeof parsed !== 'object') return undefined
+    const r = parsed as Record<string, unknown>
+    if (r['date'] !== today || typeof r['date'] !== 'string') return undefined
+    const attempts = typeof r['attempts'] === 'number' && Number.isFinite(r['attempts'])
+      ? Math.max(0, Math.floor(r['attempts']))
+      : 0
+    const lastAttemptAt = typeof r['lastAttemptAt'] === 'number' && Number.isFinite(r['lastAttemptAt'])
+      ? Math.max(0, r['lastAttemptAt'])
+      : 0
+    const done = r['done'] === true
+    const outcome = r['outcome'] === 'signed' || r['outcome'] === 'already' || r['outcome'] === 'failed' ? r['outcome'] : null
+    const reason = typeof r['reason'] === 'string' && r['reason'] !== '' ? r['reason'] : null
+    return { date: today, attempts, lastAttemptAt, done, outcome, reason }
+  } catch {
+    return undefined
+  }
+}
+
+function savePersistedState(file: string, state: DayState): void {
+  const temp = `${file}.${process.pid.toString()}.tmp`
+  try {
+    mkdirSync(dirname(file), { recursive: true })
+    writeFileSync(temp, JSON.stringify(state), 'utf8')
+    renameSync(temp, file)
+  } catch {
+    try { unlinkSync(temp) } catch { /* ignore */ }
+  }
 }
 
 export interface AutoCheckinHandle {
@@ -69,6 +116,8 @@ export interface AutoCheckinHandle {
   state: () => DayState
   /** Run one tick now, bypassing the interval. Used by tests and the card. */
   tick: () => Promise<DayState>
+  /** Record a manual sign-in from the card so the scheduler won't re-ping today. */
+  markSigned: (outcome: 'signed' | 'already') => void
 }
 
 export interface AutoCheckinOptions {
@@ -85,10 +134,17 @@ export interface AutoCheckinOptions {
    * spending one of the day's attempts.
    */
   paused?: () => boolean
-  /** Clock, injectable for tests. */
+  /** Clock, injectable for tests (fake clocks disable file persistence by default). */
   now?: () => number
   /** Timer period. One minute is enough: the gate is hourly, not to the second. */
   intervalMs?: number
+  /**
+   * Delay after startup for the first catch-up tick (default 3s; <= 0 disables).
+   * Cleared on dispose.
+   */
+  initialDelayMs?: number
+  /** State persistence path; defaults to `~/.dsh/...` with real clock, `false` otherwise. */
+  stateFile?: string | false
   /** Where to report a settled day. Never throws. */
   onSettled?: (state: DayState) => void
 }
@@ -96,20 +152,46 @@ export interface AutoCheckinOptions {
 /**
  * Start the automatic sign-in scheduler.
  *
- * The returned handle must be disposed with the plugin fiber; the timer is
- * `unref`'d so it can never hold the host process open on shutdown.
+ * The returned handle must be disposed with the plugin fiber; timers are
+ * `unref`'d so they can never hold the host process open on shutdown.
  */
 export function registerAutoCheckin(options: AutoCheckinOptions): AutoCheckinHandle {
   const now = options.now ?? Date.now
   const signin = options.signin ?? doubaoSignin
+  // Persist by default ONLY in real production wiring (no injected signin/clock).
+  // Any test seam (`signin` or `now` override) defaults to pure in-memory state
+  // so unit tests can never read or overwrite the user's real ~/.dsh state file.
+  const isRealRuntime = options.signin === undefined && options.now === undefined
+  const stateFile = options.stateFile !== undefined
+    ? options.stateFile
+    : isRealRuntime ? defaultAutoCheckinStateFile() : false
+
   let state = freshState(beijingDate(now()))
+  if (typeof stateFile === 'string') {
+    state = loadPersistedState(stateFile, beijingDate(now())) ?? state
+  }
   let running = false
+
+  const persist = (): void => {
+    if (typeof stateFile === 'string') savePersistedState(stateFile, state)
+  }
+
+  const settle = (outcome: 'signed' | 'already' | 'failed', reason: string | null): void => {
+    state.outcome = outcome
+    state.done = true
+    state.reason = reason
+    persist()
+    try { options.onSettled?.(state) } catch { /* listener must not break scheduler */ }
+  }
 
   const tick = async (): Promise<DayState> => {
     const current = now()
     const date = beijingDate(current)
     // A new Beijing day resets the budget; nothing else has to run at midnight.
-    if (state.date !== date) state = freshState(date)
+    if (state.date !== date) {
+      state = freshState(date)
+      persist()
+    }
 
     if (!options.enabled()) return state
     if (state.done) return state
@@ -119,8 +201,7 @@ export function registerAutoCheckin(options: AutoCheckinOptions): AutoCheckinHan
     const hour = new Date(current + 8 * 3600 * 1000).getUTCHours()
     if (hour < START_HOUR) return state
     if (state.attempts >= MAX_ATTEMPTS) {
-      state.done = true
-      options.onSettled?.(state)
+      settle('failed', state.reason ?? 'upstream_error')
       return state
     }
     if (state.attempts > 0 && current - state.lastAttemptAt < RETRY_INTERVAL_MS) return state
@@ -131,19 +212,27 @@ export function registerAutoCheckin(options: AutoCheckinOptions): AutoCheckinHan
     try {
       const result = await signin()
       if (result.ok) {
-        state.outcome = result.alreadySigned ? 'already' : 'signed'
-        state.done = true
-        options.onSettled?.(state)
+        settle(result.alreadySigned ? 'already' : 'signed', null)
       } else if (result.reason !== null && FATAL_REASONS.has(result.reason)) {
         // A human is needed; stop rather than hammer the endpoint.
-        state.outcome = 'failed'
-        state.done = true
-        options.onSettled?.(state)
+        settle('failed', result.reason)
+      } else {
+        state.reason = result.reason ?? 'upstream_error'
+        if (state.attempts >= MAX_ATTEMPTS) {
+          // Settle on the final failing attempt — never leave outcome=null an hour later.
+          settle('failed', state.reason)
+        } else {
+          persist()
+        }
       }
-      // Any other failure stays open and is retried next hour.
     } catch {
-      // A thrown call is transient by definition here (fetch/DNS/TLS); the
-      // attempt was already counted, so the next tick waits an hour.
+      // Network/DNS/TLS throw — transient, retry next hour unless cap reached.
+      state.reason = 'network_error'
+      if (state.attempts >= MAX_ATTEMPTS) {
+        settle('failed', 'network_error')
+      } else {
+        persist()
+      }
     } finally {
       running = false
     }
@@ -151,12 +240,31 @@ export function registerAutoCheckin(options: AutoCheckinOptions): AutoCheckinHan
   }
 
   const timer = setInterval(() => { void tick() }, options.intervalMs ?? 60 * 1000)
-  // Never keep the host process alive for a sign-in.
   timer.unref?.()
 
+  const initialDelay = options.initialDelayMs ?? INITIAL_TICK_DELAY_MS
+  const initialTimer = initialDelay > 0
+    ? setTimeout(() => { void tick() }, initialDelay)
+    : undefined
+  initialTimer?.unref?.()
+
   return {
-    dispose: () => { clearInterval(timer) },
+    dispose: () => {
+      clearInterval(timer)
+      if (initialTimer !== undefined) clearTimeout(initialTimer)
+    },
     state: () => state,
     tick,
+    markSigned: (outcome) => {
+      // Only settles if the state still belongs to today (guard midnight crossover).
+      const today = beijingDate(now())
+      if (state.date !== today) state = freshState(today)
+      state.outcome = outcome
+      state.done = true
+      state.reason = null
+      persist()
+    },
   }
 }
+
+export type { DoubaoAutoCheckinStatus }

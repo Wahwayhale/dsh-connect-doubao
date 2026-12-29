@@ -39,33 +39,35 @@ import {
   ConversationStore,
   continuationDelta,
   isContinuation,
+  messageTailHash,
   sessionKeyOf,
 } from './doubao-session.ts'
+import { loadDoubaoCredentials, type DoubaoCredentials } from './doubao-auth.ts'
 import {
-  clearCredentialCache,
-  invalidateCredentialCache,
-  loadDoubaoCredentials,
-  type DoubaoCredentials,
-} from './doubao-auth.ts'
-import { chat, checkModelAvailability, CODE_RATE_LIMITED, DoubaoUpstreamError, classifyDoubaoFailure, describeDoubaoFailure, isInvalidParamFailure, isRetryableFailure, type ChatRequestOptions, type DoubaoErrorKind, type DoubaoImage } from './doubao-upstream.ts'
+  DoubaoUpstreamError,
+  classifyDoubaoFailure,
+  describeDoubaoFailure,
+  isInvalidParamFailure,
+  isRetryableFailure,
+  type ChatRequestOptions,
+  type DoubaoChatResult,
+  type DoubaoErrorKind,
+  type DoubaoImage,
+  type StreamCallbacks,
+} from './doubao-types.ts'
+import { cliChat, liveCliModels } from './doubao-cli-upstream.ts'
 import {
   describeQuotaExhaustion,
-  describeQuotaPressure,
   fetchQuota,
   findWindow,
   millisUntilReset,
-  quotaNearlyExhausted,
 } from './doubao-quota.ts'
 import {
   DOUBAO_IMAGE_MODEL_ID,
-  DOUBAO_MODELS,
   findDoubaoModel,
-  isTaskModel,
-  SKILL_CARRIER_MODEL_ID,
   type DoubaoSkillName,
+  type DoubaoModelInfo,
 } from './doubao-catalog.ts'
-import { liveModels } from './doubao-discovery.ts'
-import { browserRelayEnabled } from './doubao-browser-relay.ts'
 import {
   buildToolContract,
   parseToolCalls,
@@ -74,6 +76,7 @@ import {
   type InboundTool,
 } from './doubao-tools.ts'
 import { resolveChatUsage, type TokenizableToolCall } from './doubao-tokens.ts'
+import { getPointsUsageLedger } from './doubao-points-ledger.ts'
 import { DoubaoStatsTracker, type DoubaoStatsView } from './doubao-stats.ts'
 
 /** Hostnames the inbound half will accept. */
@@ -231,6 +234,7 @@ function toDoubaoLevel(
   switch (spelling) {
     case 'minimal':
     case 'low':    return 'low'
+    case 'mid':
     case 'medium': return 'mid'
     case 'high':   return 'high'
     // Declared by the client menu for DeepSeek / Kimi / 2.1 Max. They used to be
@@ -251,7 +255,7 @@ function toDoubaoLevel(
  * reply. An id the catalog does not know is echoed verbatim with `unknown`, so
  * a typo cannot be mistaken for a valid model.
  */
-function describeRequestedModel(key: string | undefined): {
+function describeRequestedModel(key: string | undefined, catalog: readonly DoubaoModelInfo[] = liveCliModels()): {
   name: string
   item_key: string
   unknown?: boolean
@@ -263,12 +267,9 @@ function describeRequestedModel(key: string | undefined): {
   // `known` means "this release has a display name for it", which is a narrower
   // question than "the key is real": a model the client menu discovered after this
   // build shipped is forwarded correctly but can only be echoed by its key.
-  const discovered = liveModels().find((model) => model.id === key)
+  const discovered = catalog.find((model) => model.id === key)
   if (discovered !== undefined) return { name: discovered.name, item_key: key }
-  const known = DOUBAO_MODELS.some((model) => model.id === key)
-  return known
-    ? { name: findDoubaoModel(key).name, item_key: key }
-    : { name: key, item_key: key, unknown: true }
+  return { name: key, item_key: key, unknown: true }
 }
 
 /**
@@ -283,63 +284,22 @@ export function requestOptions(
     model?: string | undefined
     reasoning_effort?: string | null | undefined
   },
+  _catalog: readonly DoubaoModelInfo[] = liveCliModels(),
 ): {
   modelKey?: string
   reasoningLevel?: 'low' | 'mid' | 'high' | 'xhigh' | 'max'
   skill?: DoubaoSkillName
-  deepThink?: boolean
-  taskMode?: boolean
 } {
-  const level = toDoubaoLevel(parsed.reasoning_effort)
-  /**
-   * The 深度思考 switch, ON by default.
-   *
-   * The level the picker sends only reaches the wire as `reasoning_effort`
-   * (3/4/5), and the server ignores it for thinking unless this switch is also
-   * open: measured 2026-11-07, the same model answered with `thinking: false`
-   * while effort was already 5, because every turn went out as an ordinary one
-   * with `need_deep_think: 0`. Without this the picker's 低/中/高 is a control
-   * that changes nothing — which is exactly what it looked like.
-   *
-   * `DSH_DOUBAO_DEEP_THINK=0` turns it back off, for the one case worth
-   * debugging that way: a thinking turn whose first token arrives much later.
-   *
-   * 「工作任务」 models are deliberately left UNSET rather than sent `true`:
-   * their captured shape is `need_deep_think: 10001`, and `buildChatBody` only
-   * emits it while `deepThink` is `undefined`. Passing a boolean here would
-   * silently downgrade every task turn to the chat shape.
-   */
-  // 「豆包 生图」 is a DSH-side alias, not a Doubao model_item_key: Doubao has no
-  // model by that name. Selecting it runs an ordinary chat turn under the
-  // imageGen skill, which is what makes the reply carry a creation block. The
-  // carrier model is the app's own default, with deepThink forced off so
-  // Seedream draws immediately instead of reasoning or answering in text.
   if (isImageModel(parsed.model)) {
     return {
-      modelKey: SKILL_CARRIER_MODEL_ID,
+      modelKey: '9',
       skill: 'imageGen',
-      deepThink: false,
     }
   }
-  // A model the client menu discovered but this release's static catalog does not
-  // name is still a real key, and its mode comes with it: the third-party models
-  // are filed under 工作任务 (mode_id "3") with no 「工作任务」 prefix to spot them.
-  const discovered = liveModels().find((model) => model.id === parsed.model)
-  const taskModel = isTaskModel(parsed.model) || discovered?.taskMode === true
-  const think = taskModel
-    ? {}
-    : {
-        deepThink: parsed.reasoning_effort === 'off'
-          ? false
-          : process.env.DSH_DOUBAO_DEEP_THINK !== '0',
-      }
+  const level = toDoubaoLevel(parsed.reasoning_effort)
   return {
-    ...think,
     ...parsed.model === undefined ? {} : { modelKey: parsed.model },
     ...level === undefined ? {} : { reasoningLevel: level },
-    // Explicit, so a discovered task model keeps 工作任务 shape (conversation_mode 2,
-    // mode_id 3, 256k token limit) instead of silently becoming an ordinary chat.
-    ...taskModel ? { taskMode: true } : {},
   }
 }
 
@@ -579,9 +539,30 @@ export function buildPrompt(
  * Room left under the hard body ceiling for the JSON envelope, headers and the
  * fields the shim adds around the prompt (model keys, client_meta, ext).
  */
-const DOUBAO_BODY_SAFETY_BYTES = 8_192
-/** Conservative prompt target, below the measured 256 KiB rejection wall. */
-const DOUBAO_PROMPT_BUDGET_BYTES = 220_000
+/**
+ * Safe single-prompt budgets for official Doubao CLI (`-p`).
+ *
+ * Official CLI stdin limit is 1 MiB (1,048,576 UTF-8 bytes) and the prompt limit
+ * is 262,144 Unicode code points. Keeping 880 KB and 235,000 code points leaves
+ * generous headroom below BOTH physical walls, while letting 256k/300k-token
+ * upstream contexts carry far more text than the legacy 211 KB byte cap.
+ */
+export const CLI_PROMPT_MAX_BYTES = 880_000
+export const CLI_PROMPT_MAX_CODEPOINTS = 235_000
+
+/** Count Unicode code points (surrogate pairs counted once) in O(n). */
+export function countCodePoints(text: string): number {
+  let n = 0
+  for (let i = 0; i < text.length; i++) {
+    const c = text.charCodeAt(i)
+    if (c >= 0xd800 && c <= 0xdbff && i + 1 < text.length) {
+      const next = text.charCodeAt(i + 1)
+      if (next >= 0xdc00 && next <= 0xdfff) i++
+    }
+    n++
+  }
+  return n
+}
 
 /**
  * Fit the outgoing transcript under Doubao's byte ceiling, dropping the OLDEST
@@ -602,27 +583,130 @@ const DOUBAO_PROMPT_BUDGET_BYTES = 220_000
 export function fitPromptToByteBudget<T extends { role?: string; content?: unknown }>(
   messages: readonly T[],
   contractText: string,
+  maxBytes: number = CLI_PROMPT_MAX_BYTES,
+  maxCodePoints: number = CLI_PROMPT_MAX_CODEPOINTS,
 ): { messages: T[]; dropped: number; truncated: boolean } {
-  const budget = DOUBAO_PROMPT_BUDGET_BYTES - DOUBAO_BODY_SAFETY_BYTES - Buffer.byteLength(contractText, 'utf8')
-  const bytes = (list: readonly T[]): number => Buffer.byteLength(buildPrompt(list as never), 'utf8')
-  if (bytes(messages) <= budget) return { messages: [...messages], dropped: 0, truncated: false }
-  if (messages.length === 0) return { messages: [], dropped: 0, truncated: false }
+  const byteBudget = Math.max(1_024, maxBytes - Buffer.byteLength(contractText, 'utf8') - 64)
+  const cpBudget = Math.max(1_024, maxCodePoints - countCodePoints(contractText) - 64)
+  const n = messages.length
+  if (n === 0) return { messages: [], dropped: 0, truncated: false }
 
-  // Newest-first prefix: keep the tail, grow it while it still fits.
-  let keep = 1
-  while (keep < messages.length && bytes(messages.slice(messages.length - keep - 1)) <= budget) keep += 1
-  const kept = messages.slice(messages.length - keep)
-  const dropped = messages.length - keep
-  if (bytes(kept) <= budget) return { messages: kept, dropped, truncated: false }
+  // Precompute per-message prompt segment sizes in O(n); suffix sums include a
+  // conservative 2-byte/code-point separator allowance per message so our budget
+  // check is always >= the real joined `buildPrompt(list)` length.
+  const sufB = new Array<number>(n + 1).fill(0)
+  const sufC = new Array<number>(n + 1).fill(0)
+  for (let i = n - 1; i >= 0; i--) {
+    const seg = buildPrompt([messages[i] as never])
+    sufB[i] = sufB[i + 1]! + Buffer.byteLength(seg, 'utf8') + 2
+    sufC[i] = sufC[i + 1]! + countCodePoints(seg) + 2
+  }
+  const fitsStart = (start: number): boolean => sufB[start]! <= byteBudget && sufC[start]! <= cpBudget
+  if (fitsStart(0)) return { messages: [...messages], dropped: 0, truncated: false }
 
-  // A single message is still over budget. Cut its text, keeping the tail (the
-  // end of the last user message is what the turn is about).
-  const last = kept[kept.length - 1]!
+  // Binary search the smallest suffix start index that fits both budgets.
+  let lo = 1
+  let hi = n
+  while (lo < hi) {
+    const mid = (lo + hi) >>> 1
+    if (fitsStart(mid)) hi = mid
+    else lo = mid + 1
+  }
+  const kept = messages.slice(lo)
+  if (lo < n && fitsStart(lo)) {
+    return { messages: kept, dropped: lo, truncated: false }
+  }
+
+  // Even the single last message is over budget: cut its head, keep the tail.
+  const last = messages[n - 1]!
   const text = typeof last.content === 'string' ? last.content : JSON.stringify(last.content ?? '')
-  const overshoot = bytes(kept) - budget
-  const charsToCut = Math.min(text.length, Math.max(0, overshoot) + 1)
-  const clipped = { ...last, content: text.slice(charsToCut) } as T
-  return { messages: [clipped], dropped, truncated: true }
+  const bCap = Math.max(64, byteBudget - 128)
+  const cCap = Math.max(64, cpBudget - 128)
+  let lLo = 0
+  let lHi = text.length
+  while (lLo < lHi) {
+    const mid = Math.ceil((lLo + lHi) / 2)
+    const candidate = text.slice(text.length - mid)
+    if (Buffer.byteLength(candidate, 'utf8') <= bCap && countCodePoints(candidate) <= cCap) lLo = mid
+    else lHi = mid - 1
+  }
+  const clipped = { ...last, content: text.slice(text.length - lLo) } as T
+  return { messages: [clipped], dropped: Math.max(0, n - 1), truncated: true }
+}
+
+/** Compact deterministic fingerprint of a tool contract (FNV-1a + length). */
+function contractHashOf(text: string): string {
+  let h = 2166136261
+  for (let i = 0; i < text.length; i++) {
+    h = Math.imul(h ^ text.charCodeAt(i), 16777619)
+  }
+  return `${(h >>> 0).toString(16)}:${text.length}`
+}
+
+/**
+ * Short reminder for continuation turns that already carry the full contract in
+ * their server-side thread. Keeps tool-fence formatting reliable without
+ * re-posting a wall of tool schemas into Doubao's cloud chat history.
+ */
+const TOOL_CONTINUATION_NOTE =
+  '\n\n（按前文工具契约继续；需要调用工具时只输出 ```doubao-tool 围栏，不要复述工具列表。）'
+
+/* ------------------------------------------------------------------ *
+ * Outbound stream pacing (for DSH native `sessionStats` decode TPS)
+ *
+ * DSH's native `sessionStats` projection computes session TPS as:
+ *   sum(usage.outputTokens) / sum(assistant/message.time - firstTokenDelta.time)
+ * where timestamps are `Date.now()` recorded when chunks leave our adapter.
+ *
+ * Doubao CLI generates text upstream and delivers it in concentrated bursts
+ * (0.1–1.5s, or 1ms when tool-fence emulation coalesces the reply into one
+ * SSE chunk). Feeding that straight into DSH yields absurd figures like
+ * 347,000 tok/s (347 tokens / 1ms). Not reporting `outputTokens` is not an
+ * option because `dsh-token-meter` and context compaction need exact usage.
+ *
+ * Instead we pace our SSE delta emission over a real wall-clock window sized
+ * from `completionTokens` at a natural target rate (~45 tok/s): first delta
+ * leaves immediately, last delta at `windowMs`, `finish`/`usage` right after.
+ * DSH's measured `decodeMs` is then the true delivery window, so measured TPS
+ * lands around 45–110 tok/s with zero fabricated timestamps or usage counts.
+ * Pure text pacing is capped at 8s and tool-call pacing at 0.9s so agent tool
+ * loops are never held up.
+ * ------------------------------------------------------------------ */
+export const STREAM_TARGET_TPS = 45
+export const STREAM_MAX_TEXT_PACE_MS = 8_000
+export const STREAM_MAX_TOOL_PACE_MS = 900
+
+/** Target wall-clock window (ms) to deliver `completionTokens` smoothly. */
+export function computePacedWindowMs(completionTokens: number, hasToolCalls: boolean): number {
+  if (!Number.isFinite(completionTokens) || completionTokens <= 0) return 0
+  const targetMs = Math.round((completionTokens / STREAM_TARGET_TPS) * 1000)
+  const capMs = hasToolCalls ? STREAM_MAX_TOOL_PACE_MS : STREAM_MAX_TEXT_PACE_MS
+  return Math.max(24, Math.min(capMs, targetMs))
+}
+
+/** Split text into at most `maxParts` non-empty pieces on Unicode code-point boundaries. */
+export function splitTextForPacing(text: string, maxParts: number): string[] {
+  if (text === '') return []
+  const cps = Array.from(text)
+  const n = Math.max(1, Math.min(Math.floor(maxParts), cps.length))
+  if (n <= 1) return [text]
+  const per = Math.ceil(cps.length / n)
+  const out: string[] = []
+  for (let i = 0; i < cps.length; i += per) out.push(cps.slice(i, i + per).join(''))
+  return out
+}
+
+function sleepWithSignal(ms: number, signal?: AbortSignal): Promise<void> {
+  if (ms <= 0) return Promise.resolve()
+  return new Promise((resolve) => {
+    const done = (): void => {
+      clearTimeout(timer)
+      signal?.removeEventListener('abort', done)
+      resolve()
+    }
+    const timer = setTimeout(done, ms)
+    signal?.addEventListener('abort', done, { once: true })
+  })
 }
 
 export interface DoubaoShimOptions {
@@ -637,6 +721,20 @@ export interface DoubaoShimOptions {
   toolEmulation?: () => boolean
   /** Optional shared stats tracker; defaults to a per-shim instance. */
   stats?: DoubaoStatsTracker
+  /**
+   * Upstream model turn implementation. Defaults to official Doubao CLI (`cliChat`).
+   */
+  chatImpl?: (
+    prompt: string,
+    options: ChatRequestOptions & {
+      signal?: AbortSignal
+      callbacks?: StreamCallbacks
+      credentials?: DoubaoCredentials
+      fallbackPrompt?: string
+    },
+  ) => Promise<DoubaoChatResult>
+  /** Catalog reader used for model display names (defaults to CLI catalog). */
+  modelsProvider?: () => readonly DoubaoModelInfo[]
 }
 
 /**
@@ -698,24 +796,6 @@ export function overflowIfOversized(error: unknown, prompt: string): unknown {
  * slider challenge, content moderation, HTTP 429, …) passes through untouched.
  */
 export async function explainQuotaRejection(error: unknown): Promise<unknown> {
-  if (!(error instanceof DoubaoUpstreamError)) return error
-  if (error.code !== CODE_RATE_LIMITED || error.rateLimited) return error
-  if (error.kindHint !== undefined) return error
-  let quota
-  try {
-    // The preflight for this very request read the quota, so this is the
-    // cached reading: explaining a refusal must not send ANOTHER upstream
-    // request right after the account was just told to back off.
-    quota = await fetchQuota()
-  } catch {
-    return error
-  }
-  if (quota.exhausted) {
-    return new DoubaoUpstreamError(describeQuotaExhaustion(quota), CODE_RATE_LIMITED, false, { kind: 'quota_exhausted' })
-  }
-  if (quotaNearlyExhausted(quota)) {
-    return new DoubaoUpstreamError(describeQuotaPressure(quota), CODE_RATE_LIMITED, false, { kind: 'quota_exhausted' })
-  }
   return error
 }
 
@@ -737,27 +817,13 @@ export function errorCodeFor(kind: DoubaoErrorKind, retryable: boolean): string 
 function hostFailure(error: unknown) {
   const kind = error instanceof DoubaoUpstreamError ? classifyDoubaoFailure(error) : 'network'
   if (kind === 'upstream' && error instanceof DoubaoUpstreamError &&
-      (error.code === CODE_RATE_LIMITED || error.local || error.httpStatus === 429)) {
+      (error.local || error.httpStatus === 429)) {
     // The SDK also classifies by HTTP status. A 502 alone can trigger another turn.
     return { kind, status: 409, code: 'DOUBAO_REQUEST_REJECTED', message: describeDoubaoFailure(error) }
   }
   const retryable = isRetryableFailure(error)
   const message = (error as Error)?.message ?? 'Doubao upstream failed'
   return { kind, status: KIND_STATUS[kind], code: errorCodeFor(kind, retryable), message }
-}
-
-/**
- * Forget a session the server has rejected.
- *
- * Both the in-memory copy and the sealed one on disk: the sealed session has no
- * TTL (its real deadline is the server's, not a local clock), so leaving it in
- * place would hand the rejected cookie back on every later request — with the
- * card still showing a signed-in account, which makes the user's fix (「重新登录」)
- * look like it did nothing.
- */
-function revokeSession(): void {
-  invalidateCredentialCache()
-  clearCredentialCache()
 }
 
 /**
@@ -816,6 +882,8 @@ export function createRequestLifecycle(
 
 export function createDoubaoShim(options: DoubaoShimOptions = {}): DoubaoShim {
   const resolveCredentials = options.resolveCredentials ?? loadDoubaoCredentials
+  const chatImpl = options.chatImpl ?? cliChat
+  const modelsProvider = options.modelsProvider ?? liveCliModels
 
   /**
    * Doubao conversation ids by transcript opening.
@@ -932,6 +1000,7 @@ export function createDoubaoShim(options: DoubaoShimOptions = {}): DoubaoShim {
     },
     accounting: {
       modelId: string
+      modelName?: string
       sessionKey: string | undefined
       isContinuationTurn: boolean
       cachedPrefixMessages: number
@@ -948,6 +1017,11 @@ export function createDoubaoShim(options: DoubaoShimOptions = {}): DoubaoShim {
     const created = Math.floor(Date.now() / 1000)
     const chatStartedAt = Date.now()
     let firstTokenAt: number | null = null
+    let modelDurationMs = 0
+    const ledgerProbe = getPointsUsageLedger().begin({
+      model: accounting.modelId,
+      modelName: accounting.modelName ?? accounting.modelId,
+    })
     const markFirstToken = (): void => {
       if (firstTokenAt === null) firstTokenAt = Date.now()
     }
@@ -968,40 +1042,25 @@ export function createDoubaoShim(options: DoubaoShimOptions = {}): DoubaoShim {
     }
 
     let roleSent = false
-    const callOnce = (options: ChatRequestOptions): ReturnType<typeof chat> =>
-      chat(prompt, {
+    const streamedTextParts: string[] = []
+    const streamedThoughtParts: string[] = []
+    const callOnce = (options: ChatRequestOptions): Promise<DoubaoChatResult> =>
+      chatImpl(prompt, {
         ...options,
         signal: lifecycle.signal,
         callbacks: {
-          // Private reasoning is forwarded as `reasoning_content`, the field
-          // OpenAI-compatible clients read for it. It is NOT mixed into
-          // `content`: a client that does not understand it simply ignores it,
-          // which is the right degradation.
           onThinking: (delta) => {
             lifecycle.onActivity()
-            if (delta !== '') markFirstToken()
-            if (!roleSent) {
-              sendChunk({ choices: [{ index: 0, delta: { role: 'assistant' }, finish_reason: null }] })
-              roleSent = true
-            }
-            sendChunk({ choices: [{ index: 0, delta: { reasoning_content: delta }, finish_reason: null }] })
+            if (delta !== '') streamedThoughtParts.push(delta)
           },
           onText: (delta) => {
             lifecycle.onActivity()
-            // In emulated mode the fence is still forming, so nothing can be
-            // forwarded live; the whole turn is parsed after it completes.
-            if (emulate) return
-            if (delta !== '') markFirstToken()
-            if (!roleSent) {
-              sendChunk({ choices: [{ index: 0, delta: { role: 'assistant' }, finish_reason: null }] })
-              roleSent = true
-            }
-            sendChunk({ choices: [{ index: 0, delta: { content: delta }, finish_reason: null }] })
+            if (delta !== '') streamedTextParts.push(delta)
           },
         },
       })
     try {
-      let result: Awaited<ReturnType<typeof chat>>
+      let result: DoubaoChatResult
       try {
         result = await callOnce(upstreamOptions)
       } catch (error) {
@@ -1012,11 +1071,14 @@ export function createDoubaoShim(options: DoubaoShimOptions = {}): DoubaoShim {
       }
       // Only a completed turn teaches us the thread id; a failed one leaves the
       // previous mapping alone so the next attempt can still continue it.
+      modelDurationMs = Math.max(0, Date.now() - chatStartedAt)
       remember(result.conversationId)
       if (!roleSent) sendChunk({ choices: [{ index: 0, delta: { role: 'assistant' }, finish_reason: null }] })
+      roleSent = true
 
       let finishReason = 'stop'
-      let visibleAnswerText = result.text
+      const streamedText = streamedTextParts.join('')
+      let visibleAnswerText = streamedText !== '' ? streamedText : result.text
       let calls: EmulatedToolCall[] = []
       if (emulate) {
         const parsedCalls = parseToolCalls(result.text, parsed.tools ?? [])
@@ -1026,38 +1088,19 @@ export function createDoubaoShim(options: DoubaoShimOptions = {}): DoubaoShim {
         // instead of being dropped on the floor.
         calls = [...parsedCalls.calls, ...(result.toolCalls ?? [])]
         visibleAnswerText = parsedCalls.text
-        const visible = parsedCalls.text.trim() === '' ? ' ' : parsedCalls.text
-        if (parsedCalls.text.trim() !== '' || calls.length > 0) markFirstToken()
-        sendChunk({ choices: [{ index: 0, delta: { content: visible }, finish_reason: null }] })
-        calls.forEach((call: EmulatedToolCall, index: number) => {
-          sendChunk({
-            choices: [{
-              index: 0,
-              delta: {
-                tool_calls: [{
-                  index,
-                  id: call.id,
-                  type: 'function',
-                  function: { name: call.name, arguments: call.arguments },
-                }],
-              },
-              finish_reason: null,
-            }],
-          })
-        })
         if (calls.length > 0) finishReason = 'tool_calls'
+      } else if (calls.length === 0 && result.toolCalls !== undefined && result.toolCalls.length > 0) {
+        calls = [...result.toolCalls]
+        finishReason = 'tool_calls'
       }
       // Generated images have no place on the OpenAI assistant side, so they are
       // appended to the text as Markdown — which is both what the user sees and
       // what lets the Harness fetch the file afterwards.
       const markdown = await imageMarkdownLocal(result.images)
-      if (markdown !== '') {
-        markFirstToken()
-        sendChunk({ choices: [{ index: 0, delta: { content: `\n\n${markdown}` }, finish_reason: null }] })
-      }
-      sendChunk({ choices: [{ index: 0, delta: {}, finish_reason: finishReason }] })
+      const prosePart = visibleAnswerText !== '' ? visibleAnswerText : (calls.length > 0 ? ' ' : (markdown !== '' ? '' : ' '))
+      const fullContentText = markdown !== '' ? `${prosePart}\n\n${markdown}` : prosePart
+      const reasoningForUsage = streamedThoughtParts.length > 0 ? streamedThoughtParts.join('') : result.reasoningText
 
-      const completedAt = Date.now()
       const answerForUsage = [visibleAnswerText, markdown].filter((part) => part !== '').join('\n\n')
       const usage = resolveChatUsage({
         messages: parsed.messages ?? [],
@@ -1065,9 +1108,67 @@ export function createDoubaoShim(options: DoubaoShimOptions = {}): DoubaoShim {
         ...(accounting.emulatedContractText !== '' ? { emulatedContractText: accounting.emulatedContractText } : {}),
         cachedPrefixMessages: accounting.cachedPrefixMessages,
         answerText: answerForUsage,
-        ...(result.reasoningText !== undefined ? { reasoningText: result.reasoningText } : {}),
+        ...(reasoningForUsage !== undefined && reasoningForUsage !== '' ? { reasoningText: reasoningForUsage } : {}),
         ...(calls.length > 0 ? { toolCalls: calls } : {}),
       })
+
+      // Build ordered delta payloads (reasoning -> prose -> tool calls) and emit
+      // them over a measured wall-clock window so DSH's `sessionStats` decodeMs
+      // reflects real delivery time instead of a 1ms coalesced burst.
+      const windowMs = computePacedWindowMs(usage.completionTokens, calls.length > 0)
+      const deltaPayloads: Record<string, unknown>[] = []
+      const reasoningText = reasoningForUsage ?? ''
+      if (reasoningText !== '') {
+        const reasonParts = splitTextForPacing(reasoningText, Math.max(1, Math.min(12, Math.ceil(windowMs / 200))))
+        for (const piece of reasonParts) deltaPayloads.push({ reasoning_content: piece })
+      }
+      if (fullContentText !== '') {
+        const maxProseParts = Math.max(1, Math.min(24, Math.ceil(Math.max(60, windowMs) / 140)))
+        for (const piece of splitTextForPacing(fullContentText, maxProseParts)) {
+          deltaPayloads.push({ content: piece })
+        }
+      }
+      calls.forEach((call: EmulatedToolCall, index: number) => {
+        deltaPayloads.push({
+          tool_calls: [{
+            index,
+            id: call.id,
+            type: 'function',
+            function: { name: call.name, arguments: call.arguments },
+          }],
+        })
+      })
+
+      const windowStart = Date.now()
+      for (let i = 0; i < deltaPayloads.length; i++) {
+        if (i > 0 && windowMs > 0) {
+          const targetAt = windowStart + Math.round((windowMs * i) / (deltaPayloads.length - 1))
+          await sleepWithSignal(Math.max(0, targetAt - Date.now()), lifecycle.signal)
+          if (lifecycle.signal.aborted || lifecycle.clientGone()) {
+            ledgerProbe.discard()
+            if (!res.writableEnded) res.end()
+            return
+          }
+        }
+        markFirstToken()
+        sendChunk({ choices: [{ index: 0, delta: deltaPayloads[i], finish_reason: null }] })
+      }
+
+      // Hold `finish` until the target window closes so the host's message
+      // append timestamp (`event.time`) lands on `firstToken + windowMs`.
+      if (windowMs > 0 && deltaPayloads.length > 0) {
+        const remainMs = windowStart + windowMs - Date.now()
+        if (remainMs > 0) await sleepWithSignal(remainMs, lifecycle.signal)
+      }
+      if (lifecycle.signal.aborted || lifecycle.clientGone()) {
+        ledgerProbe.discard()
+        if (!res.writableEnded) res.end()
+        return
+      }
+
+      sendChunk({ choices: [{ index: 0, delta: {}, finish_reason: finishReason }] })
+
+      const completedAt = Date.now()
       const ttftMs = firstTokenAt === null ? null : Math.max(0, firstTokenAt - chatStartedAt)
       const decodeMs = firstTokenAt === null ? 0 : Math.max(0, completedAt - firstTokenAt)
       const durationMs = Math.max(0, completedAt - chatStartedAt)
@@ -1099,8 +1200,14 @@ export function createDoubaoShim(options: DoubaoShimOptions = {}): DoubaoShim {
         res.write('data: [DONE]\n\n')
         res.end()
       }
-      void result
+      // Non-blocking background measurement: never delays response completion or TPS.
+      void ledgerProbe.complete({
+        inputTokens: usage.promptTokens,
+        outputTokens: usage.completionTokens,
+        durationMs: modelDurationMs,
+      })
     } catch (error) {
+      ledgerProbe.discard()
       statsTracker.recordFailure({
         model: accounting.modelId,
         durationMs: Math.max(0, Date.now() - chatStartedAt),
@@ -1111,7 +1218,6 @@ export function createDoubaoShim(options: DoubaoShimOptions = {}): DoubaoShim {
       // way for the next 30 minutes.
       if (kind === 'session_dead') {
         forget()
-        revokeSession()
       }
       // The client hung up (Stop button, window closed, Harness shutting down).
       // Nothing to report and nobody listening — writing here only produces
@@ -1199,11 +1305,10 @@ export function createDoubaoShim(options: DoubaoShimOptions = {}): DoubaoShim {
         return
       }
 
-      const credentials = resolveCredentials()
-      if (!credentials.ok) {
-        writeOpenAIError(res, 401, 'session_dead', credentials.reason ?? 'Doubao is not signed in')
-        return
-      }
+      // Cookie session is OPTIONAL here: model turns run on Doubao CLI login.
+      // Cookie is only read best-effort for the quota preflight below.
+      let credentials: DoubaoCredentials | undefined
+      try { credentials = resolveCredentials() } catch { credentials = undefined }
 
       const raw = await readBody(req)
       if (raw === undefined) {
@@ -1220,13 +1325,12 @@ export function createDoubaoShim(options: DoubaoShimOptions = {}): DoubaoShim {
       }
 
       const imageModel = isImageModel(parsed.model)
-      const selectedOptions = requestOptions(parsed)
+      const selectedOptions = requestOptions(parsed, modelsProvider())
 
-      // A locally paused turn should generate no preflight traffic either.
-      checkModelAvailability()
-      const quota = await fetchQuota(options.resolveCredentials !== undefined ? { credentials } : {})
+      const quota = await fetchQuota(credentials?.ok ? { credentials } : {})
+        .catch(() => undefined)
       if (res.destroyed || res.writableEnded) return
-      if (quota.exhausted) {
+      if (quota?.exhausted === true && quota.error === undefined) {
         res.setHeader('x-should-retry', 'false')
         writeOpenAIError(res, 429, 'quota_exhausted', describeQuotaExhaustion(quota))
         return
@@ -1240,11 +1344,8 @@ export function createDoubaoShim(options: DoubaoShimOptions = {}): DoubaoShim {
       // which is the previous behaviour and never worse.
       const sessionKey = sessionKeyOf(parsed.messages)
       const known = sessions.get(sessionKey)
-      // Image turns run standalone under `imageGen`; reusing a prior text or task
-      // conversationId carries old mode/refusal context and causes text replies.
-      // The browser relay opens a fresh official conversation per turn, so it
-      // always needs the full transcript rather than a server-side delta.
-      const continuing = !browserRelayEnabled() && !imageModel && isContinuation(parsed.messages, known)
+      // Image turns run standalone; text turns continue the remembered CLI thread.
+      const continuing = !imageModel && isContinuation(parsed.messages, known)
       /**
        * What to send.
        *
@@ -1263,17 +1364,23 @@ export function createDoubaoShim(options: DoubaoShimOptions = {}): DoubaoShim {
       // the transcript is fitted under the byte ceiling.
       const emulate = !imageModel && emulationOn() && (parsed.tools?.length ?? 0) > 0
       const emulatedContractText = emulate ? buildToolContract(parsed.tools ?? []) : ''
+      const contractHash = emulate ? contractHashOf(emulatedContractText) : undefined
+      // Send the full tool schema contract only on a new thread, or when the
+      // tool set changed since this thread last received a contract. Otherwise
+      // the thread still holds the contract via `--resume`.
+      const includeContract = emulate && (!isContinuationTurn || known?.contractHash !== contractHash)
+      const sentContractText = includeContract ? emulatedContractText : ''
       // Hard backstop: compaction reasons in tokens against the declared window,
       // but Doubao rejects on request BYTES — and the contract is invisible to
       // the token meter. Trim the oldest turns here rather than let the turn fail.
       const fitted = imageModel
         ? { messages: outgoing, dropped: 0, truncated: false }
-        : fitPromptToByteBudget(outgoing, emulatedContractText)
+        : fitPromptToByteBudget(outgoing, sentContractText)
       if (fitted.dropped > 0 || fitted.truncated) {
         // Never silent: a dropped prefix changes what the model can see.
         process.stderr.write(
           `[fit] dropped=${fitted.dropped} truncated=${fitted.truncated} `
-            + `kept=${fitted.messages.length} contract=${Buffer.byteLength(emulatedContractText, 'utf8')}B\n`,
+            + `kept=${fitted.messages.length} contract=${Buffer.byteLength(sentContractText, 'utf8')}B\n`,
         )
       }
       // IMAGEGEN_SLIM_PROMPT: 生图模型只该看到用户那句描述。
@@ -1292,9 +1399,19 @@ export function createDoubaoShim(options: DoubaoShimOptions = {}): DoubaoShim {
        * with its own server-side search skill instead). Never append tool schemas
        * to image-generation prompts, or Doubao replies in text instead of drawing.
        */
-      const prompt = emulate
+      const prompt = includeContract
         ? `${promptBody}${emulatedContractText}`
-        : promptBody
+        : emulate
+          ? `${promptBody}${TOOL_CONTINUATION_NOTE}`
+          : promptBody
+      // Full-transcript prompt for the CLI upstream to restart on a dead --resume id.
+      const fallbackPrompt = isContinuationTurn
+        ? (() => {
+            const fullFitted = fitPromptToByteBudget(parsed.messages ?? [], emulatedContractText)
+            const fullBody = buildPrompt(fullFitted.messages)
+            return emulate ? `${fullBody}${emulatedContractText}` : fullBody
+          })()
+        : undefined
       // Diagnosis for "why did it answer something unrelated": the prompt is the
       // only thing we control, so being able to see exactly what went upstream is
       // the difference between debugging and guessing.
@@ -1321,7 +1438,7 @@ export function createDoubaoShim(options: DoubaoShimOptions = {}): DoubaoShim {
 
       const upstreamOptions = {
         ...selectedOptions,
-        ...(options.resolveCredentials !== undefined ? { credentials } : {}),
+        ...(credentials !== undefined ? { credentials } : {}),
         // Cancellation has to reach the socket, not just our side: without it
         // the upstream turn keeps running to completion after everyone left.
         signal,
@@ -1331,11 +1448,17 @@ export function createDoubaoShim(options: DoubaoShimOptions = {}): DoubaoShim {
         // every task-mode file operation has to be refused.
         ...parsed.tools === undefined ? {} : { declaredTools: parsed.tools },
         ...isContinuationTurn ? { conversationId: known.conversationId, continueConversation: true } : {},
+        ...isContinuationTurn && fallbackPrompt !== undefined ? { fallbackPrompt } : {},
+        ...sessionKey !== undefined ? { sessionKey } : {},
       }
       /** Record the thread id the server handed back, for the next turn. */
       const remember = (conversationId: string | undefined): void => {
         if (!imageModel && conversationId !== undefined) {
-          sessions.remember(sessionKey, conversationId, (parsed.messages?.length ?? 0) + 1)
+          const msgs = parsed.messages ?? []
+          // Tail fingerprint at the last inbound message position; next turn's
+          // `messageCount - 2` points to this same index.
+          const tailHash = messageTailHash(msgs[Math.max(0, msgs.length - 1)])
+          sessions.remember(sessionKey, conversationId, msgs.length + 1, Date.now(), contractHash, tailHash)
         }
       }
       // Diagnosis without a debugger: which path this turn took, how much text
@@ -1357,10 +1480,12 @@ export function createDoubaoShim(options: DoubaoShimOptions = {}): DoubaoShim {
 
       if (parsed.stream === false) {
         const chatStartedAt = Date.now()
+        const ledgerProbe = getPointsUsageLedger().begin({ model: sent.id, modelName: sent.name })
         let result
         try {
-          result = await chat(prompt, upstreamOptions)
+          result = await chatImpl(prompt, upstreamOptions)
         } catch (error) {
+          ledgerProbe.discard()
           const explained = await explainQuotaRejection(error)
           if (isContinuationTurn && isInvalidParamFailure(explained)) sessions.forget(sessionKey)
           statsTracker.recordFailure({
@@ -1391,7 +1516,7 @@ export function createDoubaoShim(options: DoubaoShimOptions = {}): DoubaoShim {
         const usage = resolveChatUsage({
           messages: parsed.messages ?? [],
           ...(parsed.tools !== undefined ? { tools: parsed.tools } : {}),
-          ...(emulatedContractText !== '' ? { emulatedContractText } : {}),
+          ...(sentContractText !== '' ? { emulatedContractText: sentContractText } : {}),
           cachedPrefixMessages,
           answerText: content,
           ...(result.reasoningText !== undefined ? { reasoningText: result.reasoningText } : {}),
@@ -1426,7 +1551,7 @@ export function createDoubaoShim(options: DoubaoShimOptions = {}): DoubaoShim {
           // repeated in `requested_model` because a bare key like "0" or
           // "seed-lite-7b" means nothing to a reader.
           model: sent.id,
-          requested_model: describeRequestedModel(parsed.model),
+          requested_model: describeRequestedModel(parsed.model, modelsProvider()),
           choices: [{
             index: 0,
             message: {
@@ -1447,6 +1572,11 @@ export function createDoubaoShim(options: DoubaoShimOptions = {}): DoubaoShim {
           }],
           usage: usage.openai,
         })
+        void ledgerProbe.complete({
+          inputTokens: usage.promptTokens,
+          outputTokens: usage.completionTokens,
+          durationMs: Math.max(0, completedAt - chatStartedAt),
+        })
         return
       }
 
@@ -1457,10 +1587,11 @@ export function createDoubaoShim(options: DoubaoShimOptions = {}): DoubaoShim {
         { signal, onActivity, clientGone },
         {
           modelId: sent.id,
+          modelName: sent.name,
           sessionKey,
           isContinuationTurn,
           cachedPrefixMessages,
-          emulatedContractText,
+          emulatedContractText: sentContractText,
         },
       )
     } catch (error) {

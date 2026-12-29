@@ -24,12 +24,12 @@ import type {} from '@deepseek-ai/dsh-client-ui-renderer/client'
 import { DoubaoQuotaCard } from './DoubaoQuotaCard.tsx'
 import type { DoubaoCardInjected } from './DoubaoQuotaCard.tsx'
 import {
-  DoubaoComposerRateControl,
   DoubaoModelOptionLabel,
   ensureDoubaoStyles,
   type ComposerRightSlotProps,
   type ModelLabelSlotProps,
 } from './DoubaoRateControls.tsx'
+import { DoubaoComposerPointsControl } from './DoubaoPointsControl.tsx'
 import { NAMESPACE, en, zh, translator } from './locales.ts'
 import type { DoubaoCardKey } from './locales.ts'
 
@@ -205,28 +205,51 @@ export function apply(ctx: DoubaoClientContext): void {
 
     const registerModelRateLabel = (): void => {
       try {
-        ctx.slots.inject('conversation.input.model.label' as never, () => (ctx.slots as unknown as {
-          register(
-            options: {
-              name: string
-              priority: number
-              inject: () => Pick<ModelLabelSlotProps, 't' | 'resolveText'>
+        ctx.slots.inject('conversation.input.model.label' as never, () => {
+          const slotsAny = ctx.slots as unknown as {
+            register(options: Record<string, unknown>, component: unknown): () => void
+            entries?: (name: string) => Array<{ options?: { priority?: number }; component?: unknown; inject?: unknown }>
+          }
+          // `conversation.input.model.label` is a `single` slot where the LOWEST
+          // numeric priority renders. Other plugins (or sandbox priority allocation)
+          // may hold it at e.g. -105. We win the slot for Doubao models, and forward
+          // every non-Doubao label straight to the previous winning component so
+          // WorkBuddy / Qoder label customizations stay completely intact.
+          const allEntries = typeof slotsAny.entries === 'function'
+            ? slotsAny.entries('conversation.input.model.label')
+            : []
+          const sorted = [...(allEntries ?? [])]
+            .filter((e) => (e.options as { registrant?: unknown } | undefined)?.registrant !== 'dsh-connect-doubao')
+            .sort((a, b) => (a.options?.priority ?? 0) - (b.options?.priority ?? 0))
+          const prev = sorted[0]
+          const prevComponent = prev !== undefined && prev.options?.priority !== undefined
+            ? prev.component
+            : undefined
+          const prevInjectFn = prev !== undefined && typeof prev.inject === 'function'
+            ? (prev.inject as (sessionId?: string) => Record<string, unknown> | undefined)
+            : undefined
+
+          return slotsAny.register({
+            name: 'conversation.input.model.label',
+            priority: -1000,
+            registrant: 'dsh-connect-doubao',
+            inject: (sessionId?: string) => {
+              const prevInjected = prevInjectFn === undefined ? undefined : prevInjectFn(sessionId)
+              return {
+                ...(resolveHostText === undefined ? {} : { resolveText: resolveHostText }),
+                t,
+                ...(prevComponent !== undefined ? { PrevLabel: prevComponent } : {}),
+                ...(prevInjected !== undefined ? { PrevInject: prevInjected } : {}),
+              }
             },
-            component: unknown,
-          ): () => void
-        }).register({
-          name: 'conversation.input.model.label',
-          priority: 30,
-          inject: () => resolveHostText === undefined
-            ? { t }
-            : { t, resolveText: resolveHostText },
-        }, DoubaoModelOptionLabel))
+          }, DoubaoModelOptionLabel)
+        })
       } catch (error: unknown) {
         console.error('[dsh-connect-doubao] conversation.input.model.label failed to register:', error)
       }
     }
 
-    const registerComposerRateControl = (): void => {
+    const registerComposerPointsControl = (): void => {
       try {
         ctx.slots.inject('conversation.input.right' as never, () => (ctx.slots as unknown as {
           register(
@@ -240,17 +263,17 @@ export function apply(ctx: DoubaoClientContext): void {
           ): () => void
         }).register({
           name: 'conversation.input.right',
-          id: 'doubao-rate',
+          id: 'doubao-points',
           order: 90,
           inject: () => ({ t }),
-        }, DoubaoComposerRateControl))
+        }, DoubaoComposerPointsControl))
       } catch (error: unknown) {
         console.error('[dsh-connect-doubao] conversation.input.right failed to register:', error)
       }
     }
 
     registerModelRateLabel()
-    registerComposerRateControl()
+    registerComposerPointsControl()
   } catch (error: unknown) {
     // Degrade silently on the page; developers see the cause in the console.
     console.error('[dsh-connect-doubao] client card failed to load (host provider unaffected):', error)
@@ -258,5 +281,6 @@ export function apply(ctx: DoubaoClientContext): void {
 }
 
 export { DoubaoQuotaCard } from './DoubaoQuotaCard.tsx'
-export { DoubaoModelOptionLabel, DoubaoComposerRateControl } from './DoubaoRateControls.tsx'
+export { DoubaoModelOptionLabel } from './DoubaoRateControls.tsx'
+export { DoubaoComposerPointsControl } from './DoubaoPointsControl.tsx'
 export { en, zh, translator } from './locales.ts'

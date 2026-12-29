@@ -12,7 +12,7 @@
  * @module dsh-connect-doubao/stats
  */
 import type { UsageBreakdown } from './doubao-tokens.ts'
-import type { DoubaoContextWindowUsage } from './doubao-upstream.ts'
+import type { DoubaoContextWindowUsage } from './doubao-types.ts'
 
 export const DOUBAO_STATS_MAX_SESSIONS = 64
 
@@ -113,13 +113,24 @@ export interface RecordFailureInput {
   now?: number
 }
 
-function computeTps(tokens: number, decodeMs: number): number | null {
-  if (tokens <= 0 || decodeMs <= 0) return null
-  return Number((tokens / (decodeMs / 1000)).toFixed(1))
+/**
+ * Effective output throughput in tokens/second.
+ *
+ * Doubao CLI delivers model text in concentrated bursts (0.1–1.5s for whole
+ * answers after a 4–15s pipeline/TTFT phase), not token-by-token decoding. Using
+ * `firstToken -> process end` (`decodeMs`) as a decode window either divides by
+ * ~0 (absurd thousands of tok/s, or `--` when 0) or absorbs dead tail time for
+ * tiny answers. End-to-end `durationMs` is well-defined on every turn and reflects
+ * the throughput the user actually experiences.
+ */
+function computeTps(tokens: number, durationMs: number): number | null {
+  if (tokens <= 0 || !Number.isFinite(durationMs) || durationMs <= 0) return null
+  return Number((tokens / (durationMs / 1000)).toFixed(1))
 }
 
 function sanitizeDuration(ms: number): number {
-  return Number.isFinite(ms) && ms > 0 ? Math.round(ms) : 0
+  if (!Number.isFinite(ms) || ms <= 0) return 0
+  return Math.max(1, Math.round(ms))
 }
 
 /** Tracks runtime token usage and session statistics across Doubao turns. */
@@ -140,6 +151,8 @@ export class DoubaoStatsTracker {
   private ttftSamples = 0
   private decodeMs = 0
   private decodeTokens = 0
+  private tpsDurationMs = 0
+  private tpsTokens = 0
   private totalDurationMs = 0
   private lastTurn: DoubaoLastTurnStatsView | null = null
   private readonly byModel = new Map<string, DoubaoModelStatsView>()
@@ -201,6 +214,10 @@ export class DoubaoStatsTracker {
       this.decodeMs += decodeMs
       this.decodeTokens += input.usage.completionTokens
     }
+    if (durationMs > 0 && input.usage.completionTokens > 0) {
+      this.tpsDurationMs += durationMs
+      this.tpsTokens += input.usage.completionTokens
+    }
 
     const modelEntry = this.getOrInitModel(input.model)
     modelEntry.requests += 1
@@ -211,7 +228,7 @@ export class DoubaoStatsTracker {
     modelEntry.reasoningTokens += input.usage.reasoningTokens
     modelEntry.totalTokens += input.usage.totalTokens
 
-    const tps = computeTps(input.usage.completionTokens, decodeMs)
+    const tps = computeTps(input.usage.completionTokens, durationMs)
     if (input.sessionKey !== undefined && input.sessionKey !== '') {
       const existing = this.sessions.get(input.sessionKey)
       // Re-insert so the map stays ordered least-recently-active first.
@@ -305,6 +322,8 @@ export class DoubaoStatsTracker {
     this.ttftSamples = 0
     this.decodeMs = 0
     this.decodeTokens = 0
+    this.tpsDurationMs = 0
+    this.tpsTokens = 0
     this.totalDurationMs = 0
     this.lastTurn = null
     this.byModel.clear()
@@ -333,7 +352,7 @@ export class DoubaoStatsTracker {
         totalTokens: this.totalTokens,
         cacheHitRate,
         avgTtftMs: this.ttftSamples > 0 ? Math.round(this.ttftSumMs / this.ttftSamples) : null,
-        avgTps: computeTps(this.decodeTokens, this.decodeMs),
+        avgTps: computeTps(this.tpsTokens, this.tpsDurationMs),
         totalDurationMs: this.totalDurationMs,
         decodeMs: this.decodeMs,
         decodeTokens: this.decodeTokens,

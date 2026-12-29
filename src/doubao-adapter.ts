@@ -153,7 +153,7 @@ function toPiModel(info: DoubaoModelInfo, baseUrl: string, providerId: string): 
     baseUrl,
     input: ['text'],
     cost: NO_COST,
-    contextWindow: DOUBAO_CONTEXT_WINDOW,
+    contextWindow: info.contextWindow ?? DOUBAO_CONTEXT_WINDOW,
     maxTokens: DOUBAO_MAX_TOKENS,
     reasoning: info.reasoning,
     thinkingLevelMap: levels,

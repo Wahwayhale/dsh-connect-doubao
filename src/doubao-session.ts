@@ -40,6 +40,37 @@ export interface SessionState {
   messageCount: number
   /** Epoch ms of the last use, for TTL. */
   at: number
+  /** Fingerprint of the tool contract already present in this server-side thread. */
+  contractHash?: string
+  /** Fingerprint of the last inbound message already synced to this thread. */
+  tailHash?: string
+}
+
+function flattenForHash(content: unknown): string {
+  if (typeof content === 'string') return content
+  if (!Array.isArray(content)) return JSON.stringify(content ?? '')
+  return content
+    .map((block) => {
+      if (block !== null && typeof block === 'object') {
+        const b = block as { text?: unknown; content?: unknown }
+        if (typeof b.text === 'string') return b.text
+        if (typeof b.content === 'string') return b.content
+      }
+      return typeof block === 'string' ? block : JSON.stringify(block)
+    })
+    .join('\n')
+}
+
+/**
+ * Deterministic fingerprint of one transcript message (used to detect that the
+ * local transcript was compacted, rewound or edited upstream-of-shim, so we do
+ * NOT blindly `--resume` a stale cloud thread with mismatched history).
+ */
+export function messageTailHash(message: InboundMessage | undefined): string {
+  const s = `${message?.role ?? 'user'}\u0000${flattenForHash(message?.content)}`
+  let h = 2166136261
+  for (let i = 0; i < s.length; i++) h = Math.imul(h ^ s.charCodeAt(i), 16777619)
+  return `${(h >>> 0).toString(16)}:${s.length}`
 }
 
 /**
@@ -89,7 +120,16 @@ export function isContinuation(
 ): state is SessionState {
   if (state === undefined) return false
   if (!Array.isArray(messages)) return false
-  return messages.length > state.messageCount
+  if (messages.length <= state.messageCount) return false
+  // Verify that the message already synced at our remembered tail position is
+  // still identical. After a local compaction/rewrite the same index points to a
+  // checkpoint or a different turn, and we must start a clean thread instead of
+  // appending only a suffix into a thread whose history diverged.
+  if (state.tailHash !== undefined) {
+    const tailIdx = Math.max(0, state.messageCount - 2)
+    if (messageTailHash(messages[tailIdx]) !== state.tailHash) return false
+  }
+  return true
 }
 
 /**
@@ -127,13 +167,24 @@ export class ConversationStore {
     return state
   }
 
-  remember(key: string | undefined, conversationId: string, messageCount: number, now = Date.now()): void {
+  remember(key: string | undefined, conversationId: string, messageCount: number, now = Date.now(), contractHash?: string, tailHash?: string): void {
     if (key === undefined || conversationId === '') return
+    const prev = this.entries.get(key)
     // Re-insert instead of set: Map keeps an existing key's ORIGINAL position,
     // which would make the eviction order insertion-based rather than least-
     // recently-used — evicting a live session while stale ones sit at the end.
     this.entries.delete(key)
-    this.entries.set(key, { conversationId, messageCount, at: now })
+    const hash = contractHash !== undefined ? contractHash : prev?.contractHash
+    const tHash = tailHash !== undefined
+      ? tailHash
+      : prev !== undefined && prev.messageCount === messageCount ? prev.tailHash : undefined
+    this.entries.set(key, {
+      conversationId,
+      messageCount,
+      at: now,
+      ...(hash !== undefined ? { contractHash: hash } : {}),
+      ...(tHash !== undefined ? { tailHash: tHash } : {}),
+    })
     if (this.entries.size <= this.maxEntries) return
     // Oldest-first eviction: Map preserves insertion order, and `remember`
     // re-inserts on every turn, so the front is the least recently written.

@@ -35,7 +35,7 @@ vi.mock('react-dom', () => ({
   createPortal: (children: unknown) => children,
 }))
 
-import { DOUBAO_CATALOG_PATH, type DoubaoCatalogView } from '../src/client/contract.ts'
+import { DOUBAO_CATALOG_PATH, DOUBAO_POINTS_USAGE_PATH, DOUBAO_QUOTA_PATH, type DoubaoCatalogView, type DoubaoQuotaView } from '../src/client/contract.ts'
 import {
   findCatalogModelEntry,
   isDoubaoProviderId,
@@ -47,10 +47,20 @@ import {
   setDoubaoCatalogSnapshot,
 } from '../src/client/DoubaoCatalogStore.ts'
 import {
-  DoubaoComposerRateControl,
   DoubaoModelOptionLabel,
+  triggerRateText,
   type ModelSelectionProjection,
 } from '../src/client/DoubaoRateControls.tsx'
+import {
+  clearPointsUsage,
+  computePointsBalance,
+  DoubaoComposerPointsControl,
+  pointsWindowRemaining,
+  refreshDoubaoPoints,
+  refreshPointsUsage,
+  setDoubaoPointsSnapshotForTests,
+  setPointsUsageForTests,
+} from '../src/client/DoubaoPointsControl.tsx'
 import { apply, en, translator, zh } from '../src/client/index.ts'
 
 const tZh = translator(zh)
@@ -123,14 +133,43 @@ function resetHookState(): void {
   lastSetState = undefined
 }
 
+const SAMPLE_QUOTA: DoubaoQuotaView = {
+  ok: true,
+  profile: 'C:\\Users\\test',
+  plan: '免费体验',
+  exhausted: false,
+  windows: {
+    package: null,
+    fiveHour: null,
+    weekly: null,
+    incentive: [{
+      usedPercent: 92,
+      remainingPercent: 8,
+      resetsAt: 1_700_000_000_000,
+      resetsInMs: null,
+      label: '活动赠送额度',
+      startsOnUse: true,
+      usedAmount: 6_010,
+      totalAmount: 6_500,
+    }],
+  },
+  available: 490,
+  fetchedAt: 1_700_000_000_000,
+  error: null,
+}
+
 beforeEach(() => {
   resetHookState()
   resetCatalogStoreForTests()
+  setDoubaoPointsSnapshotForTests(undefined)
+  setPointsUsageForTests(undefined)
 })
 
 afterEach(() => {
   vi.unstubAllGlobals()
   resetCatalogStoreForTests()
+  setDoubaoPointsSnapshotForTests(undefined)
+  setPointsUsageForTests(undefined)
 })
 
 describe('DoubaoCatalogStore helpers', () => {
@@ -196,18 +235,44 @@ describe('DoubaoModelOptionLabel (conversation.input.model.label)', () => {
     expect(menuTree.elements.some((el) => el.props.className === 'dbq-picker-rate')).toBe(true)
   })
 
-  it('keeps trigger label compact without duplicating the toolbar pill', () => {
+  it('shows compact numeric rate on composer trigger and full tag in dropdown/tooltip', () => {
+    expect(triggerRateText({ text: '0.65x', kind: 'ratio' })).toBe('0.65x')
+    expect(triggerRateText({ text: '限时优惠 0.05x', kind: 'promo' })).toBe('0.05x')
+    expect(triggerRateText({ text: '0.76X', kind: 'ratio' })).toBe('0.76X') // ratio passthrough
+
     setDoubaoCatalogSnapshot(SAMPLE_CATALOG)
     const triggerTree = inspectTree(
       DoubaoModelOptionLabel({
         provider: { id: 'doubao', name: '豆包' },
-        model: { id: '5', name: 'Doubao Seed 2.1 Pro' },
+        model: { id: 'seed-lite-7b', name: 'Doubao Seed 2.1 Lite' },
         placement: 'trigger',
         selected: true,
         t: tZh,
       }),
     )
-    expect(triggerTree.texts.join('')).toBe('Doubao Seed 2.1 Pro')
+    // Promo rate on trigger is compressed to numeric ratio only.
+    expect(triggerTree.texts.join(' ')).toContain('Doubao Seed 2.1 Lite')
+    expect(triggerTree.texts.join(' ')).toContain('0.01x')
+    expect(triggerTree.texts.join(' ')).not.toContain('限时优惠 0.01x')
+    // Full verbatim promo label appears in tooltip.
+    const pill = triggerTree.elements.find((el) => String(el.props.className ?? '').includes('dbq-picker-rate'))
+    expect(pill).toBeDefined()
+    expect(String(pill!.props.title)).toContain('限时优惠 0.01x')
+  })
+
+  it('omits trigger rate pill when active model has no rate (e.g. Auto or image-gen)', () => {
+    setDoubaoCatalogSnapshot(SAMPLE_CATALOG)
+    const tree = inspectTree(
+      DoubaoModelOptionLabel({
+        provider: { id: 'doubao', name: '豆包' },
+        model: { id: 'doubao-image-gen', name: '豆包 生图' },
+        placement: 'trigger',
+        selected: true,
+        t: tZh,
+      }),
+    )
+    expect(tree.texts.join('')).toBe('豆包 生图')
+    expect(tree.elements.some((el) => String(el.props.className ?? '').includes('dbq-picker-rate'))).toBe(false)
   })
 
   it('preserves non-Doubao model labels and localized badges cleanly', () => {
@@ -224,6 +289,24 @@ describe('DoubaoModelOptionLabel (conversation.input.model.label)', () => {
     )
     expect(plainTree.texts.join('')).toBe('DeepSeek Chat')
     expect(plainTree.elements.some((el) => String(el.props.className ?? '').includes('dbq-picker-rate'))).toBe(false)
+
+    // Non-destructive composition: when PrevLabel is provided, non-Doubao models delegate to it.
+    resetHookState()
+    const delegatedTree = inspectTree(
+      DoubaoModelOptionLabel({
+        provider: { id: 'wb-cn', name: 'WB CN' },
+        model: { id: 'kimi-k3.2-flash', name: 'Kimi-K3.2-Flash' },
+        placement: 'trigger',
+        selected: true,
+        t: tZh,
+        PrevLabel: (props: Record<string, unknown>) => ({
+          type: 'span',
+          props: { 'data-delegated': 'true', children: `prev:${String((props['model'] as { name: string }).name)}` },
+        }),
+      }),
+    )
+    expect(delegatedTree.elements.some((el) => el.props['data-delegated'] === 'true')).toBe(true)
+    expect(delegatedTree.texts.join('')).toBe('prev:Kimi-K3.2-Flash')
 
     resetHookState()
     const badgedTree = inspectTree(
@@ -247,11 +330,29 @@ describe('DoubaoModelOptionLabel (conversation.input.model.label)', () => {
   })
 })
 
-describe('DoubaoComposerRateControl (conversation.input.right)', () => {
+describe('DoubaoComposerPointsControl (conversation.input.right — replaces multiplier pill)', () => {
+  it('computes remaining points balance from `available` or window amounts', () => {
+    expect(computePointsBalance(SAMPLE_QUOTA)).toBe(490)
+    expect(pointsWindowRemaining(SAMPLE_QUOTA.windows.incentive[0])).toBe(490)
+    const withPackage: DoubaoQuotaView = {
+      ...SAMPLE_QUOTA,
+      available: null,
+      windows: {
+        ...SAMPLE_QUOTA.windows,
+        package: {
+          usedPercent: 5, remainingPercent: 95, resetsAt: null, resetsInMs: null,
+          label: null, startsOnUse: false, usedAmount: 449, totalAmount: 9_000,
+        },
+      },
+    }
+    expect(computePointsBalance(withPackage)).toBe(9_041) // 8,551 package + 490 incentive
+    expect(computePointsBalance(undefined)).toBeNull()
+  })
+
   it('stays hidden when the active session provider is not Doubao', () => {
-    setDoubaoCatalogSnapshot(SAMPLE_CATALOG)
+    setDoubaoPointsSnapshotForTests(SAMPLE_QUOTA)
     const tree = inspectTree(
-      DoubaoComposerRateControl({
+      DoubaoComposerPointsControl({
         sessionId: 'sess-1',
         useProjection: () => ({ next: { provider: 'openai', model: 'gpt-4o' } }),
         t: tZh,
@@ -261,15 +362,15 @@ describe('DoubaoComposerRateControl (conversation.input.right)', () => {
     expect(tree.texts).toEqual([])
   })
 
-  it('shows active multiplier pill and opens popover listing all Doubao models', () => {
-    setDoubaoCatalogSnapshot(SAMPLE_CATALOG)
+  it('shows remaining points pill with low-balance highlight and opens popover breakdown + force refresh', async () => {
+    setDoubaoPointsSnapshotForTests(SAMPLE_QUOTA)
     const projection: ModelSelectionProjection = {
-      next: { provider: 'doubao', model: 'seed-lite-7b' },
+      next: { provider: 'doubao', model: 'seed-2-2-preview' },
     }
     const renderControl = () => {
       stateCursor = 0
       return inspectTree(
-        DoubaoComposerRateControl({
+        DoubaoComposerPointsControl({
           sessionId: 'sess-doubao',
           useProjection: () => projection,
           t: tZh,
@@ -278,46 +379,170 @@ describe('DoubaoComposerRateControl (conversation.input.right)', () => {
     }
 
     const closed = renderControl()
-    expect(closed.texts.join(' ')).toContain('倍率 限时优惠 0.01x')
-    expect(closed.elements.some((el) => el.props.className === 'dbq-rate-popover')).toBe(false)
+    expect(closed.texts.join(' ')).toContain('积分 490')
+    expect(closed.texts.join(' ')).not.toContain('倍率')
+    expect(closed.elements.some((el) => el.props.className === 'dbq-rate-popover dbq-points-popover')).toBe(false)
     const triggerBtn = closed.elements.find((el) =>
-      typeof el.props.className === 'string' && el.props.className.includes('dbq-rate-trigger'),
+      typeof el.props.className === 'string' && el.props.className.includes('dbq-points-trigger'),
     )
+    expect(triggerBtn).toBeDefined()
+    expect(String(triggerBtn!.props.className)).toContain('dbq-points-trigger-low') // 8% remaining -> low warning
     expect(triggerBtn?.props['aria-expanded']).toBe(false)
 
-    // Click the trigger button to open the multiplier popover.
     ;(triggerBtn!.props.onClick as () => void)()
     const opened = renderControl()
-    const popover = opened.elements.find((el) => el.props.className === 'dbq-rate-popover')
-    expect(popover).toBeDefined()
-    expect(opened.texts.join(' ')).toContain('豆包模型倍率')
-    expect(opened.texts.join(' ')).toContain('Doubao Seed 2.1 Pro')
-    expect(opened.texts.join(' ')).toContain('0.65x')
-    expect(opened.texts.join(' ')).toContain('限时优惠 0.01x')
-    expect(opened.texts.join(' ')).toContain('当前')
-    expect(opened.texts.join(' ')).toContain(zh['models.rateNote'])
+    expect(opened.elements.some((el) => el.props.className === 'dbq-rate-popover dbq-points-popover')).toBe(true)
+    const joined = opened.texts.join(' ')
+    expect(joined).toContain('积分余额')
+    expect(joined).toContain('可用积分')
+    expect(joined).toContain('490 积分')
+    expect(joined).toContain('免费体验')
+    expect(joined).toContain('活动赠送额度')
+    expect(joined).toContain('剩 490 / 6,500')
+    expect(joined).toContain('已用 6,010 / 6,500')
 
-    const activeRow = opened.elements.find((el) => el.props['data-active'] === 'true')
-    expect(activeRow).toBeDefined()
+    const fetchMock = vi.fn(async (url: string) => {
+      if (String(url).includes('points-usage')) {
+        return new Response(JSON.stringify({
+          ok: true, updatedAt: 1, totalCalls: 0, measuredCount: 0, totalMeasuredPoints: 0, byModel: [], entries: [],
+        }), { status: 200 })
+      }
+      return new Response(JSON.stringify(SAMPLE_QUOTA), { status: 200 })
+    })
+    vi.stubGlobal('fetch', fetchMock)
+    const refreshBtn = opened.elements.find((el) => el.type === 'button' && el.props.children === '刷新')
+    expect(refreshBtn).toBeDefined()
+    ;(refreshBtn!.props.onClick as () => void)()
+    await new Promise((r) => setTimeout(r, 10))
+    expect(fetchMock).toHaveBeenCalledTimes(2) // refreshes quota + consumption ledger
+    const quotaCall = fetchMock.mock.calls.find(([u]) => String(u) === DOUBAO_QUOTA_PATH) as [string, RequestInit] | undefined
+    expect(quotaCall).toBeDefined()
+    expect(quotaCall![1].method).toBe('POST')
+    expect((quotaCall![1].headers as Record<string, string>)['x-dsh-doubao-write']).toBe('1')
   })
 
-  it('falls back to observed trigger selection when session projection is initially unset', () => {
-    setDoubaoCatalogSnapshot(SAMPLE_CATALOG)
-    recordObservedTriggerModel('sess-blank', { provider: 'doubao', model: '5' })
+  it('renders collapsible and scrollable per-model consumption section with summary chips and clear action', async () => {
+    setDoubaoPointsSnapshotForTests(SAMPLE_QUOTA)
+    const usageFixture = {
+      ok: true,
+      updatedAt: 1,
+      totalCalls: 3,
+      measuredCount: 3,
+      totalMeasuredPoints: 14,
+      byModel: [
+        { model: 'm1', modelName: 'DeepSeek V4.1 Flash', calls: 2, points: 11 },
+        { model: 'm2', modelName: '豆包 2.2 Turbo', calls: 1, points: 3 },
+      ],
+      entries: [
+        { id: 'e3', at: 1_700_000_010_000, model: 'm2', modelName: '豆包 2.2 Turbo', points: 3, inputTokens: 800, outputTokens: 60, durationMs: 6_200 },
+        { id: 'e2', at: 1_700_000_005_000, model: 'm1', modelName: 'DeepSeek V4.1 Flash', points: 5, inputTokens: 900, outputTokens: 120, durationMs: 8_100 },
+        { id: 'e1', at: 1_700_000_000_000, model: 'm1', modelName: 'DeepSeek V4.1 Flash', points: 6, inputTokens: 700, outputTokens: 95, durationMs: 7_400 },
+      ],
+    }
+    setPointsUsageForTests(usageFixture)
+    const renderControl = () => {
+      stateCursor = 0
+      return inspectTree(
+        DoubaoComposerPointsControl({
+          sessionId: 's-usage',
+          useProjection: () => ({ next: { provider: 'doubao', model: 'm1' } }),
+          t: tZh,
+        }),
+      )
+    }
 
-    const tree = inspectTree(
-      DoubaoComposerRateControl({
-        sessionId: 'sess-blank',
-        useProjection: () => undefined,
+    // Default popover closed; open it via trigger click (open state slot index 0).
+    const closed = renderControl()
+    const trigger = closed.elements.find((el) => String(el.props.className ?? '').includes('dbq-points-trigger'))
+    ;(trigger!.props.onClick as () => void)()
+    const opened = renderControl()
+    const joined = opened.texts.join(' ')
+    expect(joined).toContain('对话模型调用消耗')
+    expect(joined).toContain('3 次 · 共耗 14 积分')
+    expect(joined).toContain('DeepSeek V4.1 Flash ×2：11 积分')
+    expect(joined).toContain('豆包 2.2 Turbo：3 积分')
+    expect(joined).toContain('-6 积分')
+    expect(joined).toContain('-3 积分')
+    expect(joined).toContain('耗时 6.2s')
+    expect(joined).toContain('入800/出60 tok')
+
+    // Scrollable list container exists with all 3 rows inside.
+    const scrollEl = opened.elements.find((el) => el.props.className === 'dbq-points-usage-scroll')
+    expect(scrollEl).toBeDefined()
+    expect(opened.elements.filter((el) => String(el.props.className ?? '') === 'dbq-points-usage-item')).toHaveLength(3)
+
+    // Toggle collapse via section header -> list hidden.
+    const headBtn = opened.elements.find((el) => el.type === 'button' && String(el.props.className).includes('dbq-points-usage-head'))
+    expect(headBtn?.props['aria-expanded']).toBe(true)
+    ;(headBtn!.props.onClick as () => void)()
+    const collapsed = renderControl()
+    expect(collapsed.elements.some((el) => el.props.className === 'dbq-points-usage-scroll')).toBe(false)
+    const headAfter = collapsed.elements.find((el) => el.type === 'button' && String(el.props.className).includes('dbq-points-usage-head'))
+    expect(headAfter?.props['aria-expanded']).toBe(false)
+
+    // Expand again and click clear -> POSTs reset to points-usage route.
+    ;(headAfter!.props.onClick as () => void)()
+    const reopened = renderControl()
+    const fetchMock = vi.fn(async () => new Response(JSON.stringify({
+      ok: true, updatedAt: 2, totalCalls: 0, measuredCount: 0, totalMeasuredPoints: 0, byModel: [], entries: [],
+    }), { status: 200 }))
+    vi.stubGlobal('fetch', fetchMock)
+    const clearBtn = reopened.elements.find((el) => el.type === 'button' && String(el.props.className).includes('dbq-points-usage-clear'))
+    expect(clearBtn).toBeDefined()
+    ;(clearBtn!.props.onClick as () => void)()
+    await new Promise((r) => setTimeout(r, 10))
+    expect(fetchMock).toHaveBeenCalledTimes(1)
+    const [url, init] = fetchMock.mock.calls[0]! as [string, RequestInit]
+    expect(String(url)).toContain('points-usage')
+    expect(init.method).toBe('POST')
+    expect(init.body).toBe(JSON.stringify({ action: 'reset' }))
+
+    expect(DOUBAO_POINTS_USAGE_PATH).toContain('points-usage')
+    // Direct store helpers work too.
+    await refreshPointsUsage()
+    await clearPointsUsage()
+  })
+
+  it('shows loading placeholder before first load and English points label after load', () => {
+    const treeLoading = inspectTree(
+      DoubaoComposerPointsControl({
+        sessionId: 's-en',
+        useProjection: () => ({ next: { provider: 'doubao', model: '5' } }),
         t: tEn,
       }),
     )
-    expect(tree.texts.join(' ')).toContain('Rate 0.65x')
+    expect(treeLoading.texts.join(' ')).toContain('Points …')
+
+    setDoubaoPointsSnapshotForTests(SAMPLE_QUOTA)
+    resetHookState()
+    const treeEn = inspectTree(
+      DoubaoComposerPointsControl({
+        sessionId: 's-en',
+        useProjection: () => ({ next: { provider: 'doubao', model: '5' } }),
+        t: tEn,
+      }),
+    )
+    expect(treeEn.texts.join(' ')).toContain('Points 490')
+  })
+
+  it('deduplicates GET loads and coalesces manual POST refreshes via shared store', async () => {
+    const fetchMock = vi.fn(async () => new Response(JSON.stringify(SAMPLE_QUOTA), { status: 200 }))
+    vi.stubGlobal('fetch', fetchMock)
+    await Promise.all([refreshDoubaoPoints(false), refreshDoubaoPoints(false)])
+    expect(fetchMock).toHaveBeenCalledTimes(1)
+    expect((fetchMock.mock.calls[0] as unknown[])[1]).toMatchObject({ method: 'GET' })
+
+    await refreshDoubaoPoints(false) // within client cooldown -> skipped
+    expect(fetchMock).toHaveBeenCalledTimes(1)
+
+    await refreshDoubaoPoints(true)
+    expect(fetchMock).toHaveBeenCalledTimes(2)
+    expect((fetchMock.mock.calls[1] as unknown[])[1]).toMatchObject({ method: 'POST' })
   })
 })
 
 describe('client apply(ctx) slot registrations', () => {
-  it('registers model label and composer right rate control alongside settings card', () => {
+  it('registers model label and composer right points control alongside settings card', () => {
     const injectedSlots: string[] = []
     const registrations: Array<{ options: Record<string, unknown>; component: unknown }> = []
 
@@ -351,15 +576,14 @@ describe('client apply(ctx) slot registrations', () => {
     expect(injectedSlots).toContain('conversation.input.right')
 
     const modelLabelReg = registrations.find((r) => r.options.name === 'conversation.input.model.label')
-    expect(modelLabelReg?.options.priority).toBe(30)
+    expect(modelLabelReg?.options.priority).toBe(-1000)
     expect(modelLabelReg?.component).toBe(DoubaoModelOptionLabel)
     const labelInjected = (modelLabelReg?.options.inject as () => { t: unknown; resolveText?: unknown })()
     expect(typeof labelInjected.t).toBe('function')
-    expect(typeof labelInjected.resolveText).toBe('function')
 
-    const rateCtrlReg = registrations.find((r) => r.options.name === 'conversation.input.right')
-    expect(rateCtrlReg?.options.id).toBe('doubao-rate')
-    expect(rateCtrlReg?.options.order).toBe(90)
-    expect(rateCtrlReg?.component).toBe(DoubaoComposerRateControl)
+    const pointsCtrlReg = registrations.find((r) => r.options.name === 'conversation.input.right')
+    expect(pointsCtrlReg?.options.id).toBe('doubao-points')
+    expect(pointsCtrlReg?.options.order).toBe(90)
+    expect(pointsCtrlReg?.component).toBe(DoubaoComposerPointsControl)
   })
 })

@@ -3,13 +3,15 @@
  *
  * Assembles three pieces and hands them to the Harness LLM seam:
  *
- *   createDoubaoShim()         loopback HTTP surface + Doubao dialect
+ *   createDoubaoShim()         loopback HTTP surface (OpenAI wire in/out)
  *   createDoubaoAdapter()      pi-ai provider registered into ctx.llm
  *   registerDoubaoQuotaRoute   read-only quota view for the settings card
  *
- * The model catalog is STATIC and REAL: Doubao accepts an explicit
- * `model_item_key`, so selecting an entry genuinely selects that model. See
- * `doubao-catalog.ts` for the four verified keys and the reasoning-effort axis.
+ * Model inference, image generation and the model catalog run on official
+ * Doubao CLI (`doubao-cli-upstream.ts`, injected via `chatImpl: cliChat` and
+ * `modelsProvider: liveCliModels`) — no /chat/completion HTTP calls and no CDP
+ * page relay. The quota card and daily check-in keep using the sealed browser
+ * cookie session over plain HTTP (`doubao-quota.ts`, `doubao-checkin.ts`).
  *
  * 参考：dsh-connect-workbuddy 的 provider 注册链路（adapter + 可配置 provider +
  *   模型发现 + webServer 只读路由），结构参照其做法。
@@ -25,7 +27,11 @@ import {
   registerDoubaoAuthRoute,
   registerDoubaoStatsRoute,
   registerDoubaoCheckinRoute,
+  registerDoubaoCliRoute,
+  registerDoubaoPointsUsageRoute,
 } from './doubao-status.ts'
+import { getPointsUsageLedger } from './doubao-points-ledger.ts'
+import { cliChat, disposeCliAcpPool, liveCliModels, refreshCliModels } from './doubao-cli-upstream.ts'
 import { DoubaoStatsTracker } from './doubao-stats.ts'
 import { setProfileOverride } from './doubao-profile.ts'
 import { invalidateQuotaCache } from './doubao-quota.ts'
@@ -40,9 +46,7 @@ import {
 } from './doubao-catalog.ts'
 import { Config, autoCheckinOf, effectiveIds, loaderSettings, profileDirOf, toolEmulationOf } from './doubao-config.ts'
 import { registerAutoCheckin } from './doubao-auto-checkin.ts'
-import { modelThrottleRemainingMs, riskCircuitRemainingMs } from './doubao-upstream.ts'
 import { writeStoredSetting, readStoredSettings, withStoredSettings } from './doubao-store.ts'
-import { liveModels, invalidateDiscovery, refreshDiscovery } from './doubao-discovery.ts'
 import type { DoubaoLoaderSettings, DoubaoSettings } from './doubao-config.ts'
 
 export const PLUGIN_ID = 'dsh-connect-doubao'
@@ -89,18 +93,22 @@ export const presentationDiag: {
 export const name = PLUGIN_ID
 
 export * from './doubao-auth.ts'
-export * from './doubao-upstream.ts'
+export * from './doubao-types.ts'
 export * from './doubao-quota.ts'
 export * from './doubao-catalog.ts'
 export * from './doubao-config.ts'
 export {
-  liveModels,
-  invalidateDiscovery,
-  refreshDiscovery,
-  discoverModels,
-  discoverAllCachedModels,
-  DISCOVERY_TTL_MS,
-} from './doubao-discovery.ts'
+  buildHeaders,
+  buildQueryUrl,
+  absorbSetCookies,
+  currentCookieValue,
+  applyRenewals,
+  invalidateRenewals,
+  doubaoBusinessCode,
+  doubaoVerifyDecisionSubtype,
+  probeAccount,
+  QUOTA_ENDPOINT,
+} from './doubao-account-http.ts'
 export { createDoubaoAdapter, DOUBAO_STREAM_IDLE_TIMEOUT_MS } from './doubao-adapter.ts'
 export {
   createDoubaoShim,
@@ -128,7 +136,14 @@ export {
   DOUBAO_AUTH_PATH,
   DOUBAO_STATS_PATH,
   DOUBAO_CHECKIN_PATH,
+  DOUBAO_CLI_PATH,
+  registerDoubaoCliRoute,
+  registerDoubaoPointsUsageRoute,
+  DOUBAO_POINTS_USAGE_PATH,
 } from './doubao-status.ts'
+export { PointsUsageLedger, pointsUsageLedger, getPointsUsageLedger, remainingPointsOfQuota, MAX_POINTS_LEDGER_ENTRIES } from './doubao-points-ledger.ts'
+export type { PointsUsageView, PointsUsageEntry, PointsUsageModelSummary, PointsCallHandle } from './doubao-points-ledger.ts'
+export { cliChat, disposeCliAcpPool, liveCliModels, refreshCliModels, cliAuthStatus, readUpstreamRateMap, rateFromTagList } from './doubao-cli-upstream.ts'
 // `Config` is re-exported (not redefined) from './doubao-config.ts' above: the
 // Loader needs it as a real schemastery schema on this entry module.
 
@@ -249,6 +264,10 @@ export function apply(ctx: DoubaoPluginContext, config: DoubaoLoaderSettings | D
       // Read live so a settings change takes effect without a host restart.
       toolEmulation: () => toolEmulationOf(current),
       stats,
+      // All model turns run on official Doubao CLI — never /chat/completion.
+      chatImpl: cliChat,
+      // Chat authenticates via Doubao CLI login; cookie session is only for quota/check-in.
+      modelsProvider: liveCliModels,
     })
     let invalidateAdapter: (() => void) | undefined
     notifyAdapters = (): void => {
@@ -263,7 +282,7 @@ export function apply(ctx: DoubaoPluginContext, config: DoubaoLoaderSettings | D
     const { adapter, invalidate, setEnabledModelIds } = createDoubaoAdapter({
       shim,
       enabledModelIds: effectiveIds(current),
-      modelsProvider: liveModels,
+      modelsProvider: liveCliModels,
       onBaseUrlReady: notifyAdapters,
     })
     invalidateAdapter = invalidate
@@ -286,13 +305,10 @@ export function apply(ctx: DoubaoPluginContext, config: DoubaoLoaderSettings | D
     // flipping it in the card takes effect on the next tick without a restart.
     const autoCheckin = registerAutoCheckin({
       enabled: () => autoCheckinOf(current),
-      // A cooldown means upstream just refused this account; a scheduled
-      // sign-in request during it would be one more strike against it. Skip
-      // the tick (without spending an attempt) until the pause is over.
-      paused: () => modelThrottleRemainingMs() > 0 || riskCircuitRemainingMs() > 0,
       onSettled: (state) => {
         ctx.logger.warn?.(
-          `dsh-connect-doubao: 自动签到 ${state.date} 结果=${state.outcome ?? 'none'} 尝试=${state.attempts}`,
+          `dsh-connect-doubao: 自动签到 ${state.date} 结果=${state.outcome ?? 'none'} 尝试=${state.attempts}`
+            + (state.outcome === 'failed' ? ` 原因=${state.reason ?? 'unknown'}` : ''),
         )
       },
     })
@@ -300,6 +316,7 @@ export function apply(ctx: DoubaoPluginContext, config: DoubaoLoaderSettings | D
     ctx.effect(() => () => {
       disposed = true
       autoCheckin.dispose()
+      disposeCliAcpPool()
       adapterRelease?.()
       directoryRelease?.()
       discoveryRelease?.()
@@ -313,7 +330,7 @@ export function apply(ctx: DoubaoPluginContext, config: DoubaoLoaderSettings | D
 
     // Populate the live HTTP model catalog asynchronously so pure browser-login
     // installs (with no desktop Preferences file) still see the full model list.
-    void refreshDiscovery().then(() => {
+    void refreshCliModels().then(() => {
       notifyAdapters()
     }).catch(() => {})
 
@@ -328,11 +345,11 @@ export function apply(ctx: DoubaoPluginContext, config: DoubaoLoaderSettings | D
     try {
       discoveryRelease = ctx.llm.registerModelDiscovery(settingsNs, async (request) => {
         if (request.provider !== undefined && request.provider !== DOUBAO_PROVIDER) return []
-        const catalog = await refreshDiscovery()
+        const catalog = await refreshCliModels()
         return enabledModelsOf(effectiveIds(current), catalog).map(model => ({
           id: model.id,
           name: model.name,
-          contextWindow: DOUBAO_CONTEXT_WINDOW,
+          contextWindow: model.contextWindow ?? DOUBAO_CONTEXT_WINDOW,
           maxTokens: DOUBAO_MAX_TOKENS,
           inputModalities: ['text' as const],
         }))
@@ -446,7 +463,6 @@ export function apply(ctx: DoubaoPluginContext, config: DoubaoLoaderSettings | D
         setProfileOverride(profileDirOf(current))
         invalidateQuotaCache()
         invalidateCheckinCache()
-        invalidateDiscovery()
       }
       setEnabledModelIds(effectiveIds(current))
       notifyAdapters()
@@ -459,8 +475,8 @@ export function apply(ctx: DoubaoPluginContext, config: DoubaoLoaderSettings | D
       try {
         const disposeQuota = registerDoubaoQuotaRoute(webCtx)
         const disposeCatalog = registerDoubaoCatalogRoute(webCtx, {
-          modelsProvider: liveModels,
-          refreshModels: async () => { await refreshDiscovery({ force: true }) },
+          modelsProvider: liveCliModels,
+          refreshModels: async () => { await refreshCliModels({ force: true }) },
           onRefreshed: notifyAdapters,
         })
         const disposeSave = registerDoubaoSaveRoute(
@@ -479,7 +495,14 @@ export function apply(ctx: DoubaoPluginContext, config: DoubaoLoaderSettings | D
         )
         const disposeAuth = registerDoubaoAuthRoute(webCtx, {
           onSignedIn: () => {
-            void refreshDiscovery({ force: true }).then(() => {
+            void refreshCliModels({ force: true }).then(() => {
+              notifyAdapters()
+            }).catch(() => {})
+          },
+        })
+        const disposeCli = registerDoubaoCliRoute(webCtx, {
+          onSignedIn: () => {
+            void refreshCliModels({ force: true }).then(() => {
               notifyAdapters()
             }).catch(() => {})
           },
@@ -488,7 +511,14 @@ export function apply(ctx: DoubaoPluginContext, config: DoubaoLoaderSettings | D
           read: () => shim?.stats() ?? stats.snapshot(0),
           reset: () => { shim?.resetStats(); if (shim === undefined) stats.reset() },
         })
-        const disposeCheckin = registerDoubaoCheckinRoute(webCtx)
+        const disposeCheckin = registerDoubaoCheckinRoute(webCtx, {
+          autoStatus: () => ({ enabled: autoCheckinOf(current), ...autoCheckin.state() }),
+          onManualSigned: (outcome) => { autoCheckin.markSigned(outcome) },
+        })
+        const disposePointsUsage = registerDoubaoPointsUsageRoute(webCtx, {
+          read: () => getPointsUsageLedger().view(),
+          reset: () => { getPointsUsageLedger().clear() },
+        })
         ctx.effect(() => () => {
           disposeQuota()
           disposeCatalog()
@@ -496,6 +526,8 @@ export function apply(ctx: DoubaoPluginContext, config: DoubaoLoaderSettings | D
           disposeAuth()
           disposeStats()
           disposeCheckin()
+          disposeCli()
+          disposePointsUsage()
         })
       } catch (error: unknown) {
         ctx.logger.error('dsh-connect-doubao: web route registration failed', error)

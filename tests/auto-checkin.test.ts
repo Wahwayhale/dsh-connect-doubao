@@ -1,4 +1,7 @@
 import { describe, expect, it, vi } from 'vitest'
+import { mkdtempSync, rmSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import { MAX_ATTEMPTS, registerAutoCheckin } from '../src/doubao-auto-checkin.ts'
 
 /** Beijing 2026-12-11 10:00 (UTC+8), i.e. past the 09:00 start gate. */
@@ -153,6 +156,92 @@ describe('auto checkin scheduler', () => {
     now += HOUR
     await handle.tick()
     expect(handle.state().outcome).toBe('signed')
+    handle.dispose()
+  })
+
+  it('settles IMMEDIATELY with outcome=failed and reason when attempt cap is hit (no extra hour wait)', async () => {
+    let now = BEIJING_10AM
+    const onSettled = vi.fn()
+    const signin = vi.fn().mockResolvedValue({
+      ok: false, alreadySigned: false, rewardAmount: 0, continuousDays: null,
+      date: null, reason: 'network_error', detail: null,
+    })
+    const handle = registerAutoCheckin({ enabled: () => true, signin, onSettled, now: () => now })
+    for (let i = 0; i < MAX_ATTEMPTS; i++) {
+      await handle.tick()
+      now += HOUR
+    }
+    // Settled right on the 3rd failing attempt (before advancing clock past it).
+    const st = handle.state()
+    expect(st.done).toBe(true)
+    expect(st.outcome).toBe('failed')
+    expect(st.reason).toBe('network_error')
+    expect(onSettled).toHaveBeenCalledTimes(1)
+    expect(onSettled.mock.calls[0]![0]).toMatchObject({ outcome: 'failed', reason: 'network_error', attempts: MAX_ATTEMPTS })
+    handle.dispose()
+  })
+
+  it('syncs a manual sign-in via markSigned so scheduler never re-pings that hour', async () => {
+    let now = BEIJING_10AM
+    const signin = okSignin()
+    const handle = registerAutoCheckin({ enabled: () => true, signin, now: () => now })
+    // Manual click succeeded in the card before auto tick ran.
+    handle.markSigned('signed')
+    await handle.tick()
+    now += 3 * HOUR
+    await handle.tick()
+    expect(signin).not.toHaveBeenCalled()
+    expect(handle.state().done).toBe(true)
+    expect(handle.state().outcome).toBe('signed')
+    handle.dispose()
+  })
+
+  it('persists attempt count & settled state across scheduler restarts (HMR / DSH restart)', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'doubao-autocheckin-'))
+    const stateFile = join(dir, 'state.json')
+    try {
+      let now = BEIJING_10AM
+      const failSignin = vi.fn().mockResolvedValue({
+        ok: false, alreadySigned: false, rewardAmount: 0, continuousDays: null,
+        date: null, reason: 'upstream_error', detail: null,
+      })
+      const h1 = registerAutoCheckin({ enabled: () => true, signin: failSignin, now: () => now, stateFile })
+      await h1.tick()
+      h1.dispose()
+      expect(failSignin).toHaveBeenCalledTimes(1)
+
+      // Restart 10 minutes later: attempt count and hourly cooldown must survive.
+      now += 10 * 60 * 1000
+      const h2 = registerAutoCheckin({ enabled: () => true, signin: failSignin, now: () => now, stateFile })
+      expect(h2.state().attempts).toBe(1)
+      await h2.tick()
+      expect(failSignin).toHaveBeenCalledTimes(1) // still inside cooldown — did not reset attempts
+      now += HOUR
+      await h2.tick()
+      expect(failSignin).toHaveBeenCalledTimes(2)
+      h2.dispose()
+
+      // Settled state also survives restart (no redundant call on next boot).
+      const okSigninMock = okSignin()
+      const h3 = registerAutoCheckin({ enabled: () => true, signin: okSigninMock, now: () => now, stateFile: join(dir, 'done.json') })
+      h3.markSigned('signed')
+      h3.dispose()
+      const h4 = registerAutoCheckin({ enabled: () => true, signin: okSigninMock, now: () => now, stateFile: join(dir, 'done.json') })
+      await h4.tick()
+      expect(okSigninMock).not.toHaveBeenCalled()
+      expect(h4.state().done).toBe(true)
+      h4.dispose()
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
+  })
+
+  it('runs an initial catch-up tick shortly after start without waiting a full minute', async () => {
+    const signin = okSignin()
+    const handle = registerAutoCheckin({ enabled: () => true, signin, initialDelayMs: 15 })
+    expect(signin).not.toHaveBeenCalled()
+    await new Promise((r) => setTimeout(r, 50))
+    expect(signin).toHaveBeenCalledTimes(1)
     handle.dispose()
   })
 })

@@ -15,11 +15,19 @@ import {
   SESSION_TTL_MS,
   continuationDelta,
   isContinuation,
+  messageTailHash,
   sessionKeyOf,
   type SessionState,
 } from '../src/doubao-session.ts'
-import { DoubaoUpstreamError, classifyDoubaoFailure, isInvalidParamFailure } from '../src/doubao-upstream.ts'
-import { buildPrompt, fitPromptToByteBudget, overflowIfOversized } from '../src/doubao-shim.ts'
+import { DoubaoUpstreamError, classifyDoubaoFailure, isInvalidParamFailure } from '../src/doubao-types.ts'
+import {
+  buildPrompt,
+  countCodePoints,
+  fitPromptToByteBudget,
+  overflowIfOversized,
+  CLI_PROMPT_MAX_BYTES,
+  CLI_PROMPT_MAX_CODEPOINTS,
+} from '../src/doubao-shim.ts'
 
 const first = { role: 'user', content: '第一句话' }
 
@@ -49,20 +57,66 @@ describe('710020202 — a continuation the server rejects', () => {
     expect(isInvalidParamFailure(overflowIfOversized(new DoubaoUpstreamError('x', 710010702), over))).toBe(false)
   })
 
-  it('fits a transcript under the byte ceiling by dropping the oldest turns', () => {
-    // 559 KB of transcript + a 139 KB tool contract is the shape that kept
-    // failing: well under the token threshold, far over the 256 KiB wall.
+  it('uses CLI-safe dual budgets by default and keeps ~170k chars of context intact', () => {
+    // ~170k Chinese chars / ~510 KB: over the legacy 211 KB cap, well inside CLI
+    // physical walls (1 MiB stdin, 262,144 code points) and inside 256k/300k windows.
     const turns = Array.from({ length: 200 }, (_, i) => ({
       role: i % 2 === 0 ? 'user' : 'assistant',
       content: `第${i}轮：` + '这是一段较长的历史内容。'.repeat(70),
     }))
-    const contract = 'x'.repeat(139_000)
+    const contract = '工具契约'.repeat(500) // realistic small contract (~2k code points)
     const fit = fitPromptToByteBudget(turns, contract)
-    const bytes = Buffer.byteLength(buildPrompt(fit.messages), 'utf8') + Buffer.byteLength(contract, 'utf8')
-    expect(bytes).toBeLessThanOrEqual(220_000)
+    const fullText = buildPrompt(fit.messages) + contract
+    expect(Buffer.byteLength(fullText, 'utf8')).toBeLessThanOrEqual(CLI_PROMPT_MAX_BYTES)
+    expect(countCodePoints(fullText)).toBeLessThanOrEqual(CLI_PROMPT_MAX_CODEPOINTS)
+    expect(fit.dropped).toBe(0)
+    expect(fit.messages).toHaveLength(200)
+
+    // With a huge 139k-code-point contract appended, total still stays inside both walls.
+    const bigContract = 'x'.repeat(139_000)
+    const fitBig = fitPromptToByteBudget(turns, bigContract)
+    const fullBig = buildPrompt(fitBig.messages) + bigContract
+    expect(Buffer.byteLength(fullBig, 'utf8')).toBeLessThanOrEqual(CLI_PROMPT_MAX_BYTES)
+    expect(countCodePoints(fullBig)).toBeLessThanOrEqual(CLI_PROMPT_MAX_CODEPOINTS)
+    expect(fitBig.dropped).toBeGreaterThan(0)
+    expect(fitBig.messages[fitBig.messages.length - 1]!.content).toContain('第199轮')
+  })
+
+  it('drops the oldest turns and never drops the current question under an explicit budget', () => {
+    const turns = Array.from({ length: 200 }, (_, i) => ({
+      role: i % 2 === 0 ? 'user' : 'assistant',
+      content: `第${i}轮：` + '这是一段较长的历史内容。'.repeat(70),
+    }))
+    const contract = 'x'.repeat(50_000)
+    const fit = fitPromptToByteBudget(turns, contract, 220_000, 150_000)
+    const fullText = buildPrompt(fit.messages) + contract
+    expect(Buffer.byteLength(fullText, 'utf8')).toBeLessThanOrEqual(220_000)
+    expect(countCodePoints(fullText)).toBeLessThanOrEqual(150_000)
     expect(fit.dropped).toBeGreaterThan(0)
-    // The turn being answered is never dropped.
     expect(fit.messages[fit.messages.length - 1]!.content).toContain('第199轮')
+  })
+
+  it('invalidates continuation when the remembered tail position was rewritten (e.g. compaction)', () => {
+    const msgs = [
+      { role: 'user', content: 'u1' },
+      { role: 'assistant', content: 'a1' },
+      { role: 'user', content: 'u2' },
+    ]
+    const store = new ConversationStore()
+    // Shim remembers msgs.length + 1 (=4) and tailHash of msgs[2] ('u2')
+    store.remember('k', 'conv-1', 4, Date.now(), undefined, messageTailHash(msgs[2]))
+    const st = store.get('k')
+    // Normal growth: [u1, a1, u2, a2, u3] -> index messageCount - 2 = 2 is still u2
+    expect(isContinuation([...msgs, { role: 'assistant', content: 'a2' }, { role: 'user', content: 'u3' }], st)).toBe(true)
+    // Rewritten/compacted transcript of length 5 (> messageCount 4) whose index 2 is no longer u2:
+    const compacted = [
+      { role: 'user', content: 'checkpoint summary of earlier conversation' },
+      { role: 'assistant', content: 'ack' },
+      { role: 'user', content: 'different middle message' },
+      { role: 'assistant', content: 'a2' },
+      { role: 'user', content: 'u3' },
+    ]
+    expect(isContinuation(compacted, st)).toBe(false)
   })
 
   it('leaves a transcript that already fits untouched', () => {

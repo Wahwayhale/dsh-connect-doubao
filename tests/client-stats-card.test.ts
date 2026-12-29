@@ -265,7 +265,7 @@ describe('DoubaoQuotaCard session stats & token usage rendering', () => {
     expect(joinedZh).toContain('活跃会话 2')
     expect(joinedZh).toContain('13.6k')
     expect(joinedZh).toContain('420ms')
-    expect(joinedZh).toContain('48.5 tok/s')
+    expect(joinedZh).toContain('首字 420ms · 平均整轮 2.00s')
     expect(joinedZh).toContain('56.2k / 256.0k')
 
     const loadedEn = renderCard(tEn)
@@ -273,6 +273,7 @@ describe('DoubaoQuotaCard session stats & token usage rendering', () => {
     expect(joinedEn).toContain('Session stats & token usage')
     expect(joinedEn).toContain('2 active sessions')
     expect(joinedEn).toContain('Last upstream window')
+    expect(joinedEn).toContain('TTFT 420ms · avg turn 2.00s')
 
     const resetBtn = loadedZh.elements.find(
       (el) => el.type === 'button' && String(el.props.children) === '清零统计',

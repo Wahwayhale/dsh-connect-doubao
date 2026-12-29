@@ -31,6 +31,7 @@ import {
   DOUBAO_AUTH_PATH,
   DOUBAO_AUTO_CHECKIN_FIELD,
   DOUBAO_CHECKIN_PATH,
+  DOUBAO_CLI_PATH,
   DOUBAO_STATS_PATH,
   autoCheckinOf,
   classifyQuotaView,
@@ -47,6 +48,7 @@ import type {
   DoubaoCatalogView,
   DoubaoModelEntry,
   DoubaoCheckinView,
+  DoubaoCliView,
   DoubaoQuotaView,
   DoubaoStatsView,
   DoubaoSignedInView,
@@ -236,6 +238,26 @@ function formatRatePercent(rate: number | null): string {
   return `${Math.round(rate * 100)}%`
 }
 
+/** Human-readable auto-checkin status line under the toggle (pure & testable). */
+export function autoCheckinStatusText(
+  view: DoubaoCheckinView | undefined,
+  t: Translate,
+): { text: string; error: boolean } | null {
+  const auto = view?.auto
+  if (auto === undefined || !auto.enabled) return null
+  if (auto.outcome === 'failed') {
+    const reasonKey = `checkin.reason.${auto.reason ?? 'upstream_error'}` as DoubaoCardKey
+    const reasonText = auto.reason !== null && auto.reason !== undefined && t(reasonKey) !== reasonKey
+      ? t(reasonKey)
+      : t('checkin.reason.upstream_error')
+    return { text: t('checkin.auto.lastFailed', { reason: reasonText }), error: true }
+  }
+  if (auto.outcome === 'signed') return { text: t('checkin.auto.lastSigned'), error: false }
+  if (view?.state === 'signed' || auto.outcome === 'already') return { text: t('checkin.signed'), error: false }
+  if (auto.attempts > 0) return { text: t('checkin.auto.retrying', { attempts: auto.attempts }), error: false }
+  return { text: t('checkin.auto.pending'), error: false }
+}
+
 /**
  * The trailing half of a bar's meta line: when the instant is known, when it
  * is not, or why it is not.
@@ -347,6 +369,117 @@ function tierLabel(tier: number, t: T): string | undefined {
   if (tier === 1) return t('models.tierThink')
   if (tier === 3) return t('models.tierExpert')
   return undefined
+}
+
+/**
+ * Official Doubao CLI model-backend status + QR login block.
+ *
+ * Kept as its own component so its hooks never shift `DoubaoQuotaCard`'s hook
+ * order, and polls ONLY while a QR login is pending (`loginPending === true`).
+ */
+export function DoubaoCliSection(props: { t: T; canWrite: boolean }): ReactElement {
+  const { t, canWrite } = props
+  const [view, setView] = useState<DoubaoCliView | undefined>(undefined)
+  const [busy, setBusy] = useState(false)
+  const [error, setError] = useState<string | null>(null)
+
+  const load = useCallback(async (): Promise<void> => {
+    try {
+      const response = await fetch(DOUBAO_CLI_PATH, {
+        method: 'GET',
+        headers: { accept: 'application/json' },
+      })
+      if (!response.ok) throw new Error(`HTTP ${String(response.status)}`)
+      const data = await response.json() as DoubaoCliView
+      // Ignore malformed/foreign route responses instead of clobbering state.
+      if (typeof data.loginPending !== 'boolean') return
+      setView(data)
+      setError(null)
+    } catch (err: unknown) {
+      setError((err as Error)?.message ?? 'unknown')
+    }
+  }, [])
+
+  useEffect(() => { void load() }, [load])
+
+  const loginPending = view?.loginPending === true
+  useEffect(() => {
+    if (!loginPending) return
+    const timer = setInterval(() => { void load() }, 2000)
+    return () => clearInterval(timer)
+  }, [loginPending, load])
+
+  const post = useCallback(async (action: 'login' | 'cancel-login'): Promise<void> => {
+    setBusy(true)
+    setError(null)
+    try {
+      const response = await fetch(DOUBAO_CLI_PATH, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', ...WRITE_HEADERS },
+        body: JSON.stringify({ action }),
+      })
+      const data = await response.json() as DoubaoCliView
+      if (!response.ok || typeof data.loginPending !== 'boolean') {
+        throw new Error(`HTTP ${String(response.status)}`)
+      }
+      setView(data)
+    } catch (err: unknown) {
+      setError((err as Error)?.message ?? 'unknown')
+    } finally {
+      setBusy(false)
+    }
+  }, [])
+
+  return (
+    <div className="dbq-section">
+      <div className="dbq-section-title">
+        <span>{t('cli.title')}</span>
+        <span className="dbq-count">
+          {view === undefined ? t('cli.unknown') : view.loggedIn ? t('cli.loggedIn') : t('cli.signedOut')}
+        </span>
+      </div>
+      <div className="dbq-state">
+        <span className={`dbq-dot${view?.loggedIn ? '' : ' dbq-warn'}`} />
+        <span className="dbq-state-text">
+          {view?.loggedIn ? t('cli.loggedIn') : loginPending ? t('cli.logging') : t('cli.signedOut')}
+        </span>
+      </div>
+      {view?.version != null && view.version !== '' && (
+        <div className="dbq-profile">{t('cli.version', { version: view.version })}</div>
+      )}
+      <div className="dbq-note">{t('cli.note')}</div>
+      {loginPending && (
+        <div style={{ margin: '8px 0' }}>
+          {view?.qrDataUrl != null && view.qrDataUrl !== '' ? (
+            <img
+              src={view.qrDataUrl}
+              alt={t('cli.title')}
+              style={{ width: 200, height: 200, display: 'block', background: '#ffffff', padding: 4, borderRadius: 8 }}
+            />
+          ) : (
+            <div className="dbq-note">{t('cli.logging')}</div>
+          )}
+          <div className="dbq-note">{t('cli.qrHint')}</div>
+        </div>
+      )}
+      <div className="dbq-actions">
+        <button
+          type="button"
+          className="dbq-btn dbq-primary"
+          onClick={() => void post('login')}
+          disabled={!canWrite || busy || loginPending}
+        >
+          {loginPending ? t('cli.logging') : t('cli.login')}
+        </button>
+        {loginPending ? (
+          <button type="button" className="dbq-btn" onClick={() => void post('cancel-login')} disabled={busy}>
+            {t('cli.cancelLogin')}
+          </button>
+        ) : null}
+      </div>
+      {error !== null && <span className="dbq-error">{error}</span>}
+    </div>
+  )
 }
 
 export function DoubaoQuotaCard(props: DoubaoCardProps): ReactElement {
@@ -527,7 +660,7 @@ export function DoubaoQuotaCard(props: DoubaoCardProps): ReactElement {
       // The write answers with a fresh view; fall back to a re-read so the
       // numbers on screen always follow the sign-in that just happened.
       if (outcome.view !== undefined) setCheckin(outcome.view)
-      else if (outcome.ok) await loadCheckin()
+      else await loadCheckin()
     } catch {
       setCheckinNotice(t('checkin.reason.network_error'))
     } finally {
@@ -836,6 +969,7 @@ export function DoubaoQuotaCard(props: DoubaoCardProps): ReactElement {
         <span className="dbq-title">{t('card.title')}</span>
         <span className="dbq-sub">{t('card.subtitle')}</span>
       </div>
+      <DoubaoCliSection t={t} canWrite={canWrite} />
 
       {/* ---- quota ---- */}
       <div className="dbq-section">
@@ -987,7 +1121,11 @@ export function DoubaoQuotaCard(props: DoubaoCardProps): ReactElement {
                 <span className="dbq-figure">
                   {t('stats.latencyValue', {
                     ttft: formatLatencyMs(stats.totals.avgTtftMs),
-                    tps: stats.totals.avgTps === null ? '--' : String(stats.totals.avgTps),
+                    duration: formatLatencyMs(
+                      stats.totals.succeeded > 0
+                        ? Math.round(stats.totals.totalDurationMs / stats.totals.succeeded)
+                        : null,
+                    ),
                   })}
                 </span>
               </div>
@@ -1079,6 +1217,14 @@ export function DoubaoQuotaCard(props: DoubaoCardProps): ReactElement {
               ? t('checkin.continuous', { days: checkin.continuousDays })
               : null}
           </span>
+          <button
+            type="button"
+            className="dbq-btn"
+            onClick={() => void loadCheckin()}
+            disabled={checkinBusy}
+          >
+            {t('checkin.refresh')}
+          </button>
         </div>
 
         <label className="dbq-model">
@@ -1093,6 +1239,11 @@ export function DoubaoQuotaCard(props: DoubaoCardProps): ReactElement {
           </span>
         </label>
         <div className="dbq-note">{autoOn ? t('checkin.auto.note') : t('checkin.auto.offNote')}</div>
+        {(() => {
+          const status = autoCheckinStatusText(checkin, t)
+          if (status === null) return null
+          return <div className={status.error ? 'dbq-error' : 'dbq-note'}>{status.text}</div>
+        })()}
         {autoError !== null && <span className="dbq-error">{autoError}</span>}
       </div>
       {/* ---- account status ---- */}
@@ -1140,6 +1291,7 @@ export function DoubaoQuotaCard(props: DoubaoCardProps): ReactElement {
             {authBusy ? t('auth.relogining') : t('auth.relogin')}
           </button>
         </div>
+        <div className="dbq-note">{t('auth.note')}</div>
         {authError !== null && <span className="dbq-error">{authError}</span>}
       </div>
 

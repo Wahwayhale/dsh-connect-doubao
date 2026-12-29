@@ -4,6 +4,76 @@
 
 ---
 
+## 1.0.0 — 2026-12-29
+
+> **首个正式版（1.0.0）**：模型与工具链整体切换为**官方豆包 CLI（`@bytedance/doubao-cli`）**，彻底移除老 `/chat/completion` Cookie 直连、CDP 页面中转、`tool_local` 与客户端缓存发现；在此之上完成常驻 ACP 会话池提速、上下文窗口对齐上游与防溢出护栏、原生输出速度（TPS）失真修复、对话框模型倍率与积分余额/按模型调用消耗展示，以及自动签到全链路加固。已在 DSH `0.4.0-rc.1` 真机验证；声明的 `engines.dsh` 与 `peerDependencies` 范围保持不变。
+
+### 1. 上游整体切换为官方豆包 CLI，彻底清理老方案
+
+- **模型推理、生图、模型目录全部走官方 CLI**：新增 `src/doubao-cli-upstream.ts`，优先直连原生 `doubao.exe`（`DOUBAO_CLI_NO_UPDATE_CHECK=1`，禁用自动升级检查），对话读取 `--output-format stream-json` 的 NDJSON 事件流（`system/init`、`stream_event`、`assistant`、`result`），多轮续聊使用数字 `conversation_id`（`--resume`）并在死会话（`712017001` / 数据不存在）时用全量历史自动重开；推理强度按 CLI 模型声明的 `efforts` 收敛（`low/medium/high/xhigh/max`），模型选择器逐模型下发档位。
+- **Cookie 会话收缩为只服务额度与签到**：删除 `src/doubao-upstream.ts`（2,765 行 `/chat/completion` 直连）、`src/doubao-browser-relay.ts`（CDP 页面中转）、`src/doubao-discovery.ts`（客户端缓存/IndexedDB 发现）以及 `tool_local` 任务应答、旧的请求频率 8 秒排队、风控阶梯冷却与指纹对齐逻辑。Cookie 会话继续由浏览器扫码取得并用 Windows DPAPI 密封在本机，仅用于 `/quota/summary` 额度读取与每日签到 HTTP 调用（抽出共享的 `src/doubao-account-http.ts` 处理 Cookie 头与滚动 `msToken` 持久化）。
+- **卡片内扫码登录 CLI**：设置卡片顶部新增官方豆包 CLI 登录区块（`DoubaoCliSection`），展示 CLI 版本与在线登录状态（`doubao auth status --verify`），支持直接在卡片里生成登录二维码、扫码并在卡片轮询完成登录；未登录 CLI 时卡片明确引导登录，登录后对话立即可用（不依赖 Cookie 会话）。
+- **工具调用模拟保留并减负**：沿用 `buildToolContract` / `parseToolCalls` 把模型输出的 `doubao-tool` 代码围栏解析为 DSH 原生 `tool_calls`（支持紧贴正文、单行围栏、JSON 字符串内嵌三反引号不误截断；过滤未声明工具）。子进程 `cwd` 固定在隔离目录 `~/.dsh/doubao-cli-workspace`（内置说明用 `AGENTS.md`），权限为 `ask_always` 并附加「禁止调用 CLI 自带本地 Bash/文件工具」约束，实际文件/命令操作全部由 DSH 宿主执行。`toolEmulation` 开关（默认开启）实时读取生效。
+- **续聊免重发完整工具契约**：`SessionState` 记录工具契约指纹 `contractHash`。仅新会话首轮或工具列表变化（哈希不一致）时发送完整 schema 契约；普通续聊只发送增量消息加一行短提醒（约 40 字），工具围栏解析保持开启，`resolveChatUsage` 也只统计本轮真正发出的契约部分，减少在豆包客户端历史里反复刷工具说明。
+- **诊断命令同步重写**：`doctor`（`src/cli-doctor.ts`）与 `probe`（`src/cli-probe.ts`）改为**不消耗任何推理额度的只读检查**，核对 CLI 二进制与在线登录、CLI 模型目录、Cookie 会话、账号接口、额度与签到状态读取；旧的 `--fingerprint`、`--relay`、`--verify` 等仅适用老直连的参数已随老方案移除。
+
+### 2. 输出提速：常驻 ACP 会话池（`src/doubao-acp-pool.ts`）+ 安全 `-p` 兜底
+
+- **实测瓶颈**：旧路径每轮新起 `doubao -p` 进程，首轮 `system/init` 进程初始化实测高达 **12.5 秒**，首字 TTFT **19.1 秒**、整轮 **21.4 秒**，文本在末尾 0.3–0.4 秒集中吐完且末段到 `result` 还有约 2 秒收尾汇总。改用官方 ACP 常驻会话（`doubao acp serve`）后，进程初始化 + `session/new` + 档位设置一次性约 1.6 秒，热会话首轮 TTFT 实测 **4.4–5.1 秒**、整轮 **6.6–8.2 秒**（多段 `agent_message_chunk` 流式推送）；通过完整 shim SSE 链路 E2E 实测首轮 TTFT **4.69 秒**、整轮 **6.59 秒**。
+- **热池管理规则**：
+  - 每个热会话独占一个 ACP 子进程（LRU 上限 **3** 个、空闲 **20 分钟**淘汰并杀进程树；DSH 退出或插件卸载/热载时全部清理，不留孤儿进程）；模型与推理强度通过 `session/set_config_option`（内部走 `chat.setModel(..., sessionOnly: true)`）按会话隔离设置，只在变更时才发 RPC。
+  - 实测同一账号并发跑两个会话反而更慢（20.9 秒 vs 顺序约 17.6 秒），因此 prompt 执行继续走全局串行队列 `enqueueCliTurn` 避免账号侧限速竞争。
+  - **严格续聊门控**：仅当 shim 判定 `continueConversation: true` 且热进程存活时复用热会话并只发增量；本地压缩/回退/改写后旧热会话立即销毁，新建会话发全量历史。热进程因淘汰/重启不在内存（冷池续聊）时自动用 `fallbackPrompt` 重放全量历史，上下文无损。
+  - **会话 ID 兼容**：从 CLI `db_storage.json` 的 `acp:session:<uuid>` 记录读取数字云端 `conversationId` 返回给 shim 记账。
+  - **权限与中断**：`clientCapabilities.fs=false / terminal=false`、`mcpServers: []`、`ask_always`，对 `session/request_permission` 一律自动回 `cancelled`，其余未知 client 请求回 `-32601` 绝不挂起；支持 `session/cancel` 用户取消与超时强制退役杀进程。
+- **`-p` 无缝兜底**：文本默认走 ACP 热池；若在**尚未向用户吐出任何文字**前 ACP 失败（子进程退出、RPC 异常等），自动改用 `-p` 在全新云端线程发送 `fallbackPrompt`（不带 `--resume`，避免向 ACP 已提交过的线程重复追加）；已吐出文字则直接报错、绝不重发。`image-gen` 生图继续走已验证的 `-p` 路径（Seedream 提示包装 + 短链/轨迹/`--export` 三级图片地址提取与本地落盘）。
+
+### 3. 输出速度（TPS）失真根治：原生统计平滑发送 + 卡片展示真实耗时
+
+- **根因（源码核实）**：豆包 CLI 文本是集中倾倒而非逐 token 解码，而 DSH 原生 `sessionStats` 投影按 `sum(usage.outputTokens) ÷ sum(assistant/message.time − firstTokenDelta.time)` 计算「输出速度（TPS）」。工具模拟攒段后 shim 在 1ms 内一次性发出一大段正文加 `finish`，导致 **347 token 算出 347,000 tok/s**（或几千 tok/s）。又不能不报 `outputTokens`（`dsh-token-meter` 精确上下文计量与压缩依赖它）。
+- **真实发送节流平滑（零假数据）**：`doubao-shim.ts` 新增 `computePacedWindowMs` 与 `splitTextForPacing`（按 Unicode 码点切分不拆 emoji）。先算好本轮 `usage`，再把思考、可见正文（工具模拟先解析掉围栏）与工具调用参数按目标 `STREAM_TARGET_TPS = 45 tok/s` 的真实时间表均匀发出（纯文本窗口上限 **8 秒**、工具调用轮上限 **0.9 秒**、最小窗口 24ms），窗口闭合后再发 `finish` 与 `usage`。用户在屏幕上看到的是连续打字流而不是冻结十几秒后糊一整屏，DSH 实测 `decodeMs` 正好是真实发送窗口，`TPS` 稳定落在约 45 tok/s（封顶场景也在合理区间）。通过真实 `PiAiAdapter` 流实测：集中正文 `44.9 tok/s`、工具调用轮 `44.5 tok/s`。
+- **插件统计卡片同步修正**：卡片「响应速度」行改为展示纯墙钟事实 **首字 TTFT + 平均整轮耗时**，不再展示容易误读的单值 tok/s；插件统计 API 的 `tps` / `avgTps` 改为按端到端总耗时 `durationMs` 计算有效吞吐（独立累计 `tpsDurationMs` / `tpsTokens`，不受失败请求耗时稀释；非流式 `tps` 不再为 `null`），过时的工作任务窗口提示文案一并清理。
+
+### 4. 上下文容量对齐上游与及时压缩、防「爆」护栏
+
+- **上下文窗口逐模型对齐上游**：上游菜单 `model_extra_params.total_window_size` 实测豆包系（`9` Auto、豆包 2.2 Turbo、豆包 2.1 Lite 等）为 **256,000 tokens**，`person-*` 第三方模型（DeepSeek V4.1 Flash、Kimi K3.2 Flash、Qwen 4 Max、GLM 等）为 **300,000 tokens**。`DoubaoModelInfo.contextWindow` 逐模型下发（本地 `menuConfV2` 只读读取 + `person-*` 300k / 其余 256k 规则兜底），`doubao-adapter.ts` 与模型发现接口均使用逐模型窗口（替代旧统一写死的 128k）。
+- **及时压缩与三道防溢出护栏**：
+  1. 配合 DSH 原生 `compaction-basic` 在窗口到达阈值前（默认策略留约 32,768 tokens 余量，`minSummaryTokens` 自检公式在 256k/300k 下均核对通过）自动压缩本地历史；上游豆包线程自身也有自动压缩兜底，确认溢出时 DSH 自动压缩重试。
+  2. **全量 prompt 双上限裁剪**（`fitPromptToByteBudget`）：CLI 物理硬墙为 **1 MiB stdin** 与 **262,144 Unicode 码点**，默认安全预算设为 **880,000 字节 且 235,000 码点**，优先丢最旧轮次、单条超限截断头部保留当前提问尾部——替代旧 211KB 一刀切上限（不再把中文全量重发过早砍到约 7 万字），同时远离两堵硬墙。
+  3. **前缀指纹防新旧上下文叠加**：`isContinuation` 增加 `SessionState.tailHash` 指纹校验已同步位置的消息内容。一旦 DSH 本地压缩（即使压缩后消息条数没变少）、回退或改写了历史，立即识别前缀已变、**放弃续接旧云端线程**改用干净历史开新线程（ACP 池同样走新会话全量重放），杜绝新旧上下文叠加撑爆云端。溢出错误归类 `CONTEXT_WINDOW_EXCEEDED` 驱动宿主溢出恢复。
+
+### 5. 模型倍率标签与积分余额 / 对话模型调用消耗展示
+
+- **模型倍率（`rate`）数据管道打通**：从本地菜单缓存 `menuConfV2` 的 `tag_list` 解析官方倍率标签原文（`rateFromTagList`）：纯数字倍率（含大写 `0.76X` 归一化为 `0.76x`）标 `ratio`，带活动文案的（如 `限时优惠 0.05x`、`1214 更新 0.01x`、`新上线 0.08x`）保留原文标 `promo`；非倍率文案（如 `小额免费`）不作倍率展示。`toCliModelInfoList` 挂载 `rate`，`liveCliModels()` 在命中内存缓存时也实时补挂最新标签，`/catalog` 自动携带 `rate`。倍率仅作展示，不参与计费。
+- **模型选择器与下拉列表显示倍率**：
+  - 模型选择器按钮（`placement === 'trigger'`）显示紧凑数字倍率小标签（如 `0.01x`、`0.05x`），悬停提示显示完整标签原文；下拉选项行与设置卡片模型清单显示完整标签（含活动文案）。
+  - **`single` 标签槽位非破坏组合**：`conversation.input.model.label` 是 `priority` 数值最小者胜出的单席位槽位（实测被其他组件以 `-105` 占据时 `priority: 30` 会被静默遮住）。现以 `priority: -1000` 胜出，并在注册时捕获原胜出组件 `PrevLabel` 及其注入参数（过滤本插件 `registrant` 防止热载自递归）：**豆包模型渲染我们的倍率标签，非豆包模型原样渲染回原组件**（不抢占/破坏 WorkBuddy 等其他插件模型的自定义标签）。
+- **对话框积分余额胶囊（`src/client/DoubaoPointsControl.tsx`）**：`conversation.input.right` 槽位由原倍率胶囊替换为 `DoubaoComposerPointsControl`，仅在当前会话使用豆包模型时显示 `积分 {余额}`（英文 `Points {value}`）：优先使用上游官方字段 `quota_remaining_amount`（已在 `doubao-quota.ts` 解析），回退使用 `/quota` 的 `available` / 窗口 `totalAmount - usedAmount` 剩余求和；剩余 ≤10% 时琥珀色低余额提醒。点击弹出明细层：可用积分总额与进度条、套餐名、套餐/赠送额度各窗口剩余与已用/总量及到期或「开始使用后计时」说明、手动「刷新」按钮（`POST /quota` 强制刷新）；挂载期间每 5 分钟自动静默刷新一次余额，弹层打开时每 5 秒刷新一次本地消耗记录。
+- **对话模型调用积分消耗（可折叠 + 可上下滚动）**：积分弹层内新增「对话模型调用消耗」折叠区（标题显示 `{次数} 次 · 共耗 {总积分} 积分`，点击展开/收起，默认展开），内含各模型汇总小标签和**限高可上下滚动的明细列表**（`max-height: 180px; overflow-y: auto`，最新在上，每行显示模型名、`-X 积分`、时间、耗时秒数与估算输入/输出 token），以及「清空消耗记录」按钮。
+- **消耗积分按账户差值实测（`src/doubao-points-ledger.ts`）**：实测上游 `used_amount` 与 `quota_remaining_amount` 在每轮对话后立即按整数积分更新入账，而 CLI `result` 事件不含扣费字段，因此每次调用前并发读取账户剩余积分（绕过缓存直读，0ms 增加 TTFT）、响应结束（SSE `res.end()` / 非流式响应返回）后后台再读差值作为本轮扣减积分（实测确认后置读取挂起时 HTTP 响应已正常返回，不拖慢回复也不影响 TPS）。失败/取消调用不记录；整数结算下不足 1 积分的微调可能记为 `0`（不虚报）；记录保存在内存环形缓冲（最多 100 条），经 `/plugins/dsh-connect-doubao/points-usage`（与 `/quota` 同源安全守卫，GET 读账本、POST `{"action":"reset"}` 清空）提供给前端。
+
+### 6. 自动签到全链路体检与六项加固
+
+- **界面不再黑盒**：`/checkin` 路由 GET/POST 响应新增 `auto` 调度状态（`enabled`、`attempts`、`lastAttemptAt`、`done`、`outcome`、`reason`）。设置卡片在自动签到开关下方显示当天真实执行状态（今日已由自动签到完成 / 今日已签到 / 尚未执行 / 已尝试 N 次待重试 / 具体失败原因红字提示可手动补签），并新增「刷新签到状态」按钮（保持卡片「打开时读取、按需手动刷新、不做后台轮询」的既有约定）。
+- **重试耗尽立即正确结算**：修掉旧版第 3 次失败后还要多等 1 小时才标记结束、且 `outcome` 为 `null`（日志显示 `结果=none`）的问题。现在第 3 次失败当场结算 `outcome = 'failed'` 并记录 `reason`，`onSettled` 日志附带具体原因。
+- **手动签到与调度器同步**：手动点击「立即签到」成功或返回已签到后，路由调用 `autoCheckin.markSigned(outcome)` 将调度器当天标记为已完成，不再到整点重复补发请求。
+- **15 秒超时与错误归类**：活动 HTTP 请求（`postCampaign`）统一加 `AbortSignal.timeout(15_000)`，网络异常/超时不再让按钮卡死「签到中…」数分钟，而是返回结构化 `reason: 'network_error'`（卡片显示「网络不可达」，调度器按小时重试）；分类器补认 `710012001`（会话被拒绝）为 `login_expired`（与额度接口一致，直接提示重新登录并停止当天无效重试）。
+- **跨重启/热载持久化每日预算**：`DayState`（含 `reason`）原子写入 `~/.dsh/dsh-connect-doubao-autocheckin.json`，插件热载或 DSH 重启后保留当天已尝试次数、间隔计时与已完成标记，不再反复清零重打；调度器启动后默认 3 秒（`INITIAL_TICK_DELAY_MS`）先做一次补检（09:00 后且当天未完成时），不必干等首分钟。任何注入测试时钟或自定义 `signin` 的调用默认关闭文件持久化，单测绝不读写真实用户状态文件。
+
+### 7. 兼容性与工程清理
+
+- 保留浅/深色宿主 `--dsw-*` 主题 token 卡片与 `--dsw-*` 校验回归，新增积分弹层/消耗列表样式同样全部走 `--dsw-*` token 与 `.dbq-` 作用域，无硬编码裸 hex。
+- 多语言文案同步扩充（zh + en 共 162 键，`check-locale-literals.mjs` 通过）。
+- 清理随老方案退役的 17 个老测试文件与 6 个老方案专用探针脚本；新增覆盖 CLI 上游、ACP 热池、流式平滑 TPS、积分账本、积分胶囊 UI、自动签到加固的测试文件。客户端 bundle 保持 `window.__ModuleLoader__.load` 包裹的 CommonJS 格式，`react`、`react-dom` 等仅外部引用不内联。
+- `engines.dsh`（`>=0.3.0-rc.1 <0.4.0 || >=0.4.0-0 <0.5.0-0`）与官方包 `peerDependencies` 声明保持不变；仅支持 Windows x64（Cookie 会话用 Windows DPAPI 密封）。
+
+### 验证
+
+- `npm run check` 全绿：双端 typecheck + `tsdown` 干净构建 + **28 个测试文件、281 个测试全部通过** + 多语言 162 键校验通过；另通过 `scripts/client-bundle-smoke.mjs`（客户端产物格式冒烟）与 `publish-checklist.mjs` / `validate-submission.mjs`。
+- 在真实 DSH `0.4.0-rc.1` 桌面宿主内热载验证：官方 CLI 对话/续聊/工具围栏/生图、额度与签到读取、自动签到热载后 3 秒首检幂等落定并持久化、模型窗口 300k/256k 下发、出站平滑后原生速率统计稳定、浏览器内 `/catalog` 返回 200 且倍率标签挂载到选择器槽位。
+
+---
+
 ## 0.9.0 — 2026-12-29
 
 > 汇总 `0.8.9` 之后的两项社区改进：设置卡片接入宿主浅色/深色主题（PR #61，关闭 Issue #38）与 `710022004` 语义推理人机验证判定识别（PR #62，关闭 Issue #53）。适用宿主范围不变：DSH 0.3 与 0.4（已在 DSH `0.4.0-rc.1` 实测）。

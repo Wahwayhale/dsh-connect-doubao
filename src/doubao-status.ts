@@ -22,10 +22,10 @@ import {
 } from './doubao-auth.ts'
 import { browserLogin } from './doubao-auth-browser.ts'
 import { doubaoCatalogEntries, type DoubaoModelInfo } from './doubao-catalog.ts'
-import { DOUBAO_CHECKIN_PATH, doubaoCheckinView, doubaoSignin, invalidateCheckinCache } from './doubao-checkin.ts'
+import { DOUBAO_CHECKIN_PATH, doubaoCheckinView, doubaoSignin, invalidateCheckinCache, type DoubaoCheckinView } from './doubao-checkin.ts'
 export { DOUBAO_CHECKIN_PATH } from './doubao-checkin.ts'
-import { invalidateDiscovery } from './doubao-discovery.ts'
-import { invalidateBrowserFingerprint, invalidateRenewals } from './doubao-upstream.ts'
+import { invalidateBrowserFingerprint, invalidateRenewals } from './doubao-account-http.ts'
+import { cancelCliLogin, cliLoginSnapshot, startCliLogin } from './doubao-cli-upstream.ts'
 import type { DoubaoCatalogEntry } from './doubao-catalog.ts'
 import type { DoubaoStatsView } from './doubao-stats.ts'
 
@@ -37,6 +37,9 @@ export const DOUBAO_CATALOG_PATH = '/plugins/dsh-connect-doubao/catalog'
 
 /** Route serving live runtime session & token usage statistics. */
 export const DOUBAO_STATS_PATH = '/plugins/dsh-connect-doubao/stats'
+
+/** Route serving CLI login status and starting/cancelling QR login. */
+export const DOUBAO_CLI_PATH = '/plugins/dsh-connect-doubao/cli'
 
 /** Hostnames an inbound browser request may come from. */
 const LOOPBACK_HOSTS = new Set(['127.0.0.1', 'localhost', '[::1]'])
@@ -180,6 +183,8 @@ export interface DoubaoQuotaView {
    * amounts at all — a percentage-only plan must not be shown as "0".
    */
   available: number | null
+  /** Official `quota_remaining_amount` remaining points when reported, else `available`. */
+  remainingPoints: number | null
   fetchedAt: number
   error: string | null
   errorKind?: 'request_rejected' | 'risk_challenge'
@@ -258,6 +263,7 @@ export async function doubaoQuotaView(options: { force?: boolean } = {}): Promis
         .filter((window): window is QuotaWindowView => window !== null),
     },
     available: remainingTotal(quota),
+    remainingPoints: quota.remainingPoints ?? remainingTotal(quota),
     fetchedAt: quota.fetchedAt,
     error: quota.error ?? null,
     ...(quota.errorKind === undefined ? {} : { errorKind: quota.errorKind }),
@@ -401,6 +407,51 @@ export function registerDoubaoSaveRoute(
           error: safeMessage(error),
         })
       }
+    },
+  })
+}
+
+/** Route serving per-model-call measured points consumption records. */
+export const DOUBAO_POINTS_USAGE_PATH = '/plugins/dsh-connect-doubao/points-usage'
+
+/** Register the read-only points-usage ledger route (GET view, POST `{action:'reset'}` clears). */
+export function registerDoubaoPointsUsageRoute(
+  ctx: { webServer: WebServerLike },
+  deps: {
+    read: () => import('./doubao-points-ledger.ts').PointsUsageView
+    reset: () => void
+  },
+): () => void {
+  return ctx.webServer.register({
+    kind: 'exact',
+    path: DOUBAO_POINTS_USAGE_PATH,
+    handler: async (req, res) => {
+      if (req.method !== 'GET' && req.method !== 'POST') {
+        json(res, 405, { error: 'method not allowed' })
+        return
+      }
+      if (!guard(req, res, { write: req.method === 'POST' })) return
+      if (req.method === 'GET') {
+        try {
+          json(res, 200, deps.read())
+        } catch (error: unknown) {
+          json(res, 500, { error: safeMessage(error) })
+        }
+        return
+      }
+      let body: unknown
+      try {
+        body = await readJsonBody(req)
+      } catch (error: unknown) {
+        json(res, 400, { error: safeMessage(error) })
+        return
+      }
+      if ((body as { action?: unknown } | null)?.action !== 'reset') {
+        json(res, 400, { error: 'unsupported action' })
+        return
+      }
+      deps.reset()
+      json(res, 200, deps.read())
     },
   })
 }
@@ -620,7 +671,6 @@ export function registerDoubaoAuthRoute(
         invalidateBrowserFingerprint()
         invalidateQuotaCache()
         invalidateCheckinCache()
-        invalidateDiscovery()
         deps.onSignedIn?.()
         json(res, 200, authView())
       } catch (error: unknown) {
@@ -700,7 +750,14 @@ export function registerDoubaoStatsRoute(
  */
 export function registerDoubaoCheckinRoute(
   ctx: { webServer: WebServerLike },
+  deps: {
+    autoStatus?: () => import('./doubao-checkin.ts').DoubaoAutoCheckinStatus
+    onManualSigned?: (outcome: 'signed' | 'already') => void
+  } = {},
 ): () => void {
+  const withAuto = (view: DoubaoCheckinView): DoubaoCheckinView =>
+    deps.autoStatus === undefined ? view : { ...view, auto: deps.autoStatus() }
+
   return ctx.webServer.register({
     kind: 'exact',
     path: DOUBAO_CHECKIN_PATH,
@@ -713,7 +770,7 @@ export function registerDoubaoCheckinRoute(
 
       if (req.method === 'GET') {
         try {
-          json(res, 200, await doubaoCheckinView())
+          json(res, 200, withAuto(await doubaoCheckinView()))
         } catch (error: unknown) {
           json(res, 500, { ok: false, error: safeMessage(error) })
         }
@@ -734,10 +791,87 @@ export function registerDoubaoCheckinRoute(
       }
       try {
         const result = await doubaoSignin()
+        // A manual sign-in settles today's scheduler too (prevents redundant hourly retry).
+        if (result.ok) deps.onManualSigned?.(result.alreadySigned ? 'already' : 'signed')
         // The card renders the fresh state next to the outcome, so one round
         // trip is enough: the view is re-read after the write.
-        const view = result.ok ? await doubaoCheckinView().catch(() => undefined) : undefined
-        json(res, 200, { ...result, view })
+        let freshView: DoubaoCheckinView | undefined
+        if (result.ok) freshView = await doubaoCheckinView().catch(() => undefined)
+        const view = freshView !== undefined ? withAuto(freshView) : undefined
+        json(res, 200, {
+          ...result,
+          ...(view !== undefined ? { view } : {}),
+          ...(deps.autoStatus !== undefined ? { auto: deps.autoStatus() } : {}),
+        })
+      } catch (error: unknown) {
+        json(res, 500, { ok: false, error: safeMessage(error) })
+      }
+    },
+  })
+}
+
+/**
+ * Route backing the card's CLI status block and in-card QR login.
+ *
+ * GET reads `{ loggedIn, version, detail, loginPending, qrDataUrl }`. While a QR
+ * login is in progress it never calls `auth status` on the CLI (which conflicts
+ * with the login process's account lock); it returns the locally captured PNG
+ * as a data URL and lets the card poll every 2s until `loginPending` clears.
+ *
+ * POST (`WRITE_HEADER` required):
+ *   - `{"action":"login"}` starts `doubao login --qr=png` (idempotent while running);
+ *   - `{"action":"cancel-login"}` stops a pending scan;
+ *   - `{"action":"refresh"}` forces an online `auth status --verify` re-read.
+ */
+export function registerDoubaoCliRoute(
+  ctx: { webServer: WebServerLike },
+  deps: { onSignedIn?: () => void } = {},
+): () => void {
+  let wasPending = false
+  return ctx.webServer.register({
+    kind: 'exact',
+    path: DOUBAO_CLI_PATH,
+    handler: async (req, res) => {
+      if (req.method !== 'GET' && req.method !== 'POST') {
+        json(res, 405, { error: 'method not allowed' })
+        return
+      }
+      if (!guard(req, res, { write: req.method === 'POST' })) return
+
+      try {
+        if (req.method === 'GET') {
+          const view = await cliLoginSnapshot()
+          if (wasPending && !view.loginPending && view.loggedIn) deps.onSignedIn?.()
+          wasPending = view.loginPending
+          json(res, 200, view)
+          return
+        }
+
+        let body: unknown
+        try {
+          body = await readJsonBody(req)
+        } catch (error: unknown) {
+          json(res, 400, { error: safeMessage(error) })
+          return
+        }
+        const action = (body as { action?: unknown } | undefined)?.action
+        if (action === 'login') {
+          startCliLogin()
+          wasPending = true
+          json(res, 200, await cliLoginSnapshot())
+          return
+        }
+        if (action === 'cancel-login') {
+          cancelCliLogin()
+          wasPending = false
+          json(res, 200, await cliLoginSnapshot({ force: true }))
+          return
+        }
+        if (action === 'refresh') {
+          json(res, 200, await cliLoginSnapshot({ force: true }))
+          return
+        }
+        json(res, 400, { error: 'action must be "login", "cancel-login" or "refresh"' })
       } catch (error: unknown) {
         json(res, 500, { ok: false, error: safeMessage(error) })
       }

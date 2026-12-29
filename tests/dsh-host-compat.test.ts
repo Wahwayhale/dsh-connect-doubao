@@ -6,10 +6,11 @@ import plugin, { Config, DOUBAO_MODELS, DOUBAO_PROVIDER, loaderSettings } from '
 
 // Exercise the actual Cordis and DSH registry without reading a user profile,
 // polling an account or calling a provider endpoint.
-vi.mock('../src/doubao-discovery.ts', async importOriginal => ({
-  ...await importOriginal<typeof import('../src/doubao-discovery.ts')>(),
-  liveModels: () => DOUBAO_MODELS,
-  refreshDiscovery: async () => DOUBAO_MODELS,
+vi.mock('../src/doubao-cli-upstream.ts', async importOriginal => ({
+  ...await importOriginal<typeof import('../src/doubao-cli-upstream.ts')>(),
+  cliChat: async () => ({ text: '', thinking: false, images: [] }),
+  liveCliModels: () => DOUBAO_MODELS,
+  refreshCliModels: async () => DOUBAO_MODELS,
 }))
 vi.mock('../src/doubao-store.ts', () => ({
   withStoredSettings: (settings: unknown) => settings,

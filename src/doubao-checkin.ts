@@ -15,7 +15,7 @@
  *
  * @module dsh-connect-doubao/checkin
  */
-import { absorbSetCookies, browserFingerprint, buildHeaders } from './doubao-upstream.ts'
+import { absorbSetCookies, browserFingerprint, buildHeaders } from './doubao-account-http.ts'
 import { loadDoubaoCredentials } from './doubao-auth.ts'
 
 /** Route path, relative to the plugin mount point. */
@@ -47,6 +47,9 @@ const CHECKIN_ENDPOINT = 'https://www.doubao.com/alice/ug/campaign/landing/check
 /** Reopening settings within a minute can reuse the same reading. */
 const DETAIL_TTL_MS = 60 * 1000
 
+/** Hard ceiling for one campaign HTTP call (prevents multi-minute undici hangs). */
+export const CAMPAIGN_TIMEOUT_MS = 15_000
+
 /**
  * Sign-in state as the card renders it.
  *
@@ -76,6 +79,19 @@ export interface DoubaoCheckinView {
   reason: string | null
   /** Short human-readable detail. Truncated, secret-free. */
   detail: string | null
+  /** Attached by the `/checkin` route: live auto-checkin scheduler status. */
+  auto?: DoubaoAutoCheckinStatus
+}
+
+/** Public view of the auto-checkin scheduler's state for today. */
+export interface DoubaoAutoCheckinStatus {
+  enabled: boolean
+  date: string
+  attempts: number
+  lastAttemptAt: number
+  done: boolean
+  outcome: 'signed' | 'already' | 'failed' | null
+  reason: string | null
 }
 
 interface CampaignTask {
@@ -125,7 +141,8 @@ function beijingDate(now = Date.now()): string {
 function classify(payload: { code?: unknown; message?: unknown }, httpStatus: number): string {
   const text = String(payload.message ?? '')
   const code = String(payload.code ?? '')
-  if (httpStatus === 401 || ['10001', '10002', '10003'].includes(code)) return 'login_expired'
+  // 710012001 is Doubao's session-rejected code (same as doubao-quota.ts).
+  if (httpStatus === 401 || ['10001', '10002', '10003', '710012001'].includes(code)) return 'login_expired'
   if (text.includes('重新登录') || (text.includes('会话') && text.includes('过期'))) return 'login_expired'
   if (text.includes('campaign') || text.includes('活动')) return 'campaign_changed'
   if (/captcha|verify|验证|风控|滑块/i.test(text)) return 'risk_control'
@@ -162,6 +179,7 @@ async function postCampaign(
       Referer: 'https://www.doubao.com/pc/agent-explore?enter_method=fixed_entry',
     }, fingerprint),
     body: JSON.stringify(body),
+    signal: AbortSignal.timeout(CAMPAIGN_TIMEOUT_MS),
   })
   // Keep the msToken chain rolling even when the only traffic this minute is a
   // sign-in / reward read; ignoring its rotation would age the next chat token.
@@ -267,7 +285,17 @@ export interface DoubaoSigninResult {
  * not need to guard the button — pressing it twice is harmless.
  */
 export async function doubaoSignin(): Promise<DoubaoSigninResult> {
-  const { status, payload } = await postCampaign(CHECKIN_ENDPOINT, { scene: CAMPAIGN_GROUP })
+  let res: { status: number; payload: Record<string, unknown> }
+  try {
+    res = await postCampaign(CHECKIN_ENDPOINT, { scene: CAMPAIGN_GROUP })
+  } catch {
+    // Network failure / 15s timeout — never forward raw error text (may quote URLs/cookies).
+    return {
+      ok: false, alreadySigned: false, rewardAmount: 0, continuousDays: null,
+      date: null, reason: 'network_error', detail: null,
+    }
+  }
+  const { status, payload } = res
   if (status === 401) {
     return { ok: false, alreadySigned: false, rewardAmount: 0, continuousDays: null, date: null, reason: 'login_expired', detail: null }
   }

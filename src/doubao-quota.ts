@@ -28,7 +28,7 @@
  * and one that reports neither simply has no such row.
  */
 import { loadDoubaoCredentials, type DoubaoCredentials } from './doubao-auth.ts'
-import { absorbSetCookies, buildHeaders, buildQueryUrl, CODE_RATE_LIMITED, currentCookieValue, doubaoBusinessCode, doubaoVerifyDecisionSubtype, QUOTA_ENDPOINT } from './doubao-upstream.ts'
+import { absorbSetCookies, buildHeaders, buildQueryUrl, CODE_RATE_LIMITED, currentCookieValue, doubaoBusinessCode, doubaoVerifyDecisionSubtype, QUOTA_ENDPOINT } from './doubao-account-http.ts'
 
 /** Quota results are cached briefly so a chatty session does not hammer the API. */
 export const QUOTA_TTL_MS = 5 * 60 * 1000
@@ -81,6 +81,16 @@ export interface DoubaoQuota {
   planActive?: boolean
   /** Epoch ms when this reading was taken. */
   fetchedAt: number
+  /** Official remaining points (`quota_remaining_amount`), when reported. */
+  remainingPoints?: number
+  /** Official category breakdown (`quota_blance_usage`: 赠送 / 套餐 etc.). */
+  balanceUsage?: Array<{
+    category?: number
+    title: string
+    usedAmount?: number
+    totalAmount?: number
+    usedPercent?: number
+  }>
   /** Populated when the quota could not be read. */
   error?: string
   errorKind?: 'request_rejected' | 'risk_challenge'
@@ -201,6 +211,14 @@ export interface RawQuotaData {
   incentive_quota_section?: RawQuotaSection
   current_subscription?: { display?: { short_name?: string; product_name?: string } }
   member_info?: { hasActiveSubscription?: boolean }
+  quota_remaining_amount?: string | number
+  quota_blance_usage?: Array<{
+    category?: number
+    title?: string
+    total_amount?: string | number
+    used_amount?: string | number
+    used_percent?: number
+  }>
 }
 
 /**
@@ -492,6 +510,21 @@ async function readQuota(options: { credentials?: DoubaoCredentials; signal?: Ab
     if (plan) quota.plan = plan
     if (payload.data.member_info?.hasActiveSubscription !== undefined) {
       quota.planActive = payload.data.member_info.hasActiveSubscription
+    }
+    const remPts = parseAmount(payload.data.quota_remaining_amount)
+    if (remPts !== undefined) quota.remainingPoints = remPts
+    if (Array.isArray(payload.data.quota_blance_usage)) {
+      quota.balanceUsage = payload.data.quota_blance_usage.map((b) => {
+        const usedAmount = parseAmount(b.used_amount)
+        const totalAmount = parseAmount(b.total_amount)
+        return {
+          ...(typeof b.category === 'number' ? { category: b.category } : {}),
+          title: typeof b.title === 'string' && b.title !== '' ? b.title : '额度',
+          ...(usedAmount === undefined ? {} : { usedAmount }),
+          ...(totalAmount === undefined ? {} : { totalAmount }),
+          ...(typeof b.used_percent === 'number' ? { usedPercent: b.used_percent } : {}),
+        }
+      })
     }
 
     return quota
