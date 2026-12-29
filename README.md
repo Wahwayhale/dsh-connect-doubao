@@ -20,6 +20,10 @@
 | **Cookie 会话**（辅助通道） | 设置卡片额度面板、手动/自动每日签到、积分余额与消耗查询 | DSH 设置 → 豆包卡片**底部**点「重新登录」，在拉起的独立 Chromium 窗口扫码一次 | Cookie 用 Windows **DPAPI** 密封到 `%USERPROFILE%\.dsh\doubao-credentials-browser.dpapi` |
 
 - **只登录豆包 CLI 就能正常对话和生图**；Cookie 会话没登录只影响额度面板和签到，不阻塞模型调用。
+
+长会话切换到豆包模型时，如果宿主提示上下文压缩失败，请先执行 `/compact` 或新开会话。
+
+通过脚本向 `/plugins/dsh-connect-doubao/__save` 发送 POST 请求时，请像设置卡片一样添加请求头 `x-dsh-doubao-write: 1`，并提供允许的本地来源。
 - 对话过程**不需要**启动豆包桌面客户端，也不需要开调试端口。
 - 插件不会把 Cookie、sessionid 或 msToken 写进日志、命令行参数或返回给前端的 JSON。
 

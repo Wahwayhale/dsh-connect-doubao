@@ -150,8 +150,9 @@ describe('listDoubaoProfiles ordering', () => {
 
   it('deduplicates case-insensitively, since the probe and AppData often agree', () => {
     const live = makeProfile(join(root, 'shared'))
+    const override = makeProfile(join(root, 'SHARED'))
     const profiles = listDoubaoProfiles({
-      env: { [PROFILE_ENV]: live.toUpperCase() },
+      env: { [PROFILE_ENV]: override },
       appDataBases: [live],
       processCommandLines: () => [`Doubao.exe "--user-data-dir=${live}"`],
       scanRoots: [],
@@ -170,8 +171,34 @@ describe('listDoubaoProfiles ordering', () => {
 })
 
 describe('scan fallback', () => {
+  it('finds DoubaoWork in AppData without a personal installation', () => {
+    const dir = makeProfile(join(root, 'DoubaoWork'))
+    expect(listDoubaoProfiles({
+      platform: 'win32',
+      env: { LOCALAPPDATA: root },
+      processCommandLines: () => [],
+      scanRoots: [],
+    })).toEqual([{ dir, source: 'appdata' }])
+  })
+
+  it('ignores unrelated Chromium profiles and accepts moved Doubao data', () => {
+    makeProfile(root, '.edgeprofile')
+    const deps = {
+      platform: 'win32' as const,
+      appDataBases: [],
+      env: {},
+      processCommandLines: () => [],
+      scanRoots: [root],
+    }
+    expect(findDoubaoUserDataDir(deps)).toBeUndefined()
+    const dir = makeProfile(root, 'Moved')
+    writeFileSync(join(dir, 'Default', 'Preferences'), '{"saman":{"local_storage_for_web":{}}}')
+    expect(listDoubaoProfiles(deps)).toEqual([{ dir, source: 'scan' }])
+  })
+
   it('finds a profile nested a few levels down when every other strategy missed', () => {
     const deep = makeProfile(join(root, 'Apps', 'Tools', 'Doubao'))
+    writeFileSync(join(deep, 'Default', 'Preferences'), '{"saman":{"local_storage_for_web":{}}}')
     const profiles = listDoubaoProfiles({
       env: {},
       appDataBases: [],
@@ -280,6 +307,7 @@ describe('manual override', () => {
     // without it the probe returns the developer's own profile and the test
     // would pass or fail depending on whose laptop it runs on.
     const profiles = listDoubaoProfiles({
+      platform: 'win32',
       manual,
       appDataBases: [join(root, 'appdata', 'User Data')],
       processCommandLines: () => [],
@@ -296,6 +324,7 @@ describe('manual override', () => {
     mkdirSync(empty, { recursive: true })
     const appdata = makeProfile(join(root, 'appdata'), 'User Data')
     const profiles = listDoubaoProfiles({
+      platform: 'win32',
       manual: empty,
       appDataBases: [join(root, 'appdata', 'User Data')],
       processCommandLines: () => [],
@@ -307,7 +336,7 @@ describe('manual override', () => {
     // The picker hands back whatever the user clicked, and people click the
     // install folder (`D:\Doubao`) rather than the `User Data` inside it.
     const manual = makeProfile(root, 'User Data')
-    const profiles = listDoubaoProfiles({ manual: root, appDataBases: [], processCommandLines: () => [] })
+    const profiles = listDoubaoProfiles({ platform: 'win32', manual: root, appDataBases: [], processCommandLines: () => [] })
     expect(profiles[0]).toEqual({ dir: manual, source: 'manual' })
   })
 
@@ -315,11 +344,12 @@ describe('manual override', () => {
     const manual = makeProfile(root, 'Chosen')
     setProfileOverride(manual)
     try {
-      expect(listDoubaoProfiles({ appDataBases: [], processCommandLines: () => [] })[0]?.source).toBe('manual')
+      expect(listDoubaoProfiles({ platform: 'win32', appDataBases: [], processCommandLines: () => [] })[0]?.source).toBe('manual')
       setProfileOverride(undefined)
       // Nothing left to find: no appdata candidate, no client process, and the
       // drive scan is kept out of the way with a zero budget.
       expect(listDoubaoProfiles({
+        platform: 'win32',
         appDataBases: [],
         processCommandLines: () => [],
         scanRoots: [],
@@ -332,7 +362,7 @@ describe('manual override', () => {
   it('ignores a module-level override pointing at nothing', () => {
     setProfileOverride(join(root, 'missing'))
     try {
-      const profiles = listDoubaoProfiles({ appDataBases: [], processCommandLines: () => [] })
+      const profiles = listDoubaoProfiles({ platform: 'win32', appDataBases: [], processCommandLines: () => [] })
       expect(profiles.some(entry => entry.source === 'manual')).toBe(false)
     } finally {
       setProfileOverride(undefined)

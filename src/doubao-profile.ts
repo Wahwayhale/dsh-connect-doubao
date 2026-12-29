@@ -29,7 +29,7 @@
  *
  * @module dsh-connect-doubao/profile
  */
-import { existsSync, readdirSync } from 'node:fs'
+import { existsSync, readdirSync, readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { spawnSync } from 'node:child_process'
 
@@ -158,7 +158,7 @@ export function extractUserDataDir(commandLine: string): string | undefined {
  */
 function probeProcessCommandLines(): string[] {
   const script =
-    "Get-CimInstance Win32_Process -Filter \"Name='Doubao.exe'\" | ForEach-Object { $_.CommandLine }"
+    "Get-CimInstance Win32_Process -Filter \"Name='Doubao.exe' OR Name='DoubaoWork.exe'\" | ForEach-Object { $_.CommandLine }"
   try {
     const result = spawnSync(
       'powershell.exe',
@@ -177,14 +177,17 @@ function defaultAppDataBases(env: NodeJS.ProcessEnv): string[] {
   const bases = [env.LOCALAPPDATA, env.APPDATA].filter(
     (entry): entry is string => typeof entry === 'string' && entry !== '',
   )
-  const candidates = bases.map((base) => join(base, 'Doubao', 'User Data'))
+  const clients = ['Doubao', 'DoubaoWork']
+  const candidates = bases.flatMap((base) => clients.map((client) => join(base, client, 'User Data')))
   // Roaming first, then every other user's Local: a second account on the same
   // machine is a real setup, and `C:\Users` is cheap to list.
   const usersRoot = 'C:\\Users'
   if (existsSync(usersRoot)) {
     try {
       for (const user of readdirSync(usersRoot)) {
-        candidates.push(join(usersRoot, user, 'AppData', 'Local', 'Doubao', 'User Data'))
+        for (const client of clients) {
+          candidates.push(join(usersRoot, user, 'AppData', 'Local', client, 'User Data'))
+        }
       }
     } catch {
       /* unreadable C:\Users — nothing to add */
@@ -252,7 +255,16 @@ function scanForProfiles(
       if (seen.has(key)) continue
       seen.add(key)
       if (looksLikeProfile(child)) {
-        found.push({ dir: child, source: 'scan' })
+        // A Chromium cookie jar alone says nothing about which app owns it.
+        try {
+          const prefs = JSON.parse(readFileSync(join(child, 'Default', 'Preferences'), 'utf8'))
+          const storage = prefs?.saman?.local_storage_for_web
+          if (storage && typeof storage === 'object' && !Array.isArray(storage)) {
+            found.push({ dir: child, source: 'scan' })
+          }
+        } catch {
+          // Missing or unreadable preferences cannot confirm a Doubao profile.
+        }
         continue
       }
       if (item.depth + 1 < 4) queue.push({ dir: child, depth: item.depth + 1 })
