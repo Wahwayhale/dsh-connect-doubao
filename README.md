@@ -4,7 +4,7 @@
 [![license](https://img.shields.io/npm/l/dsh-connect-doubao.svg)](./LICENSE)
 [![dshfind](https://img.shields.io/badge/dshmarket-dshfind-blueviolet)](https://dshfind.dev)
 
-> **1.0.0 正式版**：把**豆包（Doubao）官方 CLI** 接入 DeepSeek Harness。多模型对话、提示词模拟工具调用、推理强度档位、模型目录与 Seedream 生图全部走官方 CLI（`@bytedance/doubao-cli`）；Cookie 会话只用于**额度卡片**与**每日签到**（纯 Cookie HTTP）。对话框提供**模型倍率标签**、**积分余额胶囊**与可按模型查看的**模型调用积分消耗明细**。仅支持 Windows x64。
+> **1.0.1 正式版**：把**豆包（Doubao）官方 CLI** 接入 DeepSeek Harness。多模型对话、提示词模拟工具调用、推理强度档位、模型目录与 Seedream 生图全部走官方 CLI（`@bytedance/doubao-cli`）；Cookie 会话只用于**额度卡片**与**每日签到**（纯 Cookie HTTP）。对话框提供**模型倍率标签**、**积分余额胶囊**与可按模型查看的**模型调用积分消耗明细**。1.0.1 修复了卡片内扫码登录二维码偶发不显示及失败无报错提示的问题。仅支持 Windows x64。
 
 ![豆包卡片：额度面板与模型清单](docs/assets/dsh-connect-doubao-quota-card.png)
 

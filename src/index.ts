@@ -31,7 +31,7 @@ import {
   registerDoubaoPointsUsageRoute,
 } from './doubao-status.ts'
 import { getPointsUsageLedger } from './doubao-points-ledger.ts'
-import { cliChat, disposeCliAcpPool, liveCliModels, refreshCliModels } from './doubao-cli-upstream.ts'
+import { cancelCliLogin, cliChat, disposeCliAcpPool, liveCliModels, refreshCliModels } from './doubao-cli-upstream.ts'
 import { DoubaoStatsTracker } from './doubao-stats.ts'
 import { setProfileOverride } from './doubao-profile.ts'
 import { invalidateQuotaCache } from './doubao-quota.ts'
@@ -317,6 +317,7 @@ export function apply(ctx: DoubaoPluginContext, config: DoubaoLoaderSettings | D
       disposed = true
       autoCheckin.dispose()
       disposeCliAcpPool()
+      cancelCliLogin()
       adapterRelease?.()
       directoryRelease?.()
       discoveryRelease?.()

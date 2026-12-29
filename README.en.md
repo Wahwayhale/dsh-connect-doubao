@@ -4,7 +4,7 @@
 [![license](https://img.shields.io/npm/l/dsh-connect-doubao.svg)](./LICENSE)
 [![dshfind](https://img.shields.io/badge/dshmarket-dshfind-blueviolet)](https://dshfind.dev)
 
-> **Version 1.0.0 (stable)**: Connects **official Doubao CLI** (`@bytedance/doubao-cli`) to DeepSeek Harness. Multi-model chat, prompt-emulated tool calling, reasoning effort levels, model catalog and Seedream image generation all run through the official CLI; the Cookie session is used **only** for the quota panel and daily check-in over plain Cookie HTTP. The composer shows **model rate tags**, a **points-balance pill** with expandable **per-model points consumption** details. Windows x64 only.
+> **Version 1.0.1 (stable)**: Connects **official Doubao CLI** (`@bytedance/doubao-cli`) to DeepSeek Harness. Multi-model chat, prompt-emulated tool calling, reasoning effort levels, model catalog and Seedream image generation all run through the official CLI; the Cookie session is used **only** for the quota panel and daily check-in over plain Cookie HTTP. The composer shows **model rate tags**, a **points-balance pill** with expandable **per-model points consumption** details. 1.0.1 fixes in-card CLI QR login where QR images sometimes never appeared and failures had no error text, and adds live phase guidance plus CLI re-login. Windows x64 only.
 
 ![Doubao card: quota panel and model checklist](docs/assets/dsh-connect-doubao-quota-card.png)
 

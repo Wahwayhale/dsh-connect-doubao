@@ -2,7 +2,7 @@
   "name": "dsh-connect-doubao",
   "displayName": "DSH Connect Doubao",
   "description": "在 Windows x64 上将豆包官方 CLI 接入 DeepSeek Harness 0.3/0.4，支持多模型对话与工具调用、Seedream 生图、模型倍率与积分余额展示、模型调用积分消耗明细与自动签到。",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "license": "MIT",
   "keywords": [
     "dsh-plugin",

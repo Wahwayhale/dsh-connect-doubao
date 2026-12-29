@@ -409,7 +409,7 @@ export function DoubaoCliSection(props: { t: T; canWrite: boolean }): ReactEleme
     return () => clearInterval(timer)
   }, [loginPending, load])
 
-  const post = useCallback(async (action: 'login' | 'cancel-login'): Promise<void> => {
+  const post = useCallback(async (action: 'login' | 'relogin' | 'cancel-login'): Promise<void> => {
     setBusy(true)
     setError(null)
     try {
@@ -430,6 +430,17 @@ export function DoubaoCliSection(props: { t: T; canWrite: boolean }): ReactEleme
     }
   }, [])
 
+  const stageText = (() => {
+    switch (view?.stage) {
+      case 'preparing': return t('cli.stagePreparing')
+      case 'fetching_qr': return t('cli.stageFetchingQr')
+      case 'qr_ready': return t('cli.stageQrReady')
+      case 'scanned': return t('cli.stageScanned')
+      case 'finalizing': return t('cli.stageFinalizing')
+      default: return null
+    }
+  })()
+
   return (
     <div className="dbq-section">
       <div className="dbq-section-title">
@@ -441,7 +452,7 @@ export function DoubaoCliSection(props: { t: T; canWrite: boolean }): ReactEleme
       <div className="dbq-state">
         <span className={`dbq-dot${view?.loggedIn ? '' : ' dbq-warn'}`} />
         <span className="dbq-state-text">
-          {view?.loggedIn ? t('cli.loggedIn') : loginPending ? t('cli.logging') : t('cli.signedOut')}
+          {view?.loggedIn ? t('cli.loggedIn') : loginPending ? (stageText ?? t('cli.logging')) : t('cli.signedOut')}
         </span>
       </div>
       {view?.version != null && view.version !== '' && (
@@ -457,27 +468,46 @@ export function DoubaoCliSection(props: { t: T; canWrite: boolean }): ReactEleme
               style={{ width: 200, height: 200, display: 'block', background: '#ffffff', padding: 4, borderRadius: 8 }}
             />
           ) : (
-            <div className="dbq-note">{t('cli.logging')}</div>
+            <div className="dbq-note">{stageText ?? t('cli.stagePreparing')}</div>
+          )}
+          {stageText !== null && view?.qrDataUrl != null && view.qrDataUrl !== '' && (
+            <div className="dbq-note" style={{ fontWeight: 600 }}>{stageText}</div>
           )}
           <div className="dbq-note">{t('cli.qrHint')}</div>
         </div>
       )}
+      {!canWrite && <div className="dbq-note">{t('cli.noWriteHint')}</div>}
       <div className="dbq-actions">
-        <button
-          type="button"
-          className="dbq-btn dbq-primary"
-          onClick={() => void post('login')}
-          disabled={!canWrite || busy || loginPending}
-        >
-          {loginPending ? t('cli.logging') : t('cli.login')}
-        </button>
+        {!loginPending && !view?.loggedIn && (
+          <button
+            type="button"
+            className="dbq-btn dbq-primary"
+            onClick={() => void post('login')}
+            disabled={!canWrite || busy}
+          >
+            {t('cli.login')}
+          </button>
+        )}
+        {!loginPending && view?.loggedIn && (
+          <button
+            type="button"
+            className="dbq-btn"
+            onClick={() => void post('relogin')}
+            disabled={!canWrite || busy}
+          >
+            {t('cli.relogin')}
+          </button>
+        )}
         {loginPending ? (
           <button type="button" className="dbq-btn" onClick={() => void post('cancel-login')} disabled={busy}>
             {t('cli.cancelLogin')}
           </button>
         ) : null}
       </div>
-      {error !== null && <span className="dbq-error">{error}</span>}
+      {view?.detail != null && view.detail !== '' && (
+        <div className="dbq-error" style={{ display: 'block', marginTop: 6, whiteSpace: 'pre-wrap' }}>{view.detail}</div>
+      )}
+      {error !== null && <div className="dbq-error" style={{ display: 'block', marginTop: 4 }}>{error}</div>}
     </div>
   )
 }

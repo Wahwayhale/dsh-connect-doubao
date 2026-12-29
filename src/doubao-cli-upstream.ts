@@ -1309,6 +1309,21 @@ export interface CliAuthStatus {
 let authStatusMemo: { at: number; value: CliAuthStatus } | undefined
 
 export async function cliAuthStatus(options: { force?: boolean; verify?: boolean } = {}): Promise<CliAuthStatus> {
+  // Never spawn a competing `auth status` process while QR login holds the
+  // account/session lock — concurrent auth commands can abort the login flow.
+  if (loginState.loginPending) {
+    return {
+      installed: true,
+      loggedIn: false,
+      version: authStatusMemo?.value.version ?? null,
+      detail: 'CLI 登录进行中，暂不并发查询登录状态',
+      binary: resolveCliBinary(),
+    }
+  }
+  return checkCliAuthStatusNow(options)
+}
+
+async function checkCliAuthStatusNow(options: { force?: boolean; verify?: boolean } = {}): Promise<CliAuthStatus> {
   const now = Date.now()
   if (!options.force && authStatusMemo !== undefined && now - authStatusMemo.at < 15_000) {
     return authStatusMemo.value
@@ -1345,27 +1360,45 @@ export async function cliAuthStatus(options: { force?: boolean; verify?: boolean
   }
 }
 
+/** Progress phase of an in-flight QR login, localized by the card. */
+export type CliLoginStage = 'preparing' | 'fetching_qr' | 'qr_ready' | 'scanned' | 'finalizing'
+
 export interface CliLoginSnapshot {
   loggedIn: boolean
   version: string | null
+  /** Human-readable login error / notice from the login flow (null on normal signed-out state). */
   detail: string | null
   loginPending: boolean
   /** `data:image/png;base64,...` while a QR scan is in progress. */
   qrDataUrl: string | null
+  /** Current phase while `loginPending` is true. */
+  stage: CliLoginStage | null
 }
+
+const LOGIN_TIMEOUT_MS = 5 * 60_000
+const QR_FILE_POLL_MS = 300
+const LOGIN_RETRY_DELAY_MS = 800
 
 const loginState: {
   child: ChildProcess | null
   loginPending: boolean
   qrDataUrl: string | null
   lastError: string | null
+  stage: CliLoginStage | null
+  qrPath: string | null
   timer: NodeJS.Timeout | null
+  generation: number
+  timedOut: boolean
 } = {
   child: null,
   loginPending: false,
   qrDataUrl: null,
   lastError: null,
+  stage: null,
+  qrPath: null,
   timer: null,
+  generation: 0,
+  timedOut: false,
 }
 
 function clearLoginTimer(): void {
@@ -1373,6 +1406,68 @@ function clearLoginTimer(): void {
     clearTimeout(loginState.timer)
     loginState.timer = null
   }
+}
+
+/** Strip ANSI CSI/OSC escape codes so paths and Chinese notices match cleanly. */
+function stripAnsi(text: string): string {
+  // eslint-disable-next-line no-control-regex
+  return text.replace(/\x1b\[[0-9;?]*[A-Za-z]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)/g, '')
+}
+
+function sleepMs(ms: number): Promise<void> {
+  return new Promise((resolve) => { setTimeout(resolve, ms) })
+}
+
+function isCompletePng(buf: Buffer): boolean {
+  if (buf.length < 200) return false
+  if (buf[0] !== 0x89 || buf[1] !== 0x50 || buf[2] !== 0x4e || buf[3] !== 0x47) return false
+  const tailStart = Math.max(0, buf.length - 64)
+  return buf.indexOf(Buffer.from('IEND', 'ascii'), tailStart) !== -1
+}
+
+/** Extract the LAST `QR_IMAGE=` path (CLI may re-issue a fresh code after expiry/rejection). */
+export function extractLastQrImagePath(captured: string): string | null {
+  const clean = stripAnsi(captured)
+  const re = /QR_IMAGE\s*=\s*["']?([^"'\r\n]+?\.png)/gi
+  let last: string | null = null
+  let m: RegExpExecArray | null
+  while ((m = re.exec(clean)) !== null) {
+    if (m[1]) last = m[1].trim()
+  }
+  if (!last) return null
+  return resolve(last)
+}
+
+function applyLoginProgressText(captured: string): void {
+  const clean = stripAnsi(captured)
+  if (clean.includes('手机已确认') || clean.includes('正在重新登录')) {
+    loginState.stage = 'finalizing'
+    return
+  }
+  if (clean.includes('已扫描二维码') || clean.includes('正在等待手机确认')) {
+    loginState.stage = 'scanned'
+    return
+  }
+  // If a fresh code is issued after rejection, `qrPath` change will restore qr_ready once loaded.
+  if (clean.includes('正在获取登录二维码') && loginState.qrDataUrl === null) {
+    loginState.stage = 'fetching_qr'
+  }
+}
+
+/** Extract concise, user-actionable Chinese notices from CLI output (never raw log noise). */
+function extractLoginError(captured: string, code: number | null): string {
+  const lines = stripAnsi(captured)
+    .split(/\r?\n/)
+    .map((l) => l.trim())
+    .filter((l) => l !== '' && !l.includes('[cli-chat]') && !l.includes('QR_IMAGE=') && !l.startsWith('QR_'))
+  const cjkLines = lines.filter((l) => /[\u4e00-\u9fff]/.test(l))
+  const picked = (cjkLines.length > 0 ? cjkLines : lines).slice(-3)
+  const text = picked.join(' | ') || `登录进程退出（code=${String(code)}）`
+  return text.slice(0, 260)
+}
+
+function isLoginNetworkFailure(message: string): boolean {
+  return /无法连接登录服务|检查网络连接|网络连接后重试|网络.*超时|ETIMEDOUT|ENOTFOUND|ECONNRESET|ERR_NAME|ERR_CONNECTION/i.test(message)
 }
 
 /** Current combined CLI status (never runs `auth status` while QR login holds the lock). */
@@ -1385,6 +1480,7 @@ export async function cliLoginSnapshot(options: { force?: boolean } = {}): Promi
       detail: loginState.lastError,
       loginPending: true,
       qrDataUrl: loginState.qrDataUrl,
+      stage: loginState.stage,
     }
   }
   const st = await cliAuthStatus({ ...(options.force !== undefined ? { force: options.force } : {}) })
@@ -1392,87 +1488,267 @@ export async function cliLoginSnapshot(options: { force?: boolean } = {}): Promi
     ok: st.installed,
     loggedIn: st.loggedIn,
     version: st.version,
-    detail: loginState.lastError ?? st.detail,
+    detail: loginState.lastError,
     loginPending: false,
     qrDataUrl: null,
+    stage: null,
   }
 }
 
-/** Start `doubao login --qr=png` (idempotent while one is already running). */
-export function startCliLogin(): void {
-  if (loginState.loginPending && loginState.child !== null) return
-  clearLoginTimer()
-  loginState.loginPending = true
-  loginState.qrDataUrl = null
-  loginState.lastError = null
+interface LoginAttemptResult {
+  code: number | null
+  captured: string
+  gotAnyQr: boolean
+  spawnFailed: string | null
+  cancelled: boolean
+}
 
-  const bin = resolveCliBinary()
-  let child: ChildProcess
-  try {
-    child = spawnImpl(bin, ['login', '--qr=png'], {
-      env: cliEnv(),
-      stdio: ['ignore', 'pipe', 'pipe'],
-      windowsHide: true,
-    })
-  } catch (error: unknown) {
-    loginState.loginPending = false
-    loginState.lastError = `无法启动 CLI 登录：${(error as Error)?.message ?? String(error)}`.slice(0, 200)
-    return
-  }
-  loginState.child = child
+/** Spawn one `doubao login --qr=png` round with open stdin and file polling. */
+function spawnOneLoginAttempt(gen: number): Promise<LoginAttemptResult> {
+  return new Promise((resolvePromise) => {
+    if (gen !== loginState.generation || !loginState.loginPending) {
+      resolvePromise({ code: null, captured: '', gotAnyQr: false, spawnFailed: null, cancelled: true })
+      return
+    }
+    const bin = resolveCliBinary()
+    const workdir = cliWorkdir()
+    let child: ChildProcess
+    try {
+      child = spawnImpl(bin, ['login', '--qr=png'], {
+        cwd: workdir,
+        env: { ...cliEnv(), NO_COLOR: '1' },
+        // Keep stdin as an open pipe (never EOF): some non-interactive CLIs treat
+        // stdin EOF as "user cancelled" and abort QR login immediately.
+        stdio: ['pipe', 'pipe', 'pipe'],
+        windowsHide: true,
+      })
+    } catch (error: unknown) {
+      resolvePromise({
+        code: null,
+        captured: '',
+        gotAnyQr: false,
+        spawnFailed: `无法启动 CLI 登录：${(error as Error)?.message ?? String(error)}`.slice(0, 200),
+        cancelled: false,
+      })
+      return
+    }
+    if (gen !== loginState.generation) {
+      killCliProcessTree(child)
+      resolvePromise({ code: null, captured: '', gotAnyQr: false, spawnFailed: null, cancelled: true })
+      return
+    }
 
-  let captured = ''
-  const inspectOutput = (chunk: Buffer | string): void => {
-    captured = (captured + (typeof chunk === 'string' ? chunk : chunk.toString('utf8'))).slice(-16_000)
-    const m = captured.match(/QR_IMAGE=([^\r\n]+\.png)/)
-    if (m && m[1]) {
+    loginState.child = child
+    try { child.stdin?.on('error', () => { /* ignore EPIPE when child exits */ }) } catch { /* fake streams */ }
+
+    let captured = ''
+    let gotAnyQr = false
+    let loadedPath: string | null = null
+    let settled = false
+
+    const tryLoadQrFile = (): void => {
+      const target = loginState.qrPath
+      if (!target) return
+      if (loginState.qrDataUrl !== null && target === loadedPath) return
       try {
-        const png = readFileSync(m[1].trim())
-        if (png.length > 100) {
-          loginState.qrDataUrl = `data:image/png;base64,${png.toString('base64')}`
+        const png = readFileSync(target)
+        if (!isCompletePng(png)) return
+        loginState.qrDataUrl = `data:image/png;base64,${png.toString('base64')}`
+        loadedPath = target
+        gotAnyQr = true
+        if (loginState.stage !== 'scanned' && loginState.stage !== 'finalizing') {
+          loginState.stage = 'qr_ready'
         }
       } catch {
-        // File may be mid-write — next output chunk will retry.
+        // File may be mid-write or briefly locked — the interval retries until readable.
       }
     }
-  }
-  child.stdout?.on('data', inspectOutput)
-  child.stderr?.on('data', inspectOutput)
-  child.on('error', (err) => {
-    clearLoginTimer()
-    loginState.loginPending = false
-    loginState.child = null
-    loginState.qrDataUrl = null
-    loginState.lastError = `CLI 登录启动失败：${err.message}`.slice(0, 200)
-  })
-  child.on('close', (code) => {
-    clearLoginTimer()
-    loginState.loginPending = false
-    loginState.child = null
-    loginState.qrDataUrl = null
-    authStatusMemo = undefined
-    if (code === 0) {
-      loginState.lastError = null
-      void refreshCliModels({ force: true }).catch(() => undefined)
-    } else {
-      const cleaned = cleanStderr(captured) || `登录进程退出（code=${String(code)}）`
-      loginState.lastError = cleaned.slice(0, 200)
-    }
-  })
 
-  // QR codes live only a few minutes — do not leave a login process hanging forever.
+    const pollTimer = setInterval(tryLoadQrFile, QR_FILE_POLL_MS)
+    pollTimer.unref?.()
+
+    const inspectOutput = (chunk: Buffer | string): void => {
+      if (settled) return
+      const text = typeof chunk === 'string' ? chunk : chunk.toString('utf8')
+      captured = (captured + text).slice(-32_000)
+      const qrPath = extractLastQrImagePath(captured)
+      if (qrPath !== null) loginState.qrPath = qrPath
+      applyLoginProgressText(captured)
+      tryLoadQrFile()
+    }
+    child.stdout?.on('data', inspectOutput)
+    child.stderr?.on('data', inspectOutput)
+
+    const finish = (result: Omit<LoginAttemptResult, 'gotAnyQr' | 'cancelled' | 'captured'>, cancelled = false): void => {
+      if (settled) return
+      settled = true
+      clearInterval(pollTimer)
+      if (loginState.child === child) loginState.child = null
+      try { child.stdin?.destroy() } catch { /* already closed */ }
+      resolvePromise({
+        ...result,
+        captured,
+        gotAnyQr,
+        cancelled: cancelled || gen !== loginState.generation || !loginState.loginPending,
+      })
+    }
+
+    child.on('error', (err) => {
+      finish({ code: null, spawnFailed: `CLI 登录启动失败：${err.message}`.slice(0, 200) })
+    })
+    child.on('close', (code) => {
+      tryLoadQrFile()
+      finish({ code, spawnFailed: null })
+    })
+  })
+}
+
+async function bestEffortLogout(): Promise<void> {
+  try {
+    await execCliJson(['logout'], { timeoutMs: 20_000 })
+  } catch {
+    // `logout` can return non-zero when already signed out; safe to ignore here.
+  }
+}
+
+/** Finish login state cleanly and refresh cached models once verified signed in. */
+function completeLoginSuccess(gen: number, verified: CliAuthStatus): void {
+  if (gen !== loginState.generation) return
+  clearLoginTimer()
+  loginState.loginPending = false
+  loginState.child = null
+  loginState.qrDataUrl = null
+  loginState.qrPath = null
+  loginState.stage = null
+  loginState.lastError = null
+  authStatusMemo = { at: Date.now(), value: verified }
+  void refreshCliModels({ force: true }).catch(() => undefined)
+}
+
+function completeLoginFailure(gen: number, message: string | null): void {
+  if (gen !== loginState.generation) return
+  clearLoginTimer()
+  loginState.loginPending = false
+  loginState.child = null
+  loginState.qrDataUrl = null
+  loginState.qrPath = null
+  loginState.stage = null
+  loginState.lastError = message
+  authStatusMemo = undefined
+}
+
+/**
+ * Orchestrate QR login:
+ *  1. Release our own warm ACP processes so they do not hold the account lock.
+ *  2. For explicit `relogin` (or a dead local session that exits without a QR),
+ *     run `logout` first, then `login --qr=png`.
+ *  3. Verify real online sign-in on exit (exit code 0 alone does NOT prove login).
+ */
+async function runCliLoginFlow(gen: number, relogin: boolean): Promise<void> {
+  try {
+    disposeDefaultAcpPool()
+  } catch { /* best effort */ }
+
+  // Overall budget shared across the initial attempt and at most one recovery retry.
+  clearLoginTimer()
+  loginState.timedOut = false
   loginState.timer = setTimeout(() => {
-    if (loginState.child !== null && loginState.loginPending) killCliProcessTree(loginState.child)
-  }, 5 * 60_000)
+    loginState.timedOut = true
+    if (loginState.loginPending && loginState.child !== null) killCliProcessTree(loginState.child)
+  }, LOGIN_TIMEOUT_MS)
   loginState.timer.unref?.()
+
+  if (relogin) {
+    loginState.stage = 'preparing'
+    await bestEffortLogout()
+    if (gen !== loginState.generation || !loginState.loginPending) return
+  }
+
+  for (let round = 1; round <= 2; round++) {
+    loginState.qrPath = null
+    loginState.qrDataUrl = null
+    if (loginState.stage === null) loginState.stage = 'preparing'
+
+    const res = await spawnOneLoginAttempt(gen)
+    if (res.cancelled || gen !== loginState.generation || !loginState.loginPending) return
+
+    if (res.spawnFailed !== null) {
+      completeLoginFailure(gen, res.spawnFailed)
+      return
+    }
+
+    // Always verify real online login on exit — never trust exit code 0 alone.
+    loginState.stage = 'finalizing'
+    const verified = await checkCliAuthStatusNow({ force: true })
+    if (gen !== loginState.generation || !loginState.loginPending) return
+    if (verified.loggedIn) {
+      completeLoginSuccess(gen, verified)
+      return
+    }
+
+    const reason = loginState.timedOut
+      ? '等待扫码确认超时（超过 5 分钟），请重新点击登录生成新二维码。'
+      : extractLoginError(res.captured, res.code)
+    // Only auto-recover (logout stale local session -> retry once) when NO QR code
+    // was ever produced. Never logout or loop when a QR was already shown to the user.
+    if (round === 1 && !res.gotAnyQr && !loginState.timedOut && !isLoginNetworkFailure(reason)) {
+      loginState.stage = 'preparing'
+      loginState.qrDataUrl = null
+      await bestEffortLogout()
+      if (gen !== loginState.generation || !loginState.loginPending) return
+      await sleepMs(LOGIN_RETRY_DELAY_MS)
+      if (gen !== loginState.generation || !loginState.loginPending) return
+      loginState.stage = 'preparing'
+      continue
+    }
+
+    const message = res.code === 0
+      ? `CLI 登录未完成（未获得新二维码）：${reason}`
+      : reason
+    completeLoginFailure(gen, message)
+    return
+  }
+
+  completeLoginFailure(gen, '登录未完成，请稍后重试或在终端运行 doubao login')
+}
+
+/**
+ * Start QR login asynchronously (idempotent while one is already running).
+ * POST callers get `{ loginPending: true }` immediately and poll GET for the PNG.
+ */
+export function startCliLogin(options: { relogin?: boolean } = {}): void {
+  if (loginState.loginPending) return
+  const gen = ++loginState.generation
+  clearLoginTimer()
+  loginState.loginPending = true
+  loginState.child = null
+  loginState.qrDataUrl = null
+  loginState.qrPath = null
+  loginState.lastError = null
+  loginState.stage = 'preparing'
+  void runCliLoginFlow(gen, Boolean(options.relogin)).catch((error: unknown) => {
+    completeLoginFailure(gen, `CLI 登录异常：${((error as Error)?.message ?? String(error)).slice(0, 200)}`)
+  })
 }
 
 /** Cancel an in-flight QR login attempt. */
 export function cancelCliLogin(): void {
+  ++loginState.generation
   clearLoginTimer()
   if (loginState.child !== null) killCliProcessTree(loginState.child)
   loginState.child = null
   loginState.loginPending = false
   loginState.qrDataUrl = null
+  loginState.qrPath = null
+  loginState.stage = null
+  loginState.lastError = null
+  loginState.timedOut = false
+  authStatusMemo = undefined
+}
+
+/** Test helper — reset login manager state without spawning processes. */
+export function __resetCliLoginForTests(): void {
+  cancelCliLogin()
+  loginState.lastError = null
   authStatusMemo = undefined
 }

@@ -813,13 +813,15 @@ export function registerDoubaoCheckinRoute(
 /**
  * Route backing the card's CLI status block and in-card QR login.
  *
- * GET reads `{ loggedIn, version, detail, loginPending, qrDataUrl }`. While a QR
- * login is in progress it never calls `auth status` on the CLI (which conflicts
- * with the login process's account lock); it returns the locally captured PNG
- * as a data URL and lets the card poll every 2s until `loginPending` clears.
+ * GET reads `{ loggedIn, version, detail, loginPending, qrDataUrl, stage }`. While
+ * a QR login is in progress it never calls `auth status` on the CLI (which
+ * conflicts with the login process's account lock); it returns the locally
+ * captured PNG as a data URL plus the current `stage`, and lets the card poll
+ * every 2s until `loginPending` clears.
  *
  * POST (`WRITE_HEADER` required):
- *   - `{"action":"login"}` starts `doubao login --qr=png` (idempotent while running);
+ *   - `{"action":"login"}` starts QR login (idempotent; auto-recovers a stale local session once);
+ *   - `{"action":"relogin"}` runs `logout` first then starts QR login (switch account);
  *   - `{"action":"cancel-login"}` stops a pending scan;
  *   - `{"action":"refresh"}` forces an online `auth status --verify` re-read.
  */
@@ -855,8 +857,8 @@ export function registerDoubaoCliRoute(
           return
         }
         const action = (body as { action?: unknown } | undefined)?.action
-        if (action === 'login') {
-          startCliLogin()
+        if (action === 'login' || action === 'relogin') {
+          startCliLogin({ relogin: action === 'relogin' })
           wasPending = true
           json(res, 200, await cliLoginSnapshot())
           return
@@ -871,7 +873,7 @@ export function registerDoubaoCliRoute(
           json(res, 200, await cliLoginSnapshot({ force: true }))
           return
         }
-        json(res, 400, { error: 'action must be "login", "cancel-login" or "refresh"' })
+        json(res, 400, { error: 'action must be "login", "relogin", "cancel-login" or "refresh"' })
       } catch (error: unknown) {
         json(res, 500, { ok: false, error: safeMessage(error) })
       }

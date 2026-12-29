@@ -309,10 +309,13 @@ export interface DoubaoCliView {
   ok: boolean
   loggedIn: boolean
   version: string | null
+  /** Human-readable login error / notice (null on normal signed-out state). */
   detail: string | null
   loginPending: boolean
   /** `data:image/png;base64,...` of the live QR code while scanning. */
   qrDataUrl: string | null
+  /** Current login phase while `loginPending` is true (preparing / fetching_qr / qr_ready / scanned / finalizing). */
+  stage?: string | null
 }
 
 /**
