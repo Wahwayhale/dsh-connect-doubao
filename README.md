@@ -6,7 +6,7 @@
 
 > **2.0.0 正式版**：把**豆包（Doubao）官方 CLI** 完整接入 DeepSeek Harness。支持多模型对话与工作区 `Read` 入站读图、提示词模拟工具调用、推理强度档位与常驻 ACP 会话池（附 `-p` 兜底）；映射全部 **31 项上游在线技能**并提供最多 **10 个原生 DSH 工具**、多模态产物落盘引擎、跨设备云端会话管理、CLI 守护服务控制与健康诊断、DSH 0.4 路由准入守卫、7 天持久化积分账本，以及全新 **4-Tab 设置控制台**与**三层对话框小卡片**（积分胶囊、方案 A 防重复填入悬浮面板、条件上下文条）。仅支持 Windows x64。
 
-![豆包卡片：额度面板与模型清单](docs/assets/dsh-connect-doubao-quota-card.png)
+![设置页「能力与偏好」：7 大功能分组控制 31 项官方在线技能](docs/assets/dsh-connect-doubao-quota-card.png)
 
 ---
 
@@ -89,7 +89,15 @@
   - 状态原子持久化到 `~/.dsh/dsh-connect-doubao-autocheckin.json`，热载/重启不清零次数；启动后约 3 秒做一次补检；
   - **卡片显示自动签到真实状态**（今日已由自动签到完成 / 今日已签到 / 尚未执行 / 重试中 / 具体失败原因）并附「刷新签到状态」按钮（卡片本身不做后台轮询）。
 
-![模型选择器与设置面板](docs/assets/dsh-connect-doubao-settings-section.png)
+### 界面预览（v2.0.0）
+
+| 悬浮弹窗「额度与消耗」 | 悬浮弹窗「上游能力」 | 悬浮弹窗「热池与状态」 |
+| :---: | :---: | :---: |
+| ![悬浮弹窗「额度与消耗」](docs/assets/dsh-connect-doubao-popover-quota.png) | ![悬浮弹窗「上游能力」](docs/assets/dsh-connect-doubao-popover-capabilities.png) | ![悬浮弹窗「热池与状态」](docs/assets/dsh-connect-doubao-popover-pool.png) |
+
+![设置页「模型与倍率」：支持按厂商筛选，查看上下文长度、读图徽章、推理档位与倍率](docs/assets/dsh-connect-doubao-settings-section.png)
+
+![设置页「登录与运维」：ACP 热池管理、跨设备云端会话与 CLI 守护服务诊断](docs/assets/dsh-connect-doubao-settings-ops.png)
 
 ---
 

@@ -6,7 +6,7 @@
 
 > **Version 2.0.0 (stable)**: Connects **official Doubao CLI** (`@bytedance/doubao-cli`) to DeepSeek Harness on Windows x64. Includes multi-model chat with inbound image reading via workspace `Read` staging, prompt-emulated tool calling, reasoning effort ladders, and a warm ACP session pool with safe `-p` fallback; maps all **31 official online skills** into up to **10 native DSH tools** (with two-step gift-card confirmation), multi-format artifact storage, cross-device cloud session management, CLI service controls and health diagnostics, DSH 0.4 `auth: 'required'` + `ctx.connection.admit` guards, a 7-day persisted points ledger, a redesigned **4-Tab settings console**, and **three-layer composer mini-cards** (points pill, Plan A prompt-template popover with deduplicated insertion, and conditional context banner).
 
-![Doubao card: quota panel and model checklist](docs/assets/dsh-connect-doubao-quota-card.png)
+![Settings — Capabilities & Preferences tab managing 7 groups across 31 official skills](docs/assets/dsh-connect-doubao-quota-card.png)
 
 ---
 
@@ -80,7 +80,15 @@ Select `image-gen` to generate images via CLI with multi-source URL recovery (st
   - day state is **atomically persisted** to `~/.dsh/dsh-connect-doubao-autocheckin.json` (attempts and done survive reloads/restarts) plus a 3s startup catch-up tick;
   - **card shows real scheduler status** (signed automatically today / already signed / not run yet / retrying / failure reason in red) plus a manual **「刷新签到状态」** button (no background polling in the card).
 
-![Model selector and settings](docs/assets/dsh-connect-doubao-settings-section.png)
+### Screenshots (v2.0.0)
+
+| Popover — Quota & Usage | Popover — Upstream Capabilities | Popover — Pool & Status |
+| :---: | :---: | :---: |
+| ![Popover Quota & Usage](docs/assets/dsh-connect-doubao-popover-quota.png) | ![Popover Upstream Capabilities](docs/assets/dsh-connect-doubao-popover-capabilities.png) | ![Popover Pool & Status](docs/assets/dsh-connect-doubao-popover-pool.png) |
+
+![Settings — Models & Multipliers tab with vendor filters, context sizes, image badges, efforts, and multipliers](docs/assets/dsh-connect-doubao-settings-section.png)
+
+![Settings — Login & Ops tab with ACP warm pool, cloud sessions, and CLI daemon diagnostics](docs/assets/dsh-connect-doubao-settings-ops.png)
 
 ---
 
