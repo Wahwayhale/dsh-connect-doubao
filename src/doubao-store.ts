@@ -99,7 +99,7 @@ export function readStoredSettings(path: string = settingsFilePath()): Partial<D
     return {}
   }
   try {
-    return normalise(JSON.parse(text) as unknown)
+    return normalise(JSON.parse(text.replace(/^\uFEFF/, '')) as unknown)
   } catch {
     return {}
   }

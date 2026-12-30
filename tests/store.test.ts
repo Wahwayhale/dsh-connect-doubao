@@ -30,6 +30,14 @@ afterEach(() => {
 })
 
 describe('readStoredSettings', () => {
+  it('preserves settings from a UTF-8 BOM file and writes without a BOM', () => {
+    writeFileSync(file, '\uFEFF{"toolEmulation":false}')
+    expect(readStoredSettings(file)).toEqual({ toolEmulation: false })
+    writeStoredSetting('autoCheckin', true, file)
+    expect(readFileSync(file, 'utf8')).toMatch(/^\{/)
+    expect(readStoredSettings(file)).toEqual({ toolEmulation: false, autoCheckin: true })
+  })
+
   it('returns {} when the file does not exist', () => {
     expect(readStoredSettings(file)).toEqual({})
   })
