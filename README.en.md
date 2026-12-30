@@ -4,7 +4,7 @@
 [![license](https://img.shields.io/npm/l/dsh-connect-doubao.svg)](./LICENSE)
 [![dshfind](https://img.shields.io/badge/dshmarket-dshfind-blueviolet)](https://dshfind.dev)
 
-> **Version 2.0.0 (stable)**: Connects **official Doubao CLI** (`@bytedance/doubao-cli`) to DeepSeek Harness on Windows x64. Includes multi-model chat with inbound image reading via workspace `Read` staging, prompt-emulated tool calling, reasoning effort ladders, and a warm ACP session pool with safe `-p` fallback; maps all **31 official online skills** into up to **10 native DSH tools** (with two-step gift-card confirmation), multi-format artifact storage, cross-device cloud session management, CLI service controls and health diagnostics, DSH 0.4 `auth: 'required'` + `ctx.connection.admit` guards, a 7-day persisted points ledger, a redesigned **4-Tab settings console**, and **three-layer composer mini-cards** (points pill, Plan A prompt-template popover with deduplicated insertion, and conditional context banner).
+> **Version 2.0.0 (stable)**: Connects **official Doubao CLI** (`@bytedance/doubao-cli`) to DeepSeek Harness on Windows x64 (primary; Linux/macOS are supported for browser sign-in and the cookie session). Includes multi-model chat with inbound image reading via workspace `Read` staging, prompt-emulated tool calling, reasoning effort ladders, and a warm ACP session pool with safe `-p` fallback; maps all **31 official online skills** into up to **10 native DSH tools** (with two-step gift-card confirmation), multi-format artifact storage, cross-device cloud session management, CLI service controls and health diagnostics, DSH 0.4 `auth: 'required'` + `ctx.connection.admit` guards, a 7-day persisted points ledger, a redesigned **4-Tab settings console**, and **three-layer composer mini-cards** (points pill, Plan A prompt-template popover with deduplicated insertion, and conditional context banner).
 
 ![Settings — Capabilities & Preferences tab managing 7 groups across 31 official skills](docs/assets/dsh-connect-doubao-quota-card.png)
 
@@ -17,7 +17,7 @@ Starting with 1.0.0, the legacy `/chat/completion` Cookie transport, CDP page re
 | Channel | What it serves | How to sign in | Where credentials live |
 | --- | --- | --- | --- |
 | **Official Doubao CLI** (model path) | Chat, multi-turn continuation, prompt-emulated tools, reasoning effort, model list, Seedream images | Run `doubao login`, or click **「登录豆包 CLI」** at the **top** of the Doubao settings card | Managed by official CLI itself |
-| **Cookie session** (quota & check-in) | Quota panel, manual/automatic daily check-in, remaining points | Click **「重新登录」** at the **bottom** of the card and scan QR once in an isolated Chromium window | Cookies sealed with Windows **DPAPI** at `%USERPROFILE%\.dsh\doubao-credentials-browser.dpapi` |
+| **Cookie session** (quota & check-in) | Quota panel, manual/automatic daily check-in, remaining points | Click **「重新登录」** at the **bottom** of the card and scan QR once in an isolated Chromium window | Windows: **DPAPI**-sealed at `%USERPROFILE%\.dsh\doubao-credentials-browser.dpapi`; Linux: system keyring via libsecret (`secret-tool`); macOS: login Keychain — no plaintext file |
 
 - **Signing in to Doubao CLI alone enables chat and image generation**; missing Cookie session only disables quota/check-in features.
 - Model turns do **not** require the Doubao desktop app or a CDP debug port.
@@ -27,9 +27,10 @@ Starting with 1.0.0, the legacy `/chat/completion` Cookie transport, CDP page re
 
 | Item | Requirement |
 | --- | --- |
-| **OS** | **Windows x64** (DPAPI is Windows-only) |
+| **OS** | **Windows x64** primary; Linux/macOS work for browser sign-in and the cookie session (DPAPI on Windows, system keyring on Linux, Keychain on macOS) |
 | **Official Doubao CLI** | `@bytedance/doubao-cli` installed (native `%LOCALAPPDATA%\doubao_cli\app\current\doubao.exe` is preferred; override with `DSH_DOUBAO_CLI_BIN`) |
-| **Browser** | Chrome or Edge installed (only used for the quota/check-in QR window) |
+| **Browser** | Chrome / Edge / Chromium or another Chromium-based browser installed (only used for the quota/check-in QR window; falls back to the DSH Electron shell when none is found) |
+| **Credential store** | Linux: `libsecret-tools` (`secret-tool`) with a working Secret Service (GNOME Keyring / KWallet); macOS: built-in login Keychain |
 | **DeepSeek Harness** | `>=0.3.0-rc.1 <0.4.0` or `>=0.4.0-0 <0.5.0-0` (verified on `0.4.0-rc.1`) |
 
 ---
@@ -162,7 +163,7 @@ Baseline: **34 test files, 334 tests passing**, plus **318 zh/en locale keys**. 
 
 ## Known limitations
 
-- Windows x64 only (DPAPI cookie sealing).
+- Platform notes: the cookie session uses DPAPI on Windows, the system keyring via libsecret on Linux and the login Keychain on macOS; no plaintext credential file is written. Linux needs `libsecret-tools`; other CLI-backed features follow whatever platforms the official CLI supports.
 - First-token latency still includes upstream task-pipeline queueing, which ACP cannot eliminate.
 - Tool calling is prompt-emulated and relies on model instruction following.
 - Points consumption uses integer balance deltas (sub-point turns may record `0`) and is tracked per plugin process.

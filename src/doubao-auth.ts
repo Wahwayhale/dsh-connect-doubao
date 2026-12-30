@@ -23,10 +23,11 @@
  * means one account: no fallback can silently serve whoever else happened to be
  * signed in somewhere on this machine.
  *
- * SECURITY: cookie values live in this process's memory and in one file sealed
- * with Windows DPAPI (current-user scope), which no other Windows account and no
- * other machine can open. Nothing here is logged, and nothing leaves except the
- * outbound request's `Cookie:` header.
+ * SECURITY: cookie values live in this process's memory and in the OS
+ * credential store — a DPAPI-sealed file on Windows (current-user scope),
+ * GNOME Keyring / KWallet via libsecret on Linux, or the login Keychain on
+ * macOS. Nothing here is logged, and nothing leaves except the outbound
+ * request's `Cookie:` header.
  *
  * @module dsh-connect-doubao/auth
  */
@@ -34,6 +35,7 @@ import { readFileSync, writeFileSync, mkdirSync, existsSync, unlinkSync, rmSync,
 import { tmpdir, homedir } from 'node:os'
 import { join, dirname } from 'node:path'
 import { spawnSync } from 'node:child_process'
+import { deleteKeyringSecret, readKeyringSecret, writeKeyringSecret } from './doubao-auth-keyring.ts'
 
 export interface DoubaoCredentials {
   /** Cookie pairs ready for a `Cookie:` header. */
@@ -49,10 +51,11 @@ export interface DoubaoCredentials {
 /**
  * How long a loaded session stays in the process cache.
  *
- * Not a security boundary: DPAPI unprotect costs a PowerShell child process, and
- * every upstream call wants the header, so the cache is what keeps a chat turn
- * from spawning one process per request. Doubao rotates its own cookies
- * server-side; the first rejected request is the accurate expiry signal.
+ * Not a security boundary: the read costs a child process (PowerShell DPAPI on
+ * Windows, secret-tool / security on POSIX), and every upstream call wants the
+ * header, so the cache is what keeps a chat turn from spawning one process per
+ * request. Doubao rotates its own cookies server-side; the first rejected
+ * request is the accurate expiry signal.
  */
 export const CREDENTIAL_TTL_MS = 10 * 60 * 1000
 
@@ -332,12 +335,20 @@ function dpapiCall(mode: 'protect' | 'unprotect', blob: Buffer): Buffer {
  * that could only invent failures for a session that still works.
  */
 const BROWSER_CACHE_FILENAME = 'doubao-credentials-browser.dpapi'
+const MISSING_SESSION_REASON = '还没有浏览器登录态。请在豆包卡片里点「重新登录」扫码一次。'
 
 function browserCachePath(): string {
   return join(homedir(), '.dsh', BROWSER_CACHE_FILENAME)
 }
 
-/** Seal browser-harvested cookies to disk. Throws on a DPAPI failure. */
+/**
+ * Store browser-harvested cookies.
+ *
+ * Windows seals the session with DPAPI (current-user scope) into
+ * `~/.dsh/doubao-credentials-browser.dpapi`. POSIX stores the same JSON in the
+ * OS credential store (libsecret on Linux, Keychain on macOS) and writes no
+ * file; see `./doubao-auth-keyring.ts`.
+ */
 export function saveBrowserCredentials(pairs: Map<string, string>): void {
   const header = [...pairs.entries()].map(([name, value]) => `${name}=${value}`).join('; ')
   const payload = JSON.stringify({
@@ -346,51 +357,84 @@ export function saveBrowserCredentials(pairs: Map<string, string>): void {
     header,
     pairs: [...pairs.entries()],
   })
+  if (process.platform !== 'win32') {
+    writeKeyringSecret(payload)
+    // A file left by an older build would be plaintext; drop it once the
+    // keyring holds the session.
+    try { unlinkSync(browserCachePath()) } catch { /* nothing to remove */ }
+    return
+  }
   const sealed = dpapiCall('protect', Buffer.from(payload, 'utf8'))
-  mkdirSync(dirname(browserCachePath()), { recursive: true })
-  writeFileSync(browserCachePath(), sealed, { mode: 0o600 })
+  const path = browserCachePath()
+  mkdirSync(dirname(path), { recursive: true })
+  writeFileSync(path, sealed, { mode: 0o600 })
 }
 
-/** Read the sealed browser session along with a failure diagnosis when unusable. */
-function readBrowserCredentials():
-  | { ok: true; credentials: DoubaoCredentials }
-  | { ok: false; kind: 'missing' | 'dpapi' | 'incomplete'; reason: string } {
+type StoredSession =
+  | { ok: true; payload: string }
+  | { ok: false; kind: 'missing' }
+  | { ok: false; kind: 'unreadable'; reason: string }
+
+/** Fetch the session payload from whichever store this platform uses. */
+function readStoredSession(): StoredSession {
+  if (process.platform !== 'win32') {
+    const read = readKeyringSecret()
+    if (read.ok) return { ok: true, payload: read.secret }
+    if (read.kind === 'missing') return { ok: false, kind: 'missing' }
+    return {
+      ok: false,
+      kind: 'unreadable',
+      reason: `本机保存的会话无法读取（${read.detail}），请重新登录一次。`,
+    }
+  }
+
   let sealed: Buffer
   try {
     sealed = readFileSync(browserCachePath())
   } catch (error: unknown) {
     const code = (error as NodeJS.ErrnoException | undefined)?.code
-    if (code === 'ENOENT') {
-      return {
-        ok: false,
-        kind: 'missing',
-        reason: '还没有浏览器登录态。请在豆包卡片里点「重新登录」扫码一次。',
-      }
-    }
+    if (code === 'ENOENT') return { ok: false, kind: 'missing' }
     return {
       ok: false,
-      kind: 'dpapi',
+      kind: 'unreadable',
       reason: `本机保存的会话无法读取（${(error as Error)?.message ?? String(error)}），请重新登录一次。`,
     }
+  }
+  try {
+    return { ok: true, payload: dpapiCall('unprotect', sealed).toString('utf8') }
+  } catch (error: unknown) {
+    return {
+      ok: false,
+      kind: 'unreadable',
+      reason: `本机保存的会话无法解密（${(error as Error)?.message ?? String(error)}），请重新登录一次。`,
+    }
+  }
+}
+
+/** Read the stored browser session along with a failure diagnosis when unusable. */
+function readBrowserCredentials():
+  | { ok: true; credentials: DoubaoCredentials }
+  | { ok: false; kind: 'missing' | 'unreadable' | 'incomplete'; reason: string } {
+  const stored = readStoredSession()
+  if (!stored.ok) {
+    if (stored.kind === 'missing') return { ok: false, kind: 'missing', reason: MISSING_SESSION_REASON }
+    return { ok: false, kind: 'unreadable', reason: stored.reason }
   }
 
   let parsed: { header?: unknown; pairs?: unknown }
   try {
-    const json = dpapiCall('unprotect', sealed).toString('utf8')
-    parsed = JSON.parse(json) as { header?: unknown; pairs?: unknown }
-  } catch (error: unknown) {
-    return {
-      ok: false,
-      kind: 'dpapi',
-      reason: `本机保存的会话无法解密（${(error as Error)?.message ?? String(error)}），请重新登录一次。`,
-    }
+    // No parser message on purpose: a JSON.parse error quotes its input, and
+    // here the input is the cookie jar itself.
+    parsed = JSON.parse(stored.payload) as { header?: unknown; pairs?: unknown }
+  } catch {
+    return { ok: false, kind: 'unreadable', reason: '本机保存的会话格式损坏，请重新登录一次。' }
   }
 
   if (typeof parsed.header !== 'string' || !Array.isArray(parsed.pairs)) {
     return {
       ok: false,
-      kind: 'dpapi',
-      reason: '本机保存的会话格式损坏（无法解密），请重新登录一次。',
+      kind: 'unreadable',
+      reason: '本机保存的会话格式损坏，请重新登录一次。',
     }
   }
   const pairs = new Map<string, string>()
@@ -414,19 +458,23 @@ function readBrowserCredentials():
   return { ok: true, credentials: { ok: true, header: parsed.header, pairs } }
 }
 
-/** Read the sealed browser session, or `undefined` when absent/unusable. */
+/** Read the stored browser session, or `undefined` when absent/unusable. */
 export function loadBrowserCredentials(): DoubaoCredentials | undefined {
   const result = readBrowserCredentials()
   return result.ok ? result.credentials : undefined
 }
 
-/** True when a sealed browser session exists on disk. */
+/** True when a stored browser session exists. */
 export function hasBrowserCredentials(): boolean {
   return loadBrowserCredentials() !== undefined
 }
 
-/** Drop the sealed session (a re-login always overwrites it). */
+/** Drop the stored session (a re-login always overwrites it). */
 export function clearBrowserCredentials(): void {
+  if (process.platform !== 'win32') {
+    try { deleteKeyringSecret() } catch { /* already gone */ }
+  }
+  // Also drop any session file left by older builds; POSIX builds write none.
   try { unlinkSync(browserCachePath()) } catch { /* already gone */ }
 }
 
@@ -461,7 +509,7 @@ export {
  * Public entry point
  * ------------------------------------------------------------------ */
 
-const DPAPI_FAILURE_CACHE_TTL_MS = 15_000
+const UNREADABLE_FAILURE_CACHE_TTL_MS = 15_000
 let cached: { at: number; credentials: DoubaoCredentials; ttlMs: number } | undefined
 
 /**
@@ -469,11 +517,12 @@ let cached: { at: number; credentials: DoubaoCredentials; ttlMs: number } | unde
  * tells the user what to do about it.
  *
  * Cached in process memory for `CREDENTIAL_TTL_MS` because the read costs a
- * PowerShell child process. A failure is reported as `{ ok: false, reason }`
- * rather than thrown so the provider can surface an actionable message instead
- * of a stack trace; the login route drops this cache, so a fresh scan is visible
- * immediately. Missing-file (`ENOENT`) reads are cheap and never cached, so a
- * CLI sign-in is picked up immediately without a restart.
+ * child process (PowerShell DPAPI on Windows, secret-tool / security on POSIX).
+ * A failure is reported as `{ ok: false, reason }` rather than thrown so the
+ * provider can surface an actionable message instead of a stack trace; the
+ * login route drops this cache, so a fresh scan is visible immediately. Missing
+ * sessions are cheap and never cached, so a CLI sign-in is picked up
+ * immediately without a restart.
  */
 export function loadDoubaoCredentials(options: { force?: boolean } = {}): DoubaoCredentials {
   const now = Date.now()
@@ -493,8 +542,8 @@ export function loadDoubaoCredentials(options: { force?: boolean } = {}): Doubao
 
   if (read.ok) {
     cached = { at: now, credentials, ttlMs: CREDENTIAL_TTL_MS }
-  } else if (read.kind === 'dpapi') {
-    cached = { at: now, credentials, ttlMs: DPAPI_FAILURE_CACHE_TTL_MS }
+  } else if (read.kind === 'unreadable') {
+    cached = { at: now, credentials, ttlMs: UNREADABLE_FAILURE_CACHE_TTL_MS }
   } else {
     cached = undefined
   }
@@ -507,7 +556,7 @@ export function invalidateCredentialCache(): void {
 }
 
 /**
- * Revoke the sealed session on disk as well.
+ * Revoke the stored session as well.
  *
  * Called when the server refuses the session. Replacing it needs a fresh QR
  * scan, so keeping the file would only make every later request fail the same

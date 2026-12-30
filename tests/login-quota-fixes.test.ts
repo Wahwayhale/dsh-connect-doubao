@@ -1,4 +1,4 @@
-import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
@@ -17,13 +17,29 @@ import { applyRenewals, invalidateRenewals } from '../src/doubao-account-http.ts
 import { classifyQuotaView, type DoubaoQuotaView } from '../src/client/contract.ts'
 import { zh, en } from '../src/client/locales.ts'
 
+// The POSIX keyring is the OS credential store; keep tests off the real one.
+const keyringState = vi.hoisted(() => {
+  const state: { secret: string | undefined } = { secret: undefined }
+  return {
+    state,
+    readKeyringSecret: vi.fn(() =>
+      state.secret === undefined
+        ? { ok: false as const, kind: 'missing' as const }
+        : { ok: true as const, secret: state.secret }),
+    writeKeyringSecret: vi.fn((secret: string) => { state.secret = secret }),
+    deleteKeyringSecret: vi.fn(() => { state.secret = undefined }),
+  }
+})
+
+vi.mock('../src/doubao-auth-keyring.ts', () => keyringState)
+
 const sampleCreds = {
   ok: true,
   header: REQUIRED_COOKIE_NAMES.map((name) => `${name}=v`).join('; '),
   pairs: new Map(REQUIRED_COOKIE_NAMES.map((name) => [name, 'v'])),
 }
 
-describe('login & DPAPI credential fixes', () => {
+describe('login & credential storage fixes', () => {
   let home = ''
   let savedUserProfile: string | undefined
   let savedHome: string | undefined
@@ -34,6 +50,10 @@ describe('login & DPAPI credential fixes', () => {
     home = mkdtempSync(join(tmpdir(), 'dsh-doubao-auth-fix-'))
     process.env.USERPROFILE = home
     process.env.HOME = home
+    keyringState.state.secret = undefined
+    keyringState.readKeyringSecret.mockClear()
+    keyringState.writeKeyringSecret.mockClear()
+    keyringState.deleteKeyringSecret.mockClear()
     invalidateCredentialCache()
   })
 
@@ -47,7 +67,7 @@ describe('login & DPAPI credential fixes', () => {
     rmSync(home, { recursive: true, force: true })
   })
 
-  it('distinguishes a missing DPAPI file (signed_out) from a corrupt/unreadable DPAPI file (unreadable)', () => {
+  it('distinguishes a missing session (signed_out) from a corrupt/unreadable session (unreadable)', () => {
     const missing = loadDoubaoCredentials({ force: true })
     expect(missing.ok).toBe(false)
     expect(missing.reason).toContain('还没有浏览器登录态')
@@ -62,11 +82,15 @@ describe('login & DPAPI credential fixes', () => {
       error: missing.reason ?? null,
     })).toBe('signed_out')
 
-    mkdirSync(join(home, '.dsh'), { recursive: true })
-    writeFileSync(join(home, '.dsh', 'doubao-credentials-browser.dpapi'), Buffer.from('corrupt-dpapi-blob'))
+    if (process.platform === 'win32') {
+      mkdirSync(join(home, '.dsh'), { recursive: true })
+      writeFileSync(join(home, '.dsh', 'doubao-credentials-browser.dpapi'), Buffer.from('corrupt-dpapi-blob'))
+    } else {
+      keyringState.state.secret = 'corrupt-not-json'
+    }
     const corrupt = loadDoubaoCredentials({ force: true })
     expect(corrupt.ok).toBe(false)
-    expect(corrupt.reason).toContain('无法解密')
+    expect(corrupt.reason).toMatch(/无法解密|无法读取|格式损坏/)
     expect(classifyQuotaView({
       ok: false,
       profile: '<not found>',
@@ -103,6 +127,26 @@ describe('login & DPAPI credential fixes', () => {
       expect(failed.reason).toContain('uid_tt')
     },
     20_000,
+  )
+
+  it.skipIf(process.platform === 'win32')(
+    'stores the browser session in the OS keyring on POSIX instead of a file',
+    () => {
+      const pairs = new Map<string, string>(REQUIRED_COOKIE_NAMES.map((name) => [name, `posix-${name}`]))
+      saveBrowserCredentials(pairs)
+      expect(keyringState.writeKeyringSecret).toHaveBeenCalledTimes(1)
+      expect(existsSync(join(home, '.dsh', 'doubao-credentials-browser.dpapi'))).toBe(false)
+
+      invalidateCredentialCache()
+      const loaded = loadDoubaoCredentials({ force: true })
+      expect(loaded.ok).toBe(true)
+      expect(loaded.pairs.get('sessionid')).toBe('posix-sessionid')
+
+      // A re-login overwrites the keyring item; clearing drops it.
+      clearCredentialCache()
+      expect(keyringState.state.secret).toBeUndefined()
+      expect(keyringState.deleteKeyringSecret).toHaveBeenCalled()
+    },
   )
 
   it('includes per-user LOCALAPPDATA Chrome/Edge install paths in browserCandidates', () => {

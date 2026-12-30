@@ -24,8 +24,9 @@
  * session still valid and needs no scan at all.
  *
  * SECURITY: the returned pairs are the user's live session. They are handed to
- * `doubao-auth.ts`, which seals them with DPAPI before anything touches disk.
- * Nothing here logs a value.
+ * `doubao-auth.ts`, which seals them with DPAPI on Windows or stores them in the
+ * OS credential store (libsecret on Linux, Keychain on macOS). Nothing here logs
+ * a value.
  *
  * @module dsh-connect-doubao/auth-browser
  */
