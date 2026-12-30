@@ -221,7 +221,7 @@ node scripts/validate-submission.mjs
 node scripts/publish-checklist.mjs
 ```
 
-当前测试基线：**32 个测试文件、323 个测试全部通过**（含 **318 个中英双语 locale 键**；所有推理与 HTTP 上游在测试中用假子进程或 mock 隔离，单元测试不访问真实个人 Cookie，也不读写真实状态文件）。详细架构与实测数据见 **[docs/CLI-UPSTREAM.md](./docs/CLI-UPSTREAM.md)**，逐版本变更见 **[CHANGELOG.md](./CHANGELOG.md)**。
+当前测试基线：**34 个测试文件、334 个测试全部通过**（含 **318 个中英双语 locale 键**；所有推理与 HTTP 上游在测试中用假子进程或 mock 隔离，单元测试不访问真实个人 Cookie，也不读写真实状态文件）。详细架构与实测数据见 **[docs/CLI-UPSTREAM.md](./docs/CLI-UPSTREAM.md)**，逐版本变更见 **[CHANGELOG.md](./CHANGELOG.md)**。
 
 ---
 

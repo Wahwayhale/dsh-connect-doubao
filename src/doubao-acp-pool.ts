@@ -31,10 +31,12 @@ import { isAbsolute, join, resolve, sep } from 'node:path'
 import type { ChatRequestOptions, DoubaoChatResult, StreamCallbacks } from './doubao-types.ts'
 import { DoubaoUpstreamError } from './doubao-types.ts'
 
-export const ACP_POOL_MAX_SESSIONS = 3
-export const ACP_SESSION_IDLE_TTL_MS = 20 * 60 * 1000
+export const ACP_POOL_MAX_SESSIONS = 8
+export const ACP_SESSION_IDLE_TTL_MS = 60 * 60 * 1000
+/** Hard wall-clock cap per turn (`0` = unlimited; governed only by idle timeout & AbortSignal). */
+export const ACP_TURN_MAX_MS = 0
 const ACP_HANDSHAKE_TIMEOUT_MS = 45_000
-const ACP_ABORT_GRACE_MS = 5_000
+const ACP_ABORT_GRACE_MS = 15_000
 
 type SpawnFn = typeof spawn
 
@@ -53,7 +55,10 @@ export interface AcpPoolDependencies {
   /** Serialized execution runner (same queue as `-p` turns). */
   enqueue: <T>(fn: () => Promise<T>, signal?: AbortSignal) => Promise<T>
   killProcessTree: (child: ChildProcess) => void
+  /** Idle timeout (reset whenever ACP emits text/thinking/update chunks). */
   timeoutMs: number
+  /** Optional hard wall-clock ceiling per turn (`0` or omitted = unlimited). */
+  maxTurnMs?: number
 }
 
 export interface AcpChatCallOptions extends ChatRequestOptions {
@@ -93,7 +98,7 @@ export interface AcpPoolStatusView {
 interface PendingRpc {
   resolve: (value: unknown) => void
   reject: (error: Error) => void
-  timer: ReturnType<typeof setTimeout>
+  timer?: ReturnType<typeof setTimeout>
 }
 
 interface ActiveTurnState {
@@ -101,6 +106,10 @@ interface ActiveTurnState {
   thoughtParts: string[]
   onText?: ((delta: string) => void) | undefined
   onThinking?: ((delta: string) => void) | undefined
+  onExternalActivity?: (() => void) | undefined
+  onActivity?: (() => void) | undefined
+  /** Tool calls currently executing inside the CLI (idle timeout is suspended while non-empty). */
+  pendingTools: Set<string>
 }
 
 interface PoolSession {
@@ -286,24 +295,32 @@ export class DoubaoAcpPool {
     }
   }
 
-  private sendRequest<T>(session: PoolSession, method: string, params: Record<string, unknown>, timeoutMs: number): Promise<T> {
+  private sendRequest<T>(
+    session: PoolSession,
+    method: string,
+    params: Record<string, unknown>,
+    timeoutMs?: number,
+  ): Promise<T> {
     const id = session.nextRpcId++
     return new Promise<T>((resolve, reject) => {
-      const timer = setTimeout(() => {
-        if (!session.pending.has(id)) return
-        session.pending.delete(id)
-        reject(new DoubaoUpstreamError(`ACP ${method} 超时（${Math.round(timeoutMs / 1000)}s）`, undefined, false, {
-          kind: 'upstream', transport: true,
-        }))
-      }, timeoutMs)
-      timer.unref?.()
+      let timer: ReturnType<typeof setTimeout> | undefined
+      if (timeoutMs !== undefined && Number.isFinite(timeoutMs) && timeoutMs > 0) {
+        timer = setTimeout(() => {
+          if (!session.pending.has(id)) return
+          session.pending.delete(id)
+          reject(new DoubaoUpstreamError(`ACP ${method} 超时（${Math.round(timeoutMs / 1000)}s）`, undefined, false, {
+            kind: 'upstream', transport: true,
+          }))
+        }, timeoutMs)
+        timer.unref?.()
+      }
       session.pending.set(id, {
         resolve: (value) => resolve(value as T),
         reject,
-        timer,
+        ...(timer !== undefined ? { timer } : {}),
       })
       if (!this.writeLine(session, { jsonrpc: '2.0', id, method, params })) {
-        clearTimeout(timer)
+        if (timer !== undefined) clearTimeout(timer)
         session.pending.delete(id)
         reject(new DoubaoUpstreamError('ACP 会话进程管道已关闭', undefined, false, { kind: 'network', transport: true }))
       }
@@ -316,7 +333,7 @@ export class DoubaoAcpPool {
 
   private rejectAllPending(session: PoolSession, error: Error): void {
     for (const p of session.pending.values()) {
-      clearTimeout(p.timer)
+      if (p.timer !== undefined) clearTimeout(p.timer)
       try { p.reject(error) } catch { /* noop */ }
     }
     session.pending.clear()
@@ -389,7 +406,7 @@ export class DoubaoAcpPool {
       const p = session.pending.get(id)
       if (!p) return
       session.pending.delete(id)
-      clearTimeout(p.timer)
+      if (p.timer !== undefined) clearTimeout(p.timer)
       if (msg['error'] !== undefined && msg['error'] !== null) {
         const err = msg['error'] as AcpRpcErrorShape
         p.reject(new DoubaoUpstreamError(
@@ -428,6 +445,24 @@ export class DoubaoAcpPool {
       if (sid !== session.acpSessionId) return
       const turn = session.activeTurn
       if (!turn) return
+      turn.onActivity?.()
+      turn.onExternalActivity?.()
+      if (kind === 'tool_call' && typeof update['toolCallId'] === 'string') {
+        const status = update['status']
+        if (status !== 'completed' && status !== 'failed') {
+          turn.pendingTools.add(update['toolCallId'])
+          turn.onActivity?.()
+        }
+        return
+      }
+      if (kind === 'tool_call_update' && typeof update['toolCallId'] === 'string') {
+        const status = update['status']
+        if (status === 'completed' || status === 'failed') {
+          turn.pendingTools.delete(update['toolCallId'])
+          turn.onActivity?.()
+        }
+        return
+      }
       const content = update['content']
       if (!isRecord(content) || content['type'] !== 'text' || typeof content['text'] !== 'string') return
       const piece = content['text']
@@ -713,11 +748,16 @@ export class DoubaoAcpPool {
         thoughtParts,
         onText: options.callbacks?.onText,
         onThinking: options.callbacks?.onThinking,
+        onExternalActivity: options.callbacks?.onActivity,
+        pendingTools: new Set<string>(),
       }
       s.activeTurn = turn
 
-      const timeoutMs = this.deps.timeoutMs
-      let timeoutTimer: ReturnType<typeof setTimeout> | undefined
+      const idleTimeoutMs = this.deps.timeoutMs
+      const maxTurnMs = this.deps.maxTurnMs ?? ACP_TURN_MAX_MS
+      const hasMaxTurnCap = Number.isFinite(maxTurnMs) && maxTurnMs > 0
+      let idleTimer: ReturnType<typeof setTimeout> | undefined
+      let maxTimer: ReturnType<typeof setTimeout> | undefined
       let abortGraceTimer: ReturnType<typeof setTimeout> | undefined
 
       try {
@@ -734,21 +774,41 @@ export class DoubaoAcpPool {
           abortGraceTimer.unref?.()
         }
 
-        const promptPromise = this.sendRequest<PromptResult>(s, 'session/prompt', {
-          sessionId: s.acpSessionId,
-          prompt: [{ type: 'text', text: promptToSend }],
-        }, timeoutMs + ACP_ABORT_GRACE_MS)
+        const promptPromise = this.sendRequest<PromptResult>(
+          s,
+          'session/prompt',
+          {
+            sessionId: s.acpSessionId,
+            prompt: [{ type: 'text', text: promptToSend }],
+          },
+          hasMaxTurnCap ? maxTurnMs + ACP_ABORT_GRACE_MS : undefined,
+        )
 
         const timeoutPromise = new Promise<never>((_resolve, reject) => {
-          timeoutTimer = setTimeout(() => {
+          const expire = (label: string, ms: number): void => {
+            // Settle the race FIRST so a fast `cancelled` reply from the CLI
+            // cannot overwrite the timeout diagnostic in Promise.race.
+            reject(new DoubaoUpstreamError(`timeout: 豆包 ACP ${label}（${Math.round(ms / 1000)} 秒）`, undefined, false, {
+              kind: 'upstream',
+            }))
             this.sendNotification(s, 'session/cancel', { sessionId: s.acpSessionId })
             // Retire the child so its desynchronized state can never poison the next turn.
             this.retireSession(s)
-            reject(new DoubaoUpstreamError(`timeout: 豆包 ACP 在 ${Math.round(timeoutMs / 1000)} 秒内未完成任务`, undefined, false, {
-              kind: 'upstream',
-            }))
-          }, timeoutMs)
-          timeoutTimer.unref?.()
+          }
+          const armIdle = (): void => {
+            if (idleTimer !== undefined) clearTimeout(idleTimer)
+            // Never kill a turn while CLI is executing a long tool (test/build suite)
+            // or when idle timeout is configured as 0 (unlimited).
+            if (idleTimeoutMs <= 0 || turn.pendingTools.size > 0) return
+            idleTimer = setTimeout(() => expire('长时间无新输出', idleTimeoutMs), idleTimeoutMs)
+            idleTimer.unref?.()
+          }
+          turn.onActivity = armIdle
+          armIdle()
+          if (hasMaxTurnCap) {
+            maxTimer = setTimeout(() => expire('单轮总时长超出上限', maxTurnMs), maxTurnMs)
+            maxTimer.unref?.()
+          }
         })
 
         if (options.signal !== undefined) {
@@ -784,7 +844,9 @@ export class DoubaoAcpPool {
             images: [],
           }
         } finally {
-          if (timeoutTimer !== undefined) clearTimeout(timeoutTimer)
+          turn.onActivity = undefined
+          if (idleTimer !== undefined) clearTimeout(idleTimer)
+          if (maxTimer !== undefined) clearTimeout(maxTimer)
           if (abortGraceTimer !== undefined) clearTimeout(abortGraceTimer)
           options.signal?.removeEventListener('abort', onAbort)
         }

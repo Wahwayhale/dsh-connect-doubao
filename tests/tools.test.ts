@@ -247,6 +247,50 @@ describe('parseToolCalls', () => {
     const unclosed = '前文。```doubao-tool\n{"name":"read_file","arguments":{"path":"a.txt"}}'
     expect(parseToolCalls(unclosed, tools)).toEqual({ calls: [], text: unclosed, rejectedCalls: false })
   })
+
+  it('recovers relaxed JSON (trailing comma, comments, single quotes, raw newlines) and tolerates casing / 1-edit typos (issue #70)', () => {
+    const out1 = parseToolCalls("```doubao-tool\n{'name':'Read_File','arguments':{'path':'a.txt', // note\n}}\n```", tools)
+    expect(out1.calls).toHaveLength(1)
+    expect(out1.calls[0]?.name).toBe('read_file')
+    expect(JSON.parse(out1.calls[0]!.arguments)).toEqual({ path: 'a.txt' })
+    expect(out1.rejectedCalls).toBe(false)
+
+    const out2 = parseToolCalls('```doubao-tool\n{"name":"read_fil","arguments":{"path":"b.ts"}}\n```', tools)
+    expect(out2.calls.map((c) => c.name)).toEqual(['read_file'])
+
+    const out3 = parseToolCalls('```doubao-tool\n{"name":"write_file","arguments":{"path":"test.js","content":"const a = 1;\n// ```js sample\nconst b = 2;"}}\n```', tools)
+    expect(out3.calls).toHaveLength(1)
+    expect(out3.calls[0]?.name).toBe('write_file')
+    expect(JSON.parse(out3.calls[0]!.arguments).content).toContain('const b = 2;')
+    expect(out3.rejectedCalls).toBe(false)
+  })
+
+  it('passes through extra/missing schema fields for DSH self-correction and emits specific rejection reasons', () => {
+    const strictTool = [{
+      type: 'function',
+      function: {
+        name: 'write_file',
+        parameters: {
+          type: 'object',
+          properties: { path: { type: 'string' }, content: { type: 'string' } },
+          required: ['path', 'content'],
+          additionalProperties: false,
+        },
+      },
+    }]
+    // Extra field & missing required are passed through so DSH can report the concrete error.
+    const pass = parseToolCalls('```doubao-tool\n{"name":"write_file","arguments":{"path":"t.ts","extra":true}}\n```', strictTool)
+    expect(pass.calls).toHaveLength(1)
+    expect(pass.rejectedCalls).toBe(false)
+
+    // Unknown tool reports the exact name and available list.
+    const unknown = parseToolCalls('```doubao-tool\n{"name":"totally_missing","arguments":{}}\n```', tools)
+    expect(unknown.calls).toEqual([])
+    expect(unknown.rejectedCalls).toBe(true)
+    expect(unknown.text).toContain('未知工具 "totally_missing"')
+    expect(unknown.text).toContain('read_file')
+    expect((unknown.rejectionReasons ?? []).length).toBeGreaterThan(0)
+  })
 })
 
 describe('taskWorkspaceOperationsToDshCalls', () => {

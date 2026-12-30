@@ -37,8 +37,8 @@ import {
   type DoubaoModelInfo,
 } from './doubao-catalog.ts'
 
-/** Provider idle ceiling while one stream read is outstanding. */
-export const DOUBAO_STREAM_IDLE_TIMEOUT_MS = 300_000
+/** Provider idle ceiling while one stream read is outstanding (10 min with SSE heartbeats). */
+export const DOUBAO_STREAM_IDLE_TIMEOUT_MS = 600_000
 
 /**
  * Inert pi-ai auth plane.

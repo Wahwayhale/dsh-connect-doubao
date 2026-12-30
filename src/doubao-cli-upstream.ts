@@ -53,8 +53,20 @@ import { ACP_POOL_MAX_SESSIONS, ACP_SESSION_IDLE_TTL_MS, DoubaoAcpPool, type Acp
 export const CLI_EFFORT_ORDER = ['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'] as const
 export type CliEffort = (typeof CLI_EFFORT_ORDER)[number]
 
-/** Default timeout for one CLI chat turn (Agent pipeline first chunk is ~15–17s). */
-export const CLI_CHAT_TIMEOUT_MS = 240_000
+/** Default idle timeout for one CLI chat turn (30 min; overridable via DSH_DOUBAO_IDLE_TIMEOUT_MS, 0 = unlimited). */
+export const CLI_CHAT_TIMEOUT_MS = 1_800_000
+/** Optional hard wall-clock ceiling per turn (`0` = unlimited; idle timeout & AbortSignal still apply). */
+export const CLI_CHAT_MAX_TURN_MS = 0
+
+/** Resolve the idle timeout in ms (`0` = unlimited; positive = idle budget). */
+export function resolveTurnIdleTimeoutMs(fallbackMs: number = CLI_CHAT_TIMEOUT_MS): number {
+  const raw = process.env.DSH_DOUBAO_IDLE_TIMEOUT_MS
+  if (raw !== undefined && raw.trim() !== '') {
+    const n = Number(raw.trim())
+    if (Number.isFinite(n) && n >= 0) return Math.round(n)
+  }
+  return fallbackMs
+}
 /** Image turns include cloud rendering + link assembly (measured ~40–44s). */
 export const CLI_IMAGE_TIMEOUT_MS = 240_000
 
@@ -570,8 +582,11 @@ export interface CliStreamTurnInput {
   /** Additional native CLI flags placed before `-p` (e.g. `--skill-dir`, `--plan`, `--approve-plan`). */
   extraArgs?: readonly string[]
   timeoutMs?: number
+  /** Optional hard wall-clock ceiling per turn (`0` or omitted = unlimited). */
+  maxTurnMs?: number
   signal?: AbortSignal
   onText?: (delta: string) => void
+  onActivity?: () => void
   cwd?: string
 }
 
@@ -638,6 +653,9 @@ export function runCliStreamTurn(input: CliStreamTurnInput): Promise<CliStreamTu
   args.push('--permission-mode', input.permissionMode ?? 'ask_always', '--output-format', 'stream-json', '-p', '-')
 
   const timeoutMs = input.timeoutMs ?? CLI_CHAT_TIMEOUT_MS
+  const maxTurnMs = input.maxTurnMs ?? CLI_CHAT_MAX_TURN_MS
+  const hasMaxTurnCap = Number.isFinite(maxTurnMs) && maxTurnMs > 0
+  let activeToolCount = 0
 
   return new Promise((resolvePromise, rejectPromise) => {
     const startedAt = Date.now()
@@ -664,10 +682,13 @@ export function runCliStreamTurn(input: CliStreamTurnInput): Promise<CliStreamTu
     let lastAssistantText = ''
     const events: unknown[] = []
 
+    let idleTimer: ReturnType<typeof setTimeout> | undefined
+    let maxTimer: ReturnType<typeof setTimeout> | undefined
     const finish = (fn: () => void): void => {
       if (settled) return
       settled = true
-      clearTimeout(timer)
+      if (idleTimer !== undefined) clearTimeout(idleTimer)
+      if (maxTimer !== undefined) clearTimeout(maxTimer)
       input.signal?.removeEventListener('abort', onAbort)
       fn()
     }
@@ -677,18 +698,33 @@ export function runCliStreamTurn(input: CliStreamTurnInput): Promise<CliStreamTu
       finish(() => rejectPromise(abortError()))
     }
 
-    const timer = setTimeout(() => {
+    const expire = (label: string, ms: number): void => {
       killCliProcessTree(child)
       finish(() => resolvePromise({
         ok: false,
         text: '',
         exitCode: null,
-        errorText: `timeout: 豆包 CLI 在 ${Math.round(timeoutMs / 1000)} 秒内未完成任务`,
+        errorText: `timeout: 豆包 CLI ${label}（${Math.round(ms / 1000)} 秒）`,
         durationMs: Date.now() - startedAt,
         events,
       }))
-    }, timeoutMs)
-    timer.unref?.()
+    }
+
+    const resetIdleTimer = (): void => {
+      if (settled) return
+      if (idleTimer !== undefined) clearTimeout(idleTimer)
+      // Suspend idle timer while local tools (tests / builds) are running,
+      // or when timeoutMs <= 0 (unlimited idle budget).
+      if (timeoutMs <= 0 || activeToolCount > 0) return
+      idleTimer = setTimeout(() => expire('长时间无新输出', timeoutMs), timeoutMs)
+      idleTimer.unref?.()
+    }
+
+    resetIdleTimer()
+    if (hasMaxTurnCap) {
+      maxTimer = setTimeout(() => expire('单轮总时长超出上限', maxTurnMs), maxTurnMs)
+      maxTimer.unref?.()
+    }
 
     if (input.signal) {
       if (input.signal.aborted) {
@@ -730,13 +766,25 @@ export function runCliStreamTurn(input: CliStreamTurnInput): Promise<CliStreamTu
             if (block && typeof block === 'object') {
               const b = block as { type?: unknown; text?: unknown }
               if (b.type === 'text' && typeof b.text === 'string') parts.push(b.text)
+              if (b.type === 'tool_use') activeToolCount += 1
             }
           }
+          resetIdleTimer()
           if (parts.length > 0) {
             lastAssistantText = parts.join('\n')
           }
           // Keep EVERY assistant event — pure image blocks carry no text part!
           if (events.length < 800) events.push(ev)
+        }
+      } else if (type === 'user') {
+        const msg = ev['message'] as { content?: unknown } | undefined
+        if (Array.isArray(msg?.content)) {
+          for (const block of msg.content) {
+            if (block && typeof block === 'object' && (block as { type?: unknown }).type === 'tool_result') {
+              activeToolCount = Math.max(0, activeToolCount - 1)
+            }
+          }
+          resetIdleTimer()
         }
       } else if (type === 'result') {
         resultEv = ev as typeof resultEv
@@ -747,6 +795,8 @@ export function runCliStreamTurn(input: CliStreamTurnInput): Promise<CliStreamTu
     }
 
     child.stdout?.on('data', (chunk: Buffer | string) => {
+      input.onActivity?.()
+      resetIdleTimer()
       buf += typeof chunk === 'string' ? chunk : chunk.toString('utf8')
       let nl = buf.indexOf('\n')
       while (nl !== -1) {
@@ -1341,6 +1391,7 @@ function getDefaultAcpPool(): DoubaoAcpPool {
       enqueue: enqueueCliTurn,
       killProcessTree: killCliProcessTree,
       timeoutMs: CLI_CHAT_TIMEOUT_MS,
+      maxTurnMs: CLI_CHAT_MAX_TURN_MS,
       spawn: ((command: string, args: readonly string[], opts: Parameters<SpawnFn>[2]) =>
         spawnImpl(command, args as string[], opts as Parameters<SpawnFn>[2])) as unknown as SpawnFn,
     })
@@ -1411,7 +1462,8 @@ export async function cliChat(
   const modelId = resolveCliModelId(options.modelKey)
   const effort = resolveCliEffort(modelId, options.reasoningLevel)
   const resumeId = options.conversationId && options.conversationId !== '' ? options.conversationId : undefined
-  const toolSuffix = prompt.includes('doubao-tool') ? CLI_NO_LOCAL_TOOLS_NOTE : ''
+  const hasDeclaredTools = Array.isArray(options.declaredTools) && options.declaredTools.length > 0
+  const toolSuffix = hasDeclaredTools || prompt.includes('doubao-tool') ? CLI_NO_LOCAL_TOOLS_NOTE : ''
   const basePrompt = `${prompt}${toolSuffix}`
   const fallbackPrompt = options.fallbackPrompt !== undefined && options.fallbackPrompt.trim() !== ''
     ? `${options.fallbackPrompt}${toolSuffix}`
@@ -1425,6 +1477,9 @@ export async function cliChat(
     },
     onThinking: (d) => {
       options.callbacks?.onThinking?.(d)
+    },
+    onActivity: () => {
+      options.callbacks?.onActivity?.()
     },
   }
 
@@ -1463,9 +1518,10 @@ export async function cliChat(
       // refused or stalls. For image turns switch to `ask_risky`, where reading a
       // staged image runs unattended while risky commands still require approval.
       permissionMode: options.hasImages ? 'ask_risky' : 'ask_always',
-      timeoutMs: CLI_CHAT_TIMEOUT_MS,
+      timeoutMs: resolveTurnIdleTimeoutMs(),
       ...(options.signal !== undefined ? { signal: options.signal } : {}),
       ...(options.callbacks?.onText !== undefined ? { onText: options.callbacks.onText } : {}),
+      ...(options.callbacks?.onActivity !== undefined ? { onActivity: options.callbacks.onActivity } : {}),
     }), options.signal)
 
   let result: CliStreamTurnResult

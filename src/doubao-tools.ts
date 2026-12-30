@@ -59,11 +59,16 @@ const JSON_FENCE_OPEN_RE = /(?<!`)```[ \t]*json(?:[ \t]*\r?\n|[ \t]*(?=[{\[]))/i
 function findClosingFence(text: string, from: number): number {
   let inString = false
   let escaped = false
+  let sawRawNewlineInString = false
+  let atLineStart = true
+  let lastNonWs = ''
   for (let i = from; i < text.length; i++) {
     const ch = text[i]
     if (ch === '\n' || ch === '\r') {
+      if (inString) sawRawNewlineInString = true
       inString = false
       escaped = false
+      atLineStart = true
       continue
     }
     if (inString) {
@@ -78,6 +83,8 @@ function findClosingFence(text: string, from: number): number {
     }
     if (ch === '"') {
       inString = true
+      atLineStart = false
+      lastNonWs = ch
       continue
     }
     if (
@@ -87,7 +94,17 @@ function findClosingFence(text: string, from: number): number {
       && (i === 0 || text[i - 1] !== '`')
       && text[i + 3] !== '`'
     ) {
-      return i
+      // When a broken JSON string previously spilled across a raw newline, ignore
+      // embedded triple-backtick openers like ```js / ```ts inside code payloads.
+      if (!sawRawNewlineInString) return i
+      const after = text[i + 3]
+      const cleanAfter = after === undefined || after === '\n' || after === '\r' || after === ' ' || after === '\t'
+      const afterJsonClose = lastNonWs === '}' || lastNonWs === ']'
+      if ((atLineStart || afterJsonClose) && cleanAfter) return i
+    }
+    if (ch !== undefined && ch !== ' ' && ch !== '\t') {
+      atLineStart = false
+      lastNonWs = ch
     }
   }
   return -1
@@ -162,6 +179,8 @@ export function buildToolContract(tools: readonly InboundTool[]): string {
     '- 严禁在回复里声称「已完成」「已修改」——除非你真的执行了工具调用并收到 [tool result]。没有结果就等于没做。',
     '- 不要把修改后的代码贴给用户让他自己粘贴；直接调用工具去改。',
     '- 一次只调用一个工具；JSON 必须严格合法（双引号、无注释、无尾逗号）。',
+    '- 写入超过约 150 行的大文件或测试文件时，先创建骨架，再分块编辑/追加（每块 50–100 行），避免在单个 JSON 字符串里一次性写入超长代码导致截断或转义出错。',
+    '- 验证大型项目（全量测试、构建、E2E 等长耗时任务）时，优先分模块/分片执行，或将完整输出重定向到日志文件（如 `npm test > .dsh-test.log 2>&1`）后读取末尾摘要；单次工具输出超过 16000 字符时中间部分会被省略（失败堆栈与总结保留在末尾）。',
     '- 不要重复刚刚已经做过的调用。',
     // MEASURED: without this rule the model chains several blind edits, and
     // because `old_string` must be unique, edit N invalidates the text edit N+1
@@ -177,22 +196,21 @@ export function buildToolContract(tools: readonly InboundTool[]): string {
 }
 
 /**
- * Split a model reply into tool calls and the text the user should see.
+ * Parse a tool-call fence body into standard `EmulatedToolCall` entries.
  *
- * The fence is REMOVED from the visible text: a tool call is not prose, and
- * leaving it in would show the user JSON they never asked to read.
- *
- * Malformed JSON inside a fence is dropped rather than thrown — the caller still
- * has the remaining text, and a hard failure here would turn a half-good answer
- * into an error.
+ * Applies conservative JSON recovery (comments, trailing commas, single/smart
+ * quotes, raw control chars inside strings) and safe tool-name tolerance
+ * (case-insensitive, unique 1-edit typo for length >= 4), while emitting
+ * explicit per-reason diagnostics so failures are actionable instead of opaque.
  */
 export function parseToolCalls(
   text: string,
   declaredTools: readonly InboundTool[],
   makeId: (index: number) => string = (i) => 'call_' + Date.now() + '_' + i,
-): { calls: EmulatedToolCall[]; text: string; rejectedCalls: boolean } {
+): { calls: EmulatedToolCall[]; text: string; rejectedCalls: boolean; rejectionReasons?: string[] } {
   const calls: EmulatedToolCall[] = []
   let rejectedCalls = false
+  const rejectionReasons: string[] = []
   let rest = text
   for (;;) {
     const match = findNextFence(rest, TOOL_FENCE_OPEN_RE)
@@ -201,6 +219,7 @@ export function parseToolCalls(
     rest = stripFenceSpan(rest, match.start, match.end)
     const parsed = parseCallJsonList(raw, false, declaredTools)
     rejectedCalls ||= parsed.rejected
+    for (const r of parsed.reasons) rejectionReasons.push(r)
     for (const call of parsed.calls) calls.push({ id: makeId(calls.length), ...call })
   }
   rest = rest.trim()
@@ -217,6 +236,7 @@ export function parseToolCalls(
         continue
       }
       rejectedCalls ||= parsed.rejected
+      for (const r of parsed.reasons) rejectionReasons.push(r)
       for (const call of parsed.calls) calls.push({ id: makeId(calls.length), ...call })
       const nextBeforeLen = rest.slice(0, match.start).replace(/[ \t]+$/, '').length
       rest = stripFenceSpan(rest, match.start, match.end)
@@ -224,10 +244,195 @@ export function parseToolCalls(
     }
     rest = rest.trim()
   }
+  const uniqueReasons = [...new Set(rejectionReasons.filter(Boolean))]
+  const detail = uniqueReasons.length > 0
+    ? uniqueReasons.slice(0, 4).join('；')
+    : '调用未在本次 DSH 工具列表中，或参数不符合声明'
   const cleanText = rejectedCalls
-    ? [rest, '工具调用未执行：调用未在本次 DSH 工具列表中，或参数不符合声明。'].filter(Boolean).join('\n\n')
+    ? [rest, `工具调用未执行：${detail}。`].filter(Boolean).join('\n\n')
     : rest
-  return { calls: dedupeCalls(calls), text: cleanText, rejectedCalls }
+  return {
+    calls: dedupeCalls(calls),
+    text: cleanText,
+    rejectedCalls,
+    ...(uniqueReasons.length > 0 ? { rejectionReasons: uniqueReasons } : {}),
+  }
+}
+
+/** Format declared tool names compactly for diagnostic messages. */
+function formatDeclaredNames(declaredTools: readonly InboundTool[]): string {
+  const names = declaredTools
+    .filter((tool) => tool.type === 'function' && typeof tool.function?.name === 'string' && tool.function.name !== '')
+    .map((tool) => tool.function!.name!)
+  if (names.length === 0) return '（无）'
+  return names.length <= 12 ? names.join(', ') : `${names.slice(0, 12).join(', ')} 等 ${names.length} 个`
+}
+
+/** Strip JS comments, trailing commas, smart/single quotes, and escape raw control chars in strings. */
+function repairJsonSyntax(raw: string): string {
+  let out = ''
+  let mode: 'none' | 'double' | 'single' = 'none'
+  let escaped = false
+  for (let i = 0; i < raw.length; i++) {
+    const ch = raw[i]!
+    const next = raw[i + 1]
+    if (mode === 'none') {
+      if (ch === '/' && next === '/') {
+        while (i < raw.length && raw[i] !== '\n') i++
+        out += '\n'
+        continue
+      }
+      if (ch === '/' && next === '*') {
+        i += 2
+        while (i < raw.length && !(raw[i] === '*' && raw[i + 1] === '/')) i++
+        i++
+        continue
+      }
+      if (ch === '"' || ch === '\u201C' || ch === '\u201D') {
+        mode = 'double'
+        out += '"'
+        continue
+      }
+      if (ch === '\'' || ch === '\u2018' || ch === '\u2019') {
+        mode = 'single'
+        out += '"'
+        continue
+      }
+      out += ch
+      continue
+    }
+    if (mode === 'double') {
+      if (escaped) {
+        escaped = false
+        out += ch
+        continue
+      }
+      if (ch === '\\') {
+        escaped = true
+        out += ch
+        continue
+      }
+      if (ch === '"') {
+        mode = 'none'
+        out += '"'
+        continue
+      }
+      if (ch === '\n') { out += '\\n'; continue }
+      if (ch === '\r') { out += '\\r'; continue }
+      if (ch === '\t') { out += '\\t'; continue }
+      const code = ch.charCodeAt(0)
+      if (code < 0x20) {
+        out += `\\u${code.toString(16).padStart(4, '0')}`
+        continue
+      }
+      out += ch
+      continue
+    }
+    // mode === 'single'
+    if (escaped) {
+      escaped = false
+      out += ch === '\'' ? '\'' : `\\${ch}`
+      continue
+    }
+    if (ch === '\\') {
+      escaped = true
+      continue
+    }
+    if (ch === '\'' || ch === '\u2018' || ch === '\u2019') {
+      mode = 'none'
+      out += '"'
+      continue
+    }
+    if (ch === '"') { out += '\\"'; continue }
+    if (ch === '\n') { out += '\\n'; continue }
+    if (ch === '\r') { out += '\\r'; continue }
+    if (ch === '\t') { out += '\\t'; continue }
+    const code = ch.charCodeAt(0)
+    if (code < 0x20) {
+      out += `\\u${code.toString(16).padStart(4, '0')}`
+      continue
+    }
+    out += ch
+  }
+  // Remove trailing commas before `}` or `]` outside double-quoted strings.
+  let cleaned = ''
+  let inStr = false
+  let esc = false
+  for (let i = 0; i < out.length; i++) {
+    const ch = out[i]!
+    if (inStr) {
+      cleaned += ch
+      if (esc) esc = false
+      else if (ch === '\\') esc = true
+      else if (ch === '"') inStr = false
+      continue
+    }
+    if (ch === '"') {
+      inStr = true
+      cleaned += ch
+      continue
+    }
+    if (ch === ',') {
+      let j = i + 1
+      while (j < out.length && (out[j] === ' ' || out[j] === '\t' || out[j] === '\n' || out[j] === '\r')) j++
+      if (out[j] === '}' || out[j] === ']') continue
+    }
+    cleaned += ch
+  }
+  return cleaned
+}
+
+function tryParseRelaxedJson(raw: string): { ok: true; value: unknown } | { ok: false; error: string } {
+  try {
+    return { ok: true, value: JSON.parse(raw) }
+  } catch (firstErr: unknown) {
+    try {
+      return { ok: true, value: JSON.parse(repairJsonSyntax(raw)) }
+    } catch {
+      return { ok: false, error: firstErr instanceof Error ? firstErr.message : String(firstErr) }
+    }
+  }
+}
+
+/** True when two strings differ by at most one single-character edit (insert/delete/substitute). */
+function isEditDistanceOne(a: string, b: string): boolean {
+  const la = a.length
+  const lb = b.length
+  if (Math.abs(la - lb) > 1) return false
+  let i = 0
+  let j = 0
+  let diffs = 0
+  while (i < la && j < lb) {
+    if (a[i] === b[j]) {
+      i++
+      j++
+      continue
+    }
+    if (++diffs > 1) return false
+    if (la > lb) i++
+    else if (lb > la) j++
+    else { i++; j++ }
+  }
+  if (i < la || j < lb) diffs++
+  return diffs === 1
+}
+
+/** Resolve a requested tool name against declared tools (exact -> case-insensitive -> unique 1-edit typo). */
+function resolveDeclaredTool(name: string, declaredTools: readonly InboundTool[]): InboundTool | undefined {
+  const usable = declaredTools.filter((tool) => tool.type === 'function' && typeof tool.function?.name === 'string' && tool.function.name !== '')
+  const exact = usable.find((tool) => tool.function!.name === name)
+  if (exact !== undefined) return exact
+  const lower = name.toLowerCase()
+  const ciMatches = usable.filter((tool) => tool.function!.name!.toLowerCase() === lower)
+  if (ciMatches.length === 1) return ciMatches[0]
+  if (lower.length >= 4) {
+    const nearMatches = usable.filter((tool) => {
+      const target = tool.function!.name!.toLowerCase()
+      return target.length >= 4 && isEditDistanceOne(lower, target)
+    })
+    if (nearMatches.length === 1) return nearMatches[0]
+  }
+  return undefined
 }
 
 /** Parse one fence body and enforce the current request's tool allow-list. */
@@ -235,70 +440,90 @@ function parseCallJsonList(
   raw: string,
   strictKeys: boolean,
   declaredTools: readonly InboundTool[],
-): { calls: Array<{ name: string; arguments: string }>; rejected: boolean } {
-  let value: unknown
-  try {
-    value = JSON.parse(raw)
-  } catch {
-    return { calls: [], rejected: !strictKeys }
+): { calls: Array<{ name: string; arguments: string }>; rejected: boolean; reasons: string[] } {
+  const parsedOuter = tryParseRelaxedJson(raw)
+  if (!parsedOuter.ok) {
+    return {
+      calls: [],
+      rejected: !strictKeys,
+      reasons: strictKeys ? [] : [`JSON 解析失败（${parsedOuter.error.slice(0, 100)}；如为大文件写入请分块进行）`],
+    }
   }
-  const items = Array.isArray(value) ? value : [value]
+  const items = Array.isArray(parsedOuter.value) ? parsedOuter.value : [parsedOuter.value]
   const calls: Array<{ name: string; arguments: string }> = []
+  const reasons: string[] = []
   let rejected = false
   for (const item of items) {
     const single = parseSingleCallObject(item, strictKeys)
-    if (single === undefined) {
-      rejected ||= !strictKeys
+    if (!single.ok) {
+      if (!strictKeys) {
+        rejected = true
+        reasons.push(single.reason)
+      }
       continue
     }
-    const declared = declaredTools.find((tool) => tool.type === 'function' && tool.function?.name === single.name)
+    const declared = resolveDeclaredTool(single.name, declaredTools)
     if (declared === undefined) {
       rejected = true
+      reasons.push(`未知工具 "${single.name}"（可用：${formatDeclaredNames(declaredTools)}）`)
       continue
     }
-    let args: unknown
-    try {
-      args = JSON.parse(single.arguments)
-    } catch {
+    const canonicalName = declared.function!.name!
+    const parsedArgs = tryParseRelaxedJson(single.arguments)
+    if (!parsedArgs.ok) {
       rejected = true
+      reasons.push(`工具 "${canonicalName}" arguments JSON 解析失败（${parsedArgs.error.slice(0, 100)}）`)
       continue
     }
-    if (!isJsonObject(args) || !matchesDeclaredSchema(declared.function?.parameters, args)) {
+    if (!isJsonObject(parsedArgs.value)) {
       rejected = true
+      reasons.push(`工具 "${canonicalName}" arguments 必须是 JSON 对象`)
       continue
     }
-    calls.push({ name: single.name, arguments: JSON.stringify(args) })
+    const typeError = findSchemaTypeError(declared.function?.parameters, parsedArgs.value)
+    if (typeError !== undefined) {
+      rejected = true
+      reasons.push(`工具 "${canonicalName}" 参数类型不符（${typeError}）`)
+      continue
+    }
+    calls.push({ name: canonicalName, arguments: JSON.stringify(parsedArgs.value) })
   }
-  return { calls, rejected }
+  return { calls, rejected, reasons }
 }
 
 
 function parseSingleCallObject(
   value: unknown,
   strictKeys = false,
-): { name: string; arguments: string } | undefined {
-  if (value === null || typeof value !== 'object' || Array.isArray(value)) return undefined
+): { ok: true; name: string; arguments: string } | { ok: false; reason: string } {
+  if (value === null || typeof value !== 'object' || Array.isArray(value)) {
+    return { ok: false, reason: '工具调用必须是 JSON 对象' }
+  }
   const outer = value as Record<string, unknown>
   const record =
     outer.function !== null && typeof outer.function === 'object' && !Array.isArray(outer.function)
       ? (outer.function as Record<string, unknown>)
       : outer
   if (strictKeys && !('name' in record && ('arguments' in record || 'params' in record))) {
-    return undefined
+    return { ok: false, reason: '非工具调用 JSON 对象' }
   }
   const name = record.name ?? record.tool ?? record.function
-  if (typeof name !== 'string' || name === '') return undefined
+  if (typeof name !== 'string' || name === '') {
+    return { ok: false, reason: '缺少工具名字段 name' }
+  }
   const args = record.arguments ?? record.params ?? record.input ?? {}
   let parsedArgs: unknown = args
   if (typeof args === 'string') {
-    try {
-      parsedArgs = JSON.parse(args)
-    } catch {
-      return undefined
+    const recovered = tryParseRelaxedJson(args)
+    if (!recovered.ok) {
+      return { ok: false, reason: `工具 "${name}" arguments 字符串不是合法 JSON` }
     }
+    parsedArgs = recovered.value
   }
-  if (!isJsonObject(parsedArgs)) return undefined
-  return { name, arguments: JSON.stringify(parsedArgs) }
+  if (!isJsonObject(parsedArgs)) {
+    return { ok: false, reason: `工具 "${name}" arguments 必须是 JSON 对象` }
+  }
+  return { ok: true, name, arguments: JSON.stringify(parsedArgs) }
 }
 
 function isJsonObject(value: unknown): value is Record<string, unknown> {
@@ -306,13 +531,18 @@ function isJsonObject(value: unknown): value is Record<string, unknown> {
 }
 
 /**
- * Validate the common JSON-Schema subset used for tool parameters. DSH remains
- * the final execution/permission gate; this prevents the model bridge from
- * handing an undeclared function or obviously invalid object to that gate.
+ * Validate explicit JSON value types in tool arguments while intentionally
+ * letting `required` and `additionalProperties: false` pass through to DSH's
+ * execution gate so the host returns exact, self-correctable error messages.
  */
-function matchesDeclaredSchema(schema: Record<string, unknown> | undefined, value: unknown, depth = 0): boolean {
-  if (schema === undefined) return isJsonObject(value)
-  if (depth > 24) return false
+function findSchemaTypeError(
+  schema: Record<string, unknown> | undefined,
+  value: unknown,
+  path = '',
+  depth = 0,
+): string | undefined {
+  if (schema === undefined) return isJsonObject(value) ? undefined : '期望 object'
+  if (depth > 24) return '嵌套层级过深'
 
   const typeMatches = (type: unknown): boolean => {
     if (typeof type !== 'string') return true
@@ -328,47 +558,41 @@ function matchesDeclaredSchema(schema: Record<string, unknown> | undefined, valu
     }
   }
 
+  const label = path || 'arguments'
   const type = schema.type
-  if (Array.isArray(type) ? !type.some(typeMatches) : !typeMatches(type)) return false
-  if ('const' in schema && !jsonDeepEqual(value, schema.const)) return false
-  if (Array.isArray(schema.enum) && !schema.enum.some((candidate) => jsonDeepEqual(value, candidate))) return false
+  if (Array.isArray(type) ? !type.some(typeMatches) : !typeMatches(type)) {
+    return `${label} 期望 ${Array.isArray(type) ? type.join('|') : String(type)}，实际为 ${Array.isArray(value) ? 'array' : value === null ? 'null' : typeof value}`
+  }
+  if ('const' in schema && !jsonDeepEqual(value, schema.const)) {
+    return `${label} 必须等于 ${JSON.stringify(schema.const)}`
+  }
+  if (Array.isArray(schema.enum) && !schema.enum.some((candidate) => jsonDeepEqual(value, candidate))) {
+    return `${label} 取值不在枚举列表中`
+  }
 
   if (isJsonObject(value)) {
     const properties = isJsonObject(schema.properties) ? schema.properties : {}
-    const required = Array.isArray(schema.required) ? schema.required : []
-    if (required.some((key) => typeof key !== 'string' || !(key in value))) return false
-    if (typeof schema.minProperties === 'number' && Object.keys(value).length < schema.minProperties) return false
-    if (typeof schema.maxProperties === 'number' && Object.keys(value).length > schema.maxProperties) return false
     for (const [key, child] of Object.entries(value)) {
+      const childPath = path ? `${path}.${key}` : key
       if (key in properties) {
         const childSchema = properties[key]
-        if (isJsonObject(childSchema) && !matchesDeclaredSchema(childSchema, child, depth + 1)) return false
-      } else if (schema.additionalProperties === false) {
-        return false
-      } else if (isJsonObject(schema.additionalProperties) && !matchesDeclaredSchema(schema.additionalProperties, child, depth + 1)) {
-        return false
+        if (isJsonObject(childSchema)) {
+          const err = findSchemaTypeError(childSchema, child, childPath, depth + 1)
+          if (err !== undefined) return err
+        }
+      } else if (isJsonObject(schema.additionalProperties)) {
+        const err = findSchemaTypeError(schema.additionalProperties, child, childPath, depth + 1)
+        if (err !== undefined) return err
       }
     }
   }
-  if (Array.isArray(value)) {
-    if (typeof schema.minItems === 'number' && value.length < schema.minItems) return false
-    if (typeof schema.maxItems === 'number' && value.length > schema.maxItems) return false
-    if (isJsonObject(schema.items) && value.some((item) => !matchesDeclaredSchema(schema.items as Record<string, unknown>, item, depth + 1))) return false
+  if (Array.isArray(value) && isJsonObject(schema.items)) {
+    for (let i = 0; i < value.length; i++) {
+      const err = findSchemaTypeError(schema.items as Record<string, unknown>, value[i], `${label}[${i}]`, depth + 1)
+      if (err !== undefined) return err
+    }
   }
-  if (typeof value === 'string') {
-    if (typeof schema.minLength === 'number' && value.length < schema.minLength) return false
-    if (typeof schema.maxLength === 'number' && value.length > schema.maxLength) return false
-  }
-  if (typeof value === 'number') {
-    if (typeof schema.minimum === 'number' && value < schema.minimum) return false
-    if (typeof schema.maximum === 'number' && value > schema.maximum) return false
-    if (typeof schema.exclusiveMinimum === 'number' && value <= schema.exclusiveMinimum) return false
-    if (typeof schema.exclusiveMaximum === 'number' && value >= schema.exclusiveMaximum) return false
-  }
-  if (Array.isArray(schema.allOf) && !schema.allOf.every((part) => !isJsonObject(part) || matchesDeclaredSchema(part, value, depth + 1))) return false
-  if (Array.isArray(schema.anyOf) && !schema.anyOf.some((part) => isJsonObject(part) && matchesDeclaredSchema(part, value, depth + 1))) return false
-  if (Array.isArray(schema.oneOf) && schema.oneOf.filter((part) => isJsonObject(part) && matchesDeclaredSchema(part, value, depth + 1)).length !== 1) return false
-  return true
+  return undefined
 }
 
 function jsonDeepEqual(left: unknown, right: unknown): boolean {

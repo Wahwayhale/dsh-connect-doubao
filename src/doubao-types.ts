@@ -118,6 +118,8 @@ export interface StreamCallbacks {
   onText?: (delta: string) => void
   onThinking?: (delta: string) => void
   onEvent?: (event: string) => void
+  /** Fired on any upstream liveness signal (tool progress, RPC updates) even when no text delta is produced. */
+  onActivity?: () => void
 }
 
 export type DoubaoErrorKind =

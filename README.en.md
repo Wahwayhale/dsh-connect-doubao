@@ -156,7 +156,7 @@ node scripts/validate-submission.mjs
 node scripts/publish-checklist.mjs
 ```
 
-Baseline: **32 test files, 323 tests passing**, plus **318 zh/en locale keys**. See **[CHANGELOG.md](./CHANGELOG.md)** (Chinese release notes) and **[docs/CLI-UPSTREAM.md](./docs/CLI-UPSTREAM.md)** for detailed architecture notes.
+Baseline: **34 test files, 334 tests passing**, plus **318 zh/en locale keys**. See **[CHANGELOG.md](./CHANGELOG.md)** (Chinese release notes) and **[docs/CLI-UPSTREAM.md](./docs/CLI-UPSTREAM.md)** for detailed architecture notes.
 
 ---
 

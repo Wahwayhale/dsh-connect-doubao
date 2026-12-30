@@ -87,7 +87,9 @@ const LOOPBACK_HOSTS = new Set(['127.0.0.1', 'localhost', '[::1]'])
 const MAX_BODY_BYTES = 4 * 1024 * 1024
 
 /** Streaming idle ceiling while one read is outstanding. */
-export const DOUBAO_STREAM_IDLE_TIMEOUT_MS = 300_000
+export const DOUBAO_STREAM_IDLE_TIMEOUT_MS = 1_800_000
+/** SSE comment heartbeat interval while waiting for upstream generation. */
+const SSE_HEARTBEAT_INTERVAL_MS = 15_000
 
 /** Strip a port and IPv6 brackets from a Host/Origin hostname. */
 function hostnameOfHost(host: string): string {
@@ -531,7 +533,7 @@ export function buildPrompt(
     const text = imageNote === '' ? rawText : rawText.trim() !== '' ? `${rawText}\n\n${imageNote}` : imageNote
     const role = message.role ?? 'user'
     if (role === 'tool') {
-      if (text) turns.push(toolResultAsText(message.name, text))
+      if (text) turns.push(toolResultAsText(message.name, clipOversizedToolOutput(text)))
       continue
     }
     // Replay an assistant turn that carried tool calls back into the prompt as
@@ -582,6 +584,22 @@ export function buildPrompt(
  */
 export const CLI_PROMPT_MAX_BYTES = 880_000
 export const CLI_PROMPT_MAX_CODEPOINTS = 235_000
+
+/** Max chars kept from a single tool result before head/tail clipping (keeps failure summaries at the tail). */
+export const MAX_SINGLE_TOOL_RESULT_CHARS = 16_000
+const TOOL_RESULT_HEAD_CHARS = 5_000
+const TOOL_RESULT_TAIL_CHARS = 9_000
+
+/**
+ * Clip oversized test/build logs to head + tail so a single 100k-line run cannot
+ * consume half of the 300K context window. Failure stacks and test summaries
+ * live at the tail; build commands and env banners live at the head.
+ */
+export function clipOversizedToolOutput(text: string, maxChars: number = MAX_SINGLE_TOOL_RESULT_CHARS): string {
+  if (text.length <= maxChars) return text
+  const omitted = text.length - TOOL_RESULT_HEAD_CHARS - TOOL_RESULT_TAIL_CHARS
+  return `${text.slice(0, TOOL_RESULT_HEAD_CHARS)}\n\n…[单次工具输出过长，已省略中间 ${omitted} 字符（共 ${text.length} 字符）。如需中间完整内容请将日志重定向到文件后分段读取]…\n\n${text.slice(text.length - TOOL_RESULT_TAIL_CHARS)}`
+}
 
 /** Count Unicode code points (surrogate pairs counted once) in O(n). */
 export function countCodePoints(text: string): number {
@@ -678,11 +696,56 @@ function contractHashOf(text: string): string {
 
 /**
  * Short reminder for continuation turns that already carry the full contract in
- * their server-side thread. Keeps tool-fence formatting reliable without
- * re-posting a wall of tool schemas into Doubao's cloud chat history.
+ * their server-side thread. Includes compact declared tool names so long
+ * multi-step runs do not drift or invent undeclared tool names.
  */
-const TOOL_CONTINUATION_NOTE =
-  '\n\n（按前文工具契约继续；需要调用工具时只输出 ```doubao-tool 围栏，不要复述工具列表。）'
+function buildToolContinuationNote(tools: readonly InboundTool[] | undefined): string {
+  const names = (tools ?? [])
+    .filter((tool) => tool.type === 'function' && typeof tool.function?.name === 'string' && tool.function.name !== '')
+    .map((tool) => tool.function!.name!)
+  const listPart = names.length === 0
+    ? ''
+    : `可用工具：${names.slice(0, 24).join(', ')}${names.length > 24 ? ` 等 ${names.length} 个` : ''}；`
+  return `\n\n（按前文工具契约继续；${listPart}写大文件时分块写入；需要调用工具时只输出 \`\`\`doubao-tool 围栏，不要复述工具 schema。）`
+}
+
+/**
+ * Slim oversized stale `role: "tool"` messages during cold full-transcript
+ * replays (after ACP eviction / restart) so one rebuild never blows through
+ * the 256K/300K upstream context window. Keeps the latest 6 messages untouched.
+ */
+function slimHistoricalToolResults<T extends { role?: string; content?: unknown }>(messages: readonly T[]): T[] {
+  const keepTail = 6
+  const maxChars = 6_000
+  const headChars = 2_500
+  const tailChars = 1_000
+  const cutoff = Math.max(0, messages.length - keepTail)
+  return messages.map((msg, idx) => {
+    if (idx >= cutoff || msg.role !== 'tool' || typeof msg.content !== 'string' || msg.content.length <= maxChars) {
+      return msg
+    }
+    const omitted = msg.content.length - headChars - tailChars
+    return {
+      ...msg,
+      content: `${msg.content.slice(0, headChars)}\n\n…[已省略 ${omitted} 字符历史工具输出以保留上下文空间]…\n\n${msg.content.slice(msg.content.length - tailChars)}`,
+    }
+  })
+}
+
+function logRejectedToolCalls(modelId: string, reasons: readonly string[], rawLength: number): void {
+  if (process.env.DSH_DOUBAO_DEBUG_TOOLS !== '1' || reasons.length === 0) return
+  try {
+    const line = JSON.stringify({
+      at: new Date().toISOString(),
+      model: modelId,
+      rawLength,
+      reasons,
+    }) + '\n'
+    appendFileSync(join(homedir(), '.dsh', 'doubao-tool-reject.log'), line)
+  } catch {
+    /* diagnostics must never break the request */
+  }
+}
 
 /* ------------------------------------------------------------------ *
  * Outbound stream pacing (for DSH native `sessionStats` decode TPS)
@@ -877,7 +940,11 @@ export function createRequestLifecycle(
   res: ServerResponse,
   options: { idleMs?: number } = {},
 ): { signal: AbortSignal; onActivity: () => void; clientGone: () => boolean; release: () => void } {
-  const idleMs = options.idleMs ?? DOUBAO_STREAM_IDLE_TIMEOUT_MS
+  let idleMs = options.idleMs ?? DOUBAO_STREAM_IDLE_TIMEOUT_MS
+  if (options.idleMs === undefined && process.env.DSH_DOUBAO_IDLE_TIMEOUT_MS !== undefined) {
+    const n = Number(process.env.DSH_DOUBAO_IDLE_TIMEOUT_MS)
+    if (Number.isFinite(n) && n >= 0) idleMs = Math.round(n)
+  }
   const abort = new AbortController()
   let gone = false
   const onClose = (): void => {
@@ -896,6 +963,7 @@ export function createRequestLifecycle(
   /** Reset the watchdog: an upstream delta is proof of life. */
   const onActivity = (): void => {
     disarm()
+    if (idleMs <= 0) return
     timer = setTimeout(() => {
       abort.abort(new Error(
         `豆包 ${Math.round(idleMs / 1000)} 秒内没有返回任何数据，已中止本次请求。`,
@@ -1090,10 +1158,19 @@ export function createDoubaoShim(options: DoubaoShimOptions = {}): DoubaoShim {
             lifecycle.onActivity()
             if (delta !== '') streamedTextParts.push(delta)
           },
+          onActivity: () => {
+            lifecycle.onActivity()
+          },
         },
       })
     try {
       let result: DoubaoChatResult
+      const heartbeat = setInterval(() => {
+        if (!res.writableEnded && !res.destroyed) {
+          res.write(': keepalive\n\n')
+        }
+      }, SSE_HEARTBEAT_INTERVAL_MS)
+      heartbeat.unref?.()
       try {
         result = await callOnce(upstreamOptions)
       } catch (error) {
@@ -1101,6 +1178,8 @@ export function createDoubaoShim(options: DoubaoShimOptions = {}): DoubaoShim {
         const explained = await explainQuotaRejection(error)
         if (accounting.isContinuationTurn && isInvalidParamFailure(explained)) forget()
         throw overflowIfOversized(explained, prompt)
+      } finally {
+        clearInterval(heartbeat)
       }
       // Only a completed turn teaches us the thread id; a failed one leaves the
       // previous mapping alone so the next attempt can still continue it.
@@ -1115,6 +1194,9 @@ export function createDoubaoShim(options: DoubaoShimOptions = {}): DoubaoShim {
       let calls: EmulatedToolCall[] = []
       if (emulate) {
         const parsedCalls = parseToolCalls(result.text, parsed.tools ?? [])
+        if (parsedCalls.rejectedCalls) {
+          logRejectedToolCalls(accounting.modelId, parsedCalls.rejectionReasons ?? [], result.text.length)
+        }
         // A 「工作任务」 turn does not answer with a fence: the server dispatches
         // workspace commands and the tool_local responder hands back the calls it
         // bridged. Those are already DSH calls, so they join the fenced ones
@@ -1438,12 +1520,15 @@ export function createDoubaoShim(options: DoubaoShimOptions = {}): DoubaoShim {
       const prompt = includeContract
         ? `${promptBody}${emulatedContractText}`
         : emulate
-          ? `${promptBody}${TOOL_CONTINUATION_NOTE}`
+          ? `${promptBody}${buildToolContinuationNote(parsed.tools)}`
           : promptBody
-      // Full-transcript prompt for the CLI upstream to restart on a dead --resume id.
+      // Full-transcript prompt for the CLI upstream to restart on a dead --resume id
+      // or evicted ACP session. Slim stale oversized tool outputs so one rebuild
+      // never immediately exhausts the 256K/300K upstream window.
       const fallbackPrompt = isContinuationTurn
         ? (() => {
-            const fullFitted = fitPromptToByteBudget(parsed.messages ?? [], emulatedContractText)
+            const slimmed = slimHistoricalToolResults(parsed.messages ?? [])
+            const fullFitted = fitPromptToByteBudget(slimmed, emulatedContractText)
             const fullBody = buildPrompt(fullFitted.messages)
             return emulate ? `${fullBody}${emulatedContractText}` : fullBody
           })()
@@ -1543,6 +1628,9 @@ export function createDoubaoShim(options: DoubaoShimOptions = {}): DoubaoShim {
         const emulated = emulate
           ? (() => {
               const parsedCalls = parseToolCalls(result.text, parsed.tools ?? [])
+              if (parsedCalls.rejectedCalls) {
+                logRejectedToolCalls(sent.id, parsedCalls.rejectionReasons ?? [], result.text.length)
+              }
               // Task-mode turns deliver their calls through the tool_local
               // responder, not a fence; both are DSH calls and both must reach
               // the harness or the turn reports work it never did.

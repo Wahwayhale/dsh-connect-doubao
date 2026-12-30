@@ -138,7 +138,9 @@ export function estimateTextTokens(text: string): number {
     } else if (isCjkOrFullwidth(code)) {
       score += 1
     } else if (code < 0x80) {
-      score += 0.6
+      // Code/JSON punctuation (`{}":,\/`) averages ~0.32–0.38 tok/char in modern
+      // BPE tokenizers (still strictly >= the 0.25 floor).
+      score += 0.35
     } else {
       score += 0.75
     }

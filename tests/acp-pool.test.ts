@@ -3,7 +3,7 @@ import { join } from 'node:path'
 import { PassThrough, Writable } from 'node:stream'
 import type { ChildProcess, spawn as SpawnType } from 'node:child_process'
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { DoubaoAcpPool, type AcpChatCallOptions } from '../src/doubao-acp-pool.ts'
+import { ACP_POOL_MAX_SESSIONS, ACP_SESSION_IDLE_TTL_MS, ACP_TURN_MAX_MS, DoubaoAcpPool, type AcpChatCallOptions } from '../src/doubao-acp-pool.ts'
 import {
   __setAcpChatImplForTests,
   __setCliProcessImplForTests,
@@ -192,7 +192,7 @@ const shims: DoubaoShim[] = []
 let serverSeq = 0
 
 function makePool(
-  opts: FakeAcpServerOptions & { maxSessions?: number; idleTtlMs?: number } = {},
+  opts: FakeAcpServerOptions & { maxSessions?: number; idleTtlMs?: number; timeoutMs?: number; maxTurnMs?: number } = {},
   hooks: { onSpawn?: (srv: FakeAcpServer) => void } = {},
 ): { pool: DoubaoAcpPool; servers: FakeAcpServer[]; killSpy: ReturnType<typeof vi.fn> } {
   const servers: FakeAcpServer[] = []
@@ -214,7 +214,8 @@ function makePool(
       killSpy(c)
       try { c.kill('SIGKILL') } catch { /* noop */ }
     },
-    timeoutMs: 5_000,
+    timeoutMs: opts.timeoutMs ?? 5_000,
+    ...(opts.maxTurnMs !== undefined ? { maxTurnMs: opts.maxTurnMs } : {}),
     readDbValues: () => {
       const values: Record<string, unknown> = {}
       for (const s of servers) {
@@ -428,6 +429,30 @@ describe('DoubaoAcpPool — warm ACP session reuse & isolation', () => {
     expect(servers).toHaveLength(4)
     expect(servers[1]!.killed).toBe(true)
     expect(servers[3]!.prompts[0]).toBe('s1 完整历史重放')
+  })
+
+  it('keeps larger warm pool defaults and resets idle turn timer on streaming updates', async () => {
+    expect(ACP_POOL_MAX_SESSIONS).toBeGreaterThanOrEqual(8)
+    expect(ACP_SESSION_IDLE_TTL_MS).toBeGreaterThanOrEqual(60 * 60 * 1000)
+    expect(ACP_TURN_MAX_MS).toBe(0)
+
+    const { pool } = makePool({
+      timeoutMs: 80,
+      onPrompt: (srv, _p, reply) => {
+        // Emit 3 chunks spaced 50ms apart (total ~170ms > 80ms idle timeout).
+        let count = 0
+        const iv = setInterval(() => {
+          count++
+          srv.notify({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: `chunk${count}-` } })
+          if (count >= 3) {
+            clearInterval(iv)
+            reply({ stopReason: 'end_turn' })
+          }
+        }, 50)
+      },
+    })
+    const res = await pool.chat('长流式任务', { sessionKey: 'stream-keepalive' })
+    expect(res.text).toBe('chunk1-chunk2-chunk3-')
   })
 })
 

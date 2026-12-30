@@ -4,6 +4,32 @@
 
 ---
 
+## 2.0.2 — 2026-12-30
+
+> **稳定性与大型任务专项修复版**：重点解决用户集中反馈的「工具调用频繁未授权/校验失败、大型项目验证跑几分钟就断、300K 上下文几次就满、ACP 会话丢失」问题，并吸收社区 PR #69 修复 `doubao_*` 原生工具的 JSON Schema 参数声明（关闭 #70）。`engines.dsh` 与 `peerDependencies` 范围保持不变。
+
+### 1. 长耗时任务与大型项目验证不再中途断连
+
+- **取消单轮总时长硬上限（`src/doubao-acp-pool.ts`、`src/doubao-cli-upstream.ts`）**：`ACP_TURN_MAX_MS` 与 `CLI_CHAT_MAX_TURN_MS` 默认设为 `0`（不限制总时长）；手动点击「停止」或关闭会话仍立即生效（`AbortSignal` 15 秒优雅取消兜底）。
+- **空闲超时放宽至 30 分钟且支持自定义**：无输出空闲看门狗默认由 4–5 分钟放宽至 **30 分钟（`1,800,000` ms）**，支持环境变量 `DSH_DOUBAO_IDLE_TIMEOUT_MS` 覆盖（设为 `0` 表示完全不限空闲时间）。同时新增 `onActivity` 全链路活跃度回调，工具进度/ACP 更新与每 15 秒 SSE `: keepalive` 心跳共同防止宿主与代理层误杀连接。
+- **工具执行期间豁免空闲超时**：ACP 与 `-p` 流式路径跟踪正在执行的工具调用（`tool_call` / `tool_use`），当 CLI 内部执行测试、编译或构建等长耗时命令时自动暂停空闲计时，工具结束后恢复。
+- **ACP 超时竞态修复**：超时触发时先 `reject` 再发送 `session/cancel`，避免 CLI 秒回 `stopReason: "cancelled"` 把明确的超时错误覆盖成普通取消而触发错误重试。
+
+### 2. 工具调用容错、精准诊断与自纠错（关闭 #70，含 PR #69）
+
+- **原生 `doubao_*` 工具参数发布标准 JSON Schema（PR #69，贡献者 @xiajuxuanran）**：新增 `compileDshToolParameters()` 将参数声明编译为 `{ type: 'object', properties, required }` 标准 JSON Schema，修复严格 OpenAI 兼容网关 / 模型网关报 `400 invalid_request_error` 的问题。
+- **宽松 JSON 解析与防围栏误截断（`src/doubao-tools.ts`）**：自动修复尾逗号、`//` 与 `/* */` 注释、单引号/全角引号及字符串内裸换行/制表符；优化闭合围栏查找，避免代码中混入裸换行后被内嵌 ```` ``` ```` 提前截断。
+- **工具名智能容错与 schema 校验透传**：工具名支持忽略大小写与长度 ≥ 4 的唯一 1 步编辑距离容错；`additionalProperties: false` 多余字段与 `required` 缺失不再被桥接层直接吞掉，透传给 DSH 宿主校验并把具体错误回传给模型实现同轮自纠错（仍严格拦截未声明工具与参数非对象）。
+- **精准失败原因与调试日志**：失败提示保留 `工具调用未执行：` 前缀并写明具体原因（未声明工具名+可用工具列表 / JSON 解析失败原因 / 非对象 / 类型不符）；支持 `DSH_DOUBAO_DEBUG_TOOLS=1` 记录至 `~/.dsh/doubao-tool-reject.log`。
+- **续聊防漂移与大文件分块指引**：续聊提示附带精简可用工具名列表（`buildToolContinuationNote`）；工具契约引导大文件/测试文件分块写入。
+
+### 3. 上下文与 ACP 热会话稳定性
+
+- **Token 估算校准与巨型日志防爆（`src/doubao-tokens.ts`、`src/doubao-shim.ts`）**：ASCII 代码/JSON 标点估算权重由 `0.6` 修正为 `0.35`（仍保持 `>= length / 4` 下界）；冷重放 `fallbackPrompt` 自动精简陈旧历史工具输出；单条工具结果超过 `16,000` 字符时自动保留**头部 5,000 + 尾部 9,000 字符**（完整保留构建参数与测试失败堆栈/总结），并在契约中建议长测试重定向日志到文件后读取摘要。
+- **ACP 热池扩容与误触发收敛（`src/doubao-acp-pool.ts`、`src/doubao-cli-upstream.ts`）**：默认热池上限由 `3` 提升至 **`8`**（支持主会话 + 多子代理并发复用而不互相 LRU 淘汰），空闲保留时长由 `20 分钟` 延长至 **`60 分钟`**；只要请求声明了 `declaredTools` 即稳定注入禁止调用 CLI 隔离目录本地工具的提示（`CLI_NO_LOCAL_TOOLS_NOTE`），减少「工具未授权/执行环境不符」误触发。
+
+---
+
 ## 2.0.1 — 2026-12-30
 
 > **功能补丁版**：打通 **Seedream 参考图生图（像素级图生图 / 局部编辑 / 多图融合，最多 10 张参考图）** 全链路，涵盖生图虚拟模型 `image-gen` 与原生工具 `doubao_generate_image`；`engines.dsh` 与 `peerDependencies` 范围不变。
