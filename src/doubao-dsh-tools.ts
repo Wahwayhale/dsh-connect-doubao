@@ -37,16 +37,30 @@ import {
 import { buildSkillDirArgs } from './doubao-skills.ts'
 import { getDoubaoTaskTracker } from './doubao-tasks.ts'
 
+/** Author-style parameter declaration (per-property `required` flag). */
 export interface DshToolParameterSpec {
   type: 'string' | 'boolean' | 'number'
   required?: boolean
   description: string
 }
 
+/** One property of the JSON Schema sent to the model provider. */
+export interface DshToolParameterProperty {
+  type: 'string' | 'boolean' | 'number'
+  description: string
+}
+
+/** Standard JSON Schema for a tool's `parameters` field. */
+export interface DshToolParameterSchema {
+  type: 'object'
+  properties: Record<string, DshToolParameterProperty>
+  required?: string[]
+}
+
 export interface DshToolDescriptor {
   name: string
   description: string
-  parameters: Record<string, DshToolParameterSpec>
+  parameters: DshToolParameterSchema
   output: {
     schema: { type: 'string' }
     render: (_args: Record<string, unknown>, value: string) => Array<{ type: 'text'; text: string }>
@@ -191,6 +205,28 @@ function formatSkillToolOutput(title: string, res: RunUpstreamSkillResult): stri
   return lines.join('\n').trim() || `${title} 已完成`
 }
 
+/**
+ * Compile the author-style parameter map into a standard JSON Schema.
+ *
+ * DSH forwards `tool.parameters` to the model provider verbatim, so a bare
+ * property map (or per-property `required` booleans) is rejected by strict
+ * OpenAI-compatible gateways with 400 invalid_request_error.
+ */
+export function compileDshToolParameters(
+  parameters: Record<string, DshToolParameterSpec>,
+): DshToolParameterSchema {
+  const properties: Record<string, DshToolParameterProperty> = {}
+  const required: string[] = []
+  for (const [key, spec] of Object.entries(parameters)) {
+    const { required: isRequired, ...property } = spec
+    properties[key] = property
+    if (isRequired === true) required.push(key)
+  }
+  return required.length > 0
+    ? { type: 'object', properties, required }
+    : { type: 'object', properties }
+}
+
 /** Build the complete catalog of Doubao upstream DSH tool definitions. */
 export function buildDoubaoToolSpecs(deps: {
   getExtraSkillDirs: () => readonly string[]
@@ -208,7 +244,7 @@ export function buildDoubaoToolSpecs(deps: {
     tool: {
       name,
       description,
-      parameters,
+      parameters: compileDshToolParameters(parameters),
       output: {
         schema: { type: 'string' },
         render: (_args, value) => [{ type: 'text', text: value }],
