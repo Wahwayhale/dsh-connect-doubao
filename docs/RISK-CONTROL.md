@@ -99,7 +99,7 @@ npx dsh-connect-doubao-doctor --fingerprint
 
 - Cookie 头与查询参数（对话、额度、模型目录、工作任务轮询、探测）都从 `currentCookieValue(credentials, 'msToken')` 取值——登录态与续期值的同一份视图；工作任务每轮询一次都重新取值。
 - 所有上游响应（对话、任务轮询、额度、模型目录、签到）都会吸收 `x-ms-token` / `Set-Cookie` 续期。
-- 合并后的 Cookie 会在防抖后以 DPAPI 密文写回 `~/.dsh/doubao-credentials-browser.dpapi`（默认每分钟最多一次；测试环境用 `DSH_DOUBAO_DISABLE_RENEWAL_PERSIST=1` 关闭），宿主重启后不再退回旧 `msToken`。
+- 合并后的 Cookie 会在防抖后按平台格式写回 `~/.dsh/doubao-credentials-browser.dpapi`（Windows 为 DPAPI 密文，Linux/macOS 为 0600 权限明文 JSON；默认每分钟最多一次；测试环境用 `DSH_DOUBAO_DISABLE_RENEWAL_PERSIST=1` 关闭），宿主重启后不再退回旧 `msToken`。
 - 重新登录成功后清空续期表与进程内指纹缓存，下一次请求立即使用新身份。
 
 ## 10. 尽量不再触发 `710022004`：降频与阶梯暂停

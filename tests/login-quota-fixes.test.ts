@@ -1,4 +1,4 @@
-import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs'
+import { chmodSync, mkdtempSync, mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
@@ -103,6 +103,28 @@ describe('login & DPAPI credential fixes', () => {
       expect(failed.reason).toContain('uid_tt')
     },
     20_000,
+  )
+
+  it.skipIf(process.platform === 'win32')(
+    'persists the browser session on POSIX as an owner-only 0600 JSON file',
+    () => {
+      const pairs = new Map<string, string>(REQUIRED_COOKIE_NAMES.map((name) => [name, `posix-${name}`]))
+      saveBrowserCredentials(pairs)
+      invalidateCredentialCache()
+      const loaded = loadDoubaoCredentials({ force: true })
+      expect(loaded.ok).toBe(true)
+      expect(loaded.pairs.get('sessionid')).toBe('posix-sessionid')
+
+      const file = join(home, '.dsh', 'doubao-credentials-browser.dpapi')
+      expect(statSync(file).mode & 0o777).toBe(0o600)
+      // POSIX has no DPAPI: the file is readable JSON owned by this user.
+      expect((JSON.parse(readFileSync(file, 'utf8')) as { source?: string }).source).toBe('browser')
+
+      // A previously loose file must be tightened again on the next save.
+      chmodSync(file, 0o644)
+      saveBrowserCredentials(pairs)
+      expect(statSync(file).mode & 0o777).toBe(0o600)
+    },
   )
 
   it('includes per-user LOCALAPPDATA Chrome/Edge install paths in browserCandidates', () => {

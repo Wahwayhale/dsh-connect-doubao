@@ -9,10 +9,10 @@
 | 模块 | 职责 |
 |---|---|
 | `src/doubao-types.ts` | 纯类型与错误分类（`DoubaoUpstreamError`、`ChatRequestOptions`、`classifyDoubaoFailure` 等），无网络与子进程依赖。 |
-| `src/doubao-account-http.ts` | 仅用于额度与签到的 Cookie HTTP 工具：`buildHeaders` / `buildQueryUrl` / `absorbSetCookies` / `applyRenewals` / `invalidateRenewals` / `persistRenewals`（保留 msToken 滚动续期与 DPAPI 防抖落盘）及 `probeAccount`。 |
+| `src/doubao-account-http.ts` | 仅用于额度与签到的 Cookie HTTP 工具：`buildHeaders` / `buildQueryUrl` / `absorbSetCookies` / `applyRenewals` / `invalidateRenewals` / `persistRenewals`（保留 msToken 滚动续期与凭据防抖落盘：Windows DPAPI / POSIX 0600 文件）及 `probeAccount`。 |
 | `src/doubao-cli-upstream.ts` | 官方 CLI 上游全部逻辑：二进制解析、模型目录（`doubao model list --json` + 内存/磁盘缓存 + 每模型 effort 自动钳制）、stream-json 执行（stdin `-p -`、平滑回调、`--resume`、死会话自动用全量历史重开一次）、`cliChat`、生图三级提取与下载校验、串行队列、AbortSignal 进程树清理、扫码登录状态机（`startCliLogin` / `cancelCliLogin` / `cliLoginSnapshot`）。 |
 | `src/doubao-shim.ts` | 回环 OpenAI HTTP 服务（仅监听 `127.0.0.1` 随机端口 + Bearer 共享密钥 + Host/Origin 校验）。默认 `chatImpl = cliChat`、`modelsProvider = liveCliModels`；对话不再要求 Cookie 会话，不再跑旧 HTTP 熔断守卫；额度预检为 best-effort，仅在额度读数确认耗尽且无错误时才以 429 拦截。 |
-| `src/doubao-quota.ts` / `src/doubao-checkin.ts` / `src/doubao-auto-checkin.ts` | 额度卡片与每日签到（含北京时间 09:00 后自动签到开关），使用 `doubao-auth.ts` 的 DPAPI Cookie 会话。 |
+| `src/doubao-quota.ts` / `src/doubao-checkin.ts` / `src/doubao-auto-checkin.ts` | 额度卡片与每日签到（含北京时间 09:00 后自动签到开关），使用 `doubao-auth.ts` 的 Cookie 会话（Windows DPAPI / POSIX 0600 文件）。 |
 | `src/doubao-status.ts` / `src/index.ts` | 设置卡片路由：`/quota`、`/checkin`、`/catalog`、`/auth`（Cookie 登录，仅刷额度/签到缓存）、`/stats`、`/cli`（CLI 登录状态、内嵌二维码登录、取消）；入口装配 CLI 上游。 |
 | `src/cli-probe.ts` / `src/cli-doctor.ts` | 重写后的只读体检工具（npm bin `dsh-connect-doubao` / `dsh-connect-doubao-probe` / `dsh-connect-doubao-doctor`），只检查 CLI 登录、模型目录、Cookie 会话、额度与签到状态；旧 `--relay` / CDP 参数已移除。 |
 

@@ -23,14 +23,15 @@
  * means one account: no fallback can silently serve whoever else happened to be
  * signed in somewhere on this machine.
  *
- * SECURITY: cookie values live in this process's memory and in one file sealed
- * with Windows DPAPI (current-user scope), which no other Windows account and no
- * other machine can open. Nothing here is logged, and nothing leaves except the
- * outbound request's `Cookie:` header.
+ * SECURITY: cookie values live in this process's memory and in one file. On
+ * Windows it is sealed with DPAPI (current-user scope); on Linux/macOS the same
+ * file is plain JSON restricted to the owning user by 0600 permissions (weaker
+ * than DPAPI: root and disk images can read it). Nothing here is logged, and
+ * nothing leaves except the outbound request's `Cookie:` header.
  *
  * @module dsh-connect-doubao/auth
  */
-import { readFileSync, writeFileSync, mkdirSync, existsSync, unlinkSync, rmSync, mkdtempSync } from 'node:fs'
+import { readFileSync, writeFileSync, mkdirSync, chmodSync, existsSync, unlinkSync, rmSync, mkdtempSync } from 'node:fs'
 import { tmpdir, homedir } from 'node:os'
 import { join, dirname } from 'node:path'
 import { spawnSync } from 'node:child_process'
@@ -337,7 +338,23 @@ function browserCachePath(): string {
   return join(homedir(), '.dsh', BROWSER_CACHE_FILENAME)
 }
 
-/** Seal browser-harvested cookies to disk. Throws on a DPAPI failure. */
+/**
+ * Turn the session payload into the bytes that go on disk.
+ *
+ * Windows seals it with DPAPI (current-user scope). POSIX has no DPAPI
+ * equivalent callable without a native dependency, so the JSON is written
+ * as-is and the 0600 file mode is what keeps other OS accounts out. The
+ * `.dpapi` name is historical and kept on both platforms.
+ */
+function protectCredentials(payload: Buffer): Buffer {
+  return process.platform === 'win32' ? dpapiCall('protect', payload) : payload
+}
+
+function unprotectCredentials(sealed: Buffer): Buffer {
+  return process.platform === 'win32' ? dpapiCall('unprotect', sealed) : sealed
+}
+
+/** Seal browser-harvested cookies to disk. Throws when DPAPI fails on Windows. */
 export function saveBrowserCredentials(pairs: Map<string, string>): void {
   const header = [...pairs.entries()].map(([name, value]) => `${name}=${value}`).join('; ')
   const payload = JSON.stringify({
@@ -346,9 +363,14 @@ export function saveBrowserCredentials(pairs: Map<string, string>): void {
     header,
     pairs: [...pairs.entries()],
   })
-  const sealed = dpapiCall('protect', Buffer.from(payload, 'utf8'))
-  mkdirSync(dirname(browserCachePath()), { recursive: true })
-  writeFileSync(browserCachePath(), sealed, { mode: 0o600 })
+  const sealed = protectCredentials(Buffer.from(payload, 'utf8'))
+  const path = browserCachePath()
+  mkdirSync(dirname(path), { recursive: true })
+  writeFileSync(path, sealed, { mode: 0o600 })
+  if (process.platform !== 'win32') {
+    // `mode` only applies when the file is created; tighten an existing file too.
+    chmodSync(path, 0o600)
+  }
 }
 
 /** Read the sealed browser session along with a failure diagnosis when unusable. */
@@ -376,7 +398,7 @@ function readBrowserCredentials():
 
   let parsed: { header?: unknown; pairs?: unknown }
   try {
-    const json = dpapiCall('unprotect', sealed).toString('utf8')
+    const json = unprotectCredentials(sealed).toString('utf8')
     parsed = JSON.parse(json) as { header?: unknown; pairs?: unknown }
   } catch (error: unknown) {
     return {
