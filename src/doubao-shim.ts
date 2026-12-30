@@ -56,7 +56,7 @@ import {
   type StreamCallbacks,
 } from './doubao-types.ts'
 import { cliChat, liveCliModels } from './doubao-cli-upstream.ts'
-import { formatImageNote, hasImageBlocks, stageImageInputs } from './doubao-image-input.ts'
+import { collectImageReferences, formatImageNote, hasImageBlocks, stageImageInputs } from './doubao-image-input.ts'
 import {
   describeQuotaExhaustion,
   fetchQuota,
@@ -456,6 +456,7 @@ function stripInjectedBlocks(text: string): string {
   return text
     .replace(/<system-reminder>[\s\S]*?<\/system-reminder>/g, '')
     .replace(/<hindsight_page_refresh>[\s\S]*?<\/hindsight_page_refresh>/g, '')
+    .replace(/^Image "[^"\r\n]*" \([^)\r\n]+\); request preview [^\r\n]*$/gm, '')
     .trim()
 }
 
@@ -466,22 +467,49 @@ function looksLikeFramework(text: string): boolean {
   return FRAMEWORK_MARKERS.some((marker) => head.includes(marker))
 }
 
-export function buildImagePrompt(
+export interface ImageTurnInput {
+  prompt: string
+  referenceImages: string[]
+}
+
+const DEFAULT_REFERENCE_IMAGE_PROMPT = '基于参考图进行高清重绘与风格细节优化'
+
+/**
+ * Extract the image-generation prompt and up to 10 reference images (staged
+ * local paths or remote http(s) URLs) from the latest user turn.
+ */
+export function buildImageTurnInput(
   all: ReadonlyArray<{ role?: string; content?: unknown; name?: string }>,
   outgoing: ReadonlyArray<{ role?: string; content?: unknown; name?: string }>,
-): string {
+): ImageTurnInput {
   const source = all.length > 0 ? all : outgoing
-  let fallback = ''
+  let fallback: ImageTurnInput = { prompt: '', referenceImages: [] }
   for (let i = source.length - 1; i >= 0; i -= 1) {
     const message = source[i]
     if (message === undefined) continue
     if ((message.role ?? 'user') !== 'user') continue
     const text = stripInjectedBlocks(flattenContent(message.content))
-    if (text === '' || looksLikeFramework(text)) continue
-    if (text.length <= MAX_IMAGE_PROMPT_CHARS) return text
-    if (fallback === '') fallback = text.slice(0, MAX_IMAGE_PROMPT_CHARS)
+    const hasImg = hasImageBlocks(message.content)
+    if (!hasImg && (text === '' || looksLikeFramework(text))) continue
+    const referenceImages = hasImg ? collectImageReferences(message.content) : []
+    const cleanText = looksLikeFramework(text) ? '' : text
+    if (cleanText === '' && referenceImages.length === 0) continue
+    const effectiveText = cleanText !== '' ? cleanText : DEFAULT_REFERENCE_IMAGE_PROMPT
+    if (effectiveText.length <= MAX_IMAGE_PROMPT_CHARS) {
+      return { prompt: effectiveText, referenceImages }
+    }
+    if (fallback.prompt === '') {
+      fallback = { prompt: effectiveText.slice(0, MAX_IMAGE_PROMPT_CHARS), referenceImages }
+    }
   }
   return fallback
+}
+
+export function buildImagePrompt(
+  all: ReadonlyArray<{ role?: string; content?: unknown; name?: string }>,
+  outgoing: ReadonlyArray<{ role?: string; content?: unknown; name?: string }>,
+): string {
+  return buildImageTurnInput(all, outgoing).prompt
 }
 
 export function buildPrompt(
@@ -1391,8 +1419,11 @@ export function createDoubaoShim(options: DoubaoShimOptions = {}): DoubaoShim {
       // IMAGEGEN_SLIM_PROMPT: 生图模型只该看到用户那句描述。
       // 完整上下文（系统提示、工具清单、MCP、技能、历史）会让它先分析"该用哪个工具"，
       // 实测白等 1 分 54 秒才出图。这里只取最后一条 user 消息。
-      const promptBody = imageModel
-        ? buildImagePrompt(parsed.messages ?? [], fitted.messages)
+      const imageTurn = imageModel
+        ? buildImageTurnInput(parsed.messages ?? [], fitted.messages)
+        : undefined
+      const promptBody = imageTurn !== undefined
+        ? imageTurn.prompt
         : buildPrompt(fitted.messages)
       if (!promptBody) {
         writeOpenAIError(res, 400, 'invalid_request', 'no usable message content')
@@ -1444,6 +1475,9 @@ export function createDoubaoShim(options: DoubaoShimOptions = {}): DoubaoShim {
       const upstreamOptions = {
         ...selectedOptions,
         ...((parsed.messages ?? []).some((m) => hasImageBlocks(m.content)) ? { hasImages: true } : {}),
+        ...(imageTurn !== undefined && imageTurn.referenceImages.length > 0
+          ? { referenceImages: imageTurn.referenceImages }
+          : {}),
         ...(credentials !== undefined ? { credentials } : {}),
         // Cancellation has to reach the socket, not just our side: without it
         // the upstream turn keeps running to completion after everyone left.

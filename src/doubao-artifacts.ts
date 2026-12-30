@@ -211,6 +211,8 @@ export async function downloadAndPersistArtifacts(
     rootDir?: string
     signal?: AbortSignal
     fetchImpl?: typeof fetch
+    excludeUrls?: ReadonlySet<string>
+    excludeHashes?: ReadonlySet<string>
   } = {},
 ): Promise<DoubaoArtifact[]> {
   const root = options.rootDir ?? artifactRootDir()
@@ -219,8 +221,8 @@ export async function downloadAndPersistArtifacts(
   const doFetch = options.fetchImpl ?? fetch
 
   const out: DoubaoArtifact[] = []
-  const seenHashes = new Set<string>()
-  const tried = new Set<string>()
+  const seenHashes = new Set<string>(options.excludeHashes ?? [])
+  const tried = new Set<string>(options.excludeUrls ?? [])
 
   for (const url of urls) {
     if (out.length >= maxFiles || tried.size >= 24) break

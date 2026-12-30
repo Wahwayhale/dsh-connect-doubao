@@ -415,7 +415,7 @@ export function apply(ctx: DoubaoPluginContext, config: DoubaoLoaderSettings | D
           name: model.name,
           contextWindow: model.contextWindow ?? DOUBAO_CONTEXT_WINDOW,
           maxTokens: DOUBAO_MAX_TOKENS,
-          inputModalities: model.id === DOUBAO_IMAGE_MODEL_ID ? ['text' as const] : ['text' as const, 'image' as const],
+          inputModalities: ['text' as const, 'image' as const],
         }))
       })
     } catch (error: unknown) {

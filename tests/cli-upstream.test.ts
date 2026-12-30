@@ -7,6 +7,7 @@ import type { ChildProcess } from 'node:child_process'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import {
   __setCliProcessImplForTests,
+  buildCliImagePrompt,
   clampCliEffort,
   cliChat,
   rateFromTagList,
@@ -414,6 +415,73 @@ describe('Doubao CLI image generation through chat interface', () => {
     expect(execCalls.some((a) => a[0] === '--export' && a[1] === sid)).toBe(true)
     expect(r.images.map((i) => i.url)).toEqual([exportUrl])
     rmSync(emptyAgentRoot, { recursive: true, force: true })
+  })
+
+  it('guides FileBatchUpload + image_edit for reference images and excludes uploaded reference URLs from outputs', async () => {
+    const sid = '888003'
+    const agentRoot = mkdtempSync(join(tmpdir(), 'doubao-cli-ref-'))
+    const trajDir = join(agentRoot, '3713', 'workspace', '.sessions', sid, 'agents', 'm_ref', 'system')
+    mkdirSync(trajDir, { recursive: true })
+
+    const localRefPath = join(agentRoot, 'input-ref.png')
+    const refPng = Buffer.concat([Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]), Buffer.alloc(12_000, 0x11)])
+    const genPng = Buffer.concat([Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]), Buffer.alloc(12_000, 0x22)])
+    writeFileSync(localRefPath, refPng)
+
+    const uploadedRefUrl = 'https://aka.doubaocdn.com/s/RefUpload111'
+    const generatedUrl = 'https://aka.doubaocdn.com/s/GenResult222'
+    const trajectoryLines = [
+      JSON.stringify({
+        role: 'tool',
+        content: `All 1 file(s) uploaded successfully. See the attachments in the content that follows.{"uri":"${uploadedRefUrl}","path":"${localRefPath}"}`,
+      }),
+      JSON.stringify({
+        role: 'assistant',
+        tool_calls: [{
+          id: 'tc-edit',
+          type: 'function',
+          function: {
+            name: 'image_edit',
+            arguments: { request_list: [{ image_reference_url_list: [uploadedRefUrl], prompt: '赛博朋克风', width: 1024, height: 1024, image_name: '霓虹' }] },
+          },
+        }],
+      }),
+      JSON.stringify({
+        role: 'tool',
+        content: `<image_generation_result index="1" status="success"><uri>${generatedUrl}</uri></image_generation_result>`,
+      }),
+    ]
+    writeFileSync(join(trajDir, 'trajectory.jsonl'), trajectoryLines.join('\n') + '\n', 'utf8')
+    process.env.DSH_DOUBAO_CLI_AGENT_MODE_DIR = agentRoot
+
+    const calls = useFakeCli(() => ({ lines: successLines(`图生图已完成。\n\n生成图链接：${generatedUrl}`, sid) }))
+    const fetched: string[] = []
+    vi.stubGlobal('fetch', vi.fn(async (input: unknown) => {
+      const u = String(input)
+      fetched.push(u)
+      if (u === uploadedRefUrl) return new Response(new Uint8Array(refPng), { status: 200, headers: { 'content-type': 'image/png' } })
+      if (u === generatedUrl) return new Response(new Uint8Array(genPng), { status: 200, headers: { 'content-type': 'image/png' } })
+      return new Response('not found', { status: 404 })
+    }))
+
+    const r = await cliChat('改成赛博朋克风格', { skill: 'imageGen', referenceImages: [localRefPath] })
+    expect(calls[0]!.input).toContain('FileBatchUpload')
+    expect(calls[0]!.input).toContain('image_edit')
+    expect(calls[0]!.input).toContain(localRefPath)
+    expect(r.images.map((i) => i.url)).toEqual([generatedUrl])
+    expect(fetched).toEqual([generatedUrl])
+
+    // Verify prompt helper also handles remote-only URLs and explicit modelVersion
+    const remotePrompt = buildCliImagePrompt('把背景换成雪山', {
+      referenceImages: ['https://example.com/photo.jpg'],
+      modelVersion: 'seedream_5.5',
+    })
+    expect(remotePrompt).toContain('image_edit')
+    expect(remotePrompt).toContain('https://example.com/photo.jpg')
+    expect(remotePrompt).toContain('seedream_5.5')
+    expect(remotePrompt).not.toContain('FileBatchUpload')
+
+    rmSync(agentRoot, { recursive: true, force: true })
   })
 })
 

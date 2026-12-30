@@ -502,9 +502,10 @@ export function discoverDoubaoModels(
     name: model.badge === undefined ? model.name : `${model.name} · ${model.badge}`,
     contextWindow: model.contextWindow ?? DOUBAO_CONTEXT_WINDOW,
     maxTokens: DOUBAO_MAX_TOKENS,
-    // Image parts are staged to disk by the shim and read by Doubao CLI's
-    // multimodal Read tool. Only the text-to-image alias stays text-only.
-    inputModalities: model.id === DOUBAO_IMAGE_MODEL_ID ? (['text'] as Array<'text' | 'image'>) : (['text', 'image'] as Array<'text' | 'image'>),
+    // Image parts are staged to disk by the shim: chat models read them via
+    // Doubao CLI's multimodal Read tool, and the Seedream image model uploads
+    // them via FileBatchUpload -> image_edit for pixel-level reference generation.
+    inputModalities: ['text', 'image'] as Array<'text' | 'image'>,
     reasoning: model.reasoning,
   }))
 }
@@ -562,7 +563,7 @@ export function doubaoCatalogEntries(
     badge: model.badge ?? null,
     rate: model.rate ?? null,
     contextWindow: model.contextWindow ?? DOUBAO_CONTEXT_WINDOW,
-    supportsImage: model.id !== DOUBAO_IMAGE_MODEL_ID,
+    supportsImage: true,
     ...(model.isDefault === true ? { isDefault: true } : {}),
     // Empty for a no-CoT route. Advertising 低/中/高 here while the DSH picker
     // hides them would make the card and the picker disagree about the same

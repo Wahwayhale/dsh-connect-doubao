@@ -4,6 +4,25 @@
 
 ---
 
+## 2.0.1 — 2026-12-30
+
+> **功能补丁版**：打通 **Seedream 参考图生图（像素级图生图 / 局部编辑 / 多图融合，最多 10 张参考图）** 全链路，涵盖生图虚拟模型 `image-gen` 与原生工具 `doubao_generate_image`；`engines.dsh` 与 `peerDependencies` 范围不变。
+
+### 新增与优化：Seedream 参考图生图（`FileBatchUpload` → `image_edit`）
+
+- **开放生图模型图像输入模态（`src/doubao-adapter.ts`、`src/doubao-catalog.ts`、`src/index.ts`）**：`豆包 生图（Seedream 5.5）`（`image-gen`）现已声明 `input: ['text', 'image']` 与 `supportsImage: true`，选中生图模型即可在 DSH 对话框直接粘贴或拖入最多 10 张参考图。
+- **参考图提取与提示词净化（`src/doubao-image-input.ts`、`src/doubao-shim.ts`、`src/doubao-types.ts`）**：新增 `extractRemoteImageUrls`、`collectImageReferences` 与 `buildImageTurnInput`，支持内联图片附件自动落盘与远程 `http(s)` 图片 URL 混用（上限 10 张）；自动剔除 `PiAiAdapter` 注入的 `Image "..." (...); request preview ...` 元数据行，纯图无文字时自动补默认高清重绘指令。
+- **像素级图生图上游链路与防参考图回流（`src/doubao-cli-upstream.ts`）**：
+  - `buildCliImagePrompt` 在无参考图时沿用 `image_gen`（文生图）；携带参考图时引导官方 CLI 先调用内置 `FileBatchUpload` 上传本地参考图获取 URL，再调用 `image_edit`（`image_reference_url_list`）完成像素级改图或融合，并支持显式指定 `seedream_5.5` / `seedream_5.0_pro` / `seedream_5.0_flash` / `seedream_4.5`。
+  - `parseTrajectoryImageLinks` 与 `runCliImageTurn` 精准排除 `FileBatchUpload` 上传返回的短链及 `image_reference_url_list` 入参 URL，并以本地参考图 SHA-256 预置去重集，防止把用户上传的原参考图误当成生成图返回。
+- **原生工具与小卡片同步升级（`src/doubao-dsh-tools.ts`、`src/doubao-artifacts.ts`、`src/client/DoubaoPointsControl.tsx`、`src/client/locales.ts`）**：`doubao_generate_image` 新增 `referenceImages`（本地路径 / URL 列表，最多 10 张）与 `modelVersion` 参数，产物落盘同样做参考图 URL/哈希排除，让非豆包模型也能直接传参考图调用豆包图生图；同步更新小卡片 Seedream 模板文案。
+
+### 验证
+
+- 本机官方 `doubao` CLI 实测 `FileBatchUpload` → `image_edit` 闭环通过；`npm run check` 与 `client-bundle-smoke.mjs` 全绿（**32 个测试文件 / 323 条测试通过**，**318 键中英双语 locale 校验通过**）。
+
+---
+
 ## 2.0.0 — 2026-12-30
 
 > **2.0.0 重大版本更新公告**：围绕**上游全部能力接入、入站多模态读图、安全与可靠性加固、全新 4-Tab 设置控制台、三层对话框小卡片与编辑器防重复填入**完成全面升级。已通过全量双端 TypeScript 类型检查、`tsdown` 构建、32 个测试文件 / 320 条单元测试与 318 键中英双语校验；`engines.dsh`（`>=0.3.0-rc.1 <0.4.0 || >=0.4.0-0 <0.5.0-0`）与 `peerDependencies` 范围保持不变，仅支持 Windows x64。

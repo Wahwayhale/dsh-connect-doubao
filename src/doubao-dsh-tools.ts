@@ -17,13 +17,17 @@
  *
  * @module dsh-connect-doubao/dsh-tools
  */
+import { createHash } from 'node:crypto'
+import { readFileSync } from 'node:fs'
 import type { DoubaoSkillGroupId } from './doubao-config.ts'
 import {
+  buildCliImagePrompt,
   collectSessionImageUris,
   enqueueCliTurn,
   runCliStreamTurn,
   toCliUpstreamError,
 } from './doubao-cli-upstream.ts'
+import { MAX_REFERENCE_IMAGES } from './doubao-image-input.ts'
 import {
   downloadAndPersistArtifacts,
   extractArtifactUrls,
@@ -66,9 +70,40 @@ export interface RunUpstreamSkillInput {
   expectedArtifacts?: readonly DoubaoArtifactKind[]
   targetDir?: string
   extraSkillDirs?: readonly string[]
+  /** Optional input reference images (local paths or URLs) to exclude from harvested outputs. */
+  referenceImages?: readonly string[]
   permissionMode?: string
   timeoutMs?: number
   signal?: AbortSignal
+}
+
+/** Parse a `referenceImages` tool argument (string list, JSON array string, or newline/comma/semicolon-separated string). */
+export function parseReferenceImagesArg(raw: unknown): string[] {
+  let items: string[] = []
+  if (Array.isArray(raw)) {
+    items = raw.map((x) => String(x ?? '').trim())
+  } else if (typeof raw === 'string') {
+    const trimmed = raw.trim()
+    if (trimmed === '') return []
+    if (trimmed.startsWith('[')) {
+      try {
+        const parsed: unknown = JSON.parse(trimmed)
+        if (Array.isArray(parsed)) items = parsed.map((x) => String(x ?? '').trim())
+      } catch { /* fall through to delimiter split */ }
+    }
+    if (items.length === 0) {
+      items = trimmed.split(/[\r\n,;]+/).map((s) => s.trim())
+    }
+  }
+  const out: string[] = []
+  const seen = new Set<string>()
+  for (const item of items) {
+    if (out.length >= MAX_REFERENCE_IMAGES) break
+    if (item === '' || seen.has(item)) continue
+    seen.add(item)
+    out.push(item)
+  }
+  return out
 }
 
 export interface RunUpstreamSkillResult {
@@ -100,13 +135,27 @@ export async function runUpstreamSkillTurn(input: RunUpstreamSkillInput): Promis
 
     let artifacts: DoubaoArtifact[] = []
     if (input.expectedArtifacts !== undefined && input.expectedArtifacts.length > 0) {
+      const excludeUrls = new Set<string>()
+      const excludeHashes = new Set<string>()
+      for (const ref of input.referenceImages ?? []) {
+        if (/^https?:\/\//i.test(ref)) {
+          excludeUrls.add(ref.trim())
+        } else {
+          try {
+            const buf = readFileSync(ref)
+            if (buf.length > 0) excludeHashes.add(createHash('sha256').update(buf).digest('hex'))
+          } catch { /* ignore unreadable ref */ }
+        }
+      }
       const trajUrls = res.sessionId !== undefined ? collectSessionImageUris(res.sessionId) : []
       const textUrls = extractArtifactUrls(res.text, res.events)
-      const candidates = [...new Set([...trajUrls, ...textUrls])]
+      const candidates = [...new Set([...trajUrls, ...textUrls])].filter((u) => !excludeUrls.has(u))
       if (candidates.length > 0) {
         artifacts = await downloadAndPersistArtifacts(candidates, {
           expectedKinds: input.expectedArtifacts,
           ...(input.targetDir !== undefined ? { targetDir: input.targetDir } : {}),
+          ...(excludeUrls.size > 0 ? { excludeUrls } : {}),
+          ...(excludeHashes.size > 0 ? { excludeHashes } : {}),
           signal: handle.signal,
         })
       }
@@ -173,28 +222,46 @@ export function buildDoubaoToolSpecs(deps: {
     makeTool(
       'creative',
       'doubao_generate_image',
-      'Generate a clean watermark-free high-resolution image via Doubao Seedream (or creative design poster). Saves PNG/JPG locally and returns the path.',
+      'Generate a clean watermark-free high-resolution image via Doubao Seedream (text-to-image `image_gen` or pixel-level reference-image editing/fusion `image_edit` with up to 10 reference images) or creative design poster. Saves PNG/JPG locally and returns the path.',
       {
-        prompt: { type: 'string', required: true, description: 'Detailed image description (subject, style, lighting, aspect ratio).' },
+        prompt: { type: 'string', required: true, description: 'Detailed image description or editing instruction (subject, style, lighting, aspect ratio).' },
+        referenceImages: { type: 'string', required: false, description: 'Optional: up to 10 reference image local file paths or http(s) URLs (comma/newline separated or JSON array) for Seedream image-to-image editing or multi-image fusion via FileBatchUpload + image_edit.' },
+        modelVersion: { type: 'string', required: false, description: 'Optional explicit Seedream version: "seedream_5.5", "seedream_5.0_pro", "seedream_5.0_flash", or "seedream_4.5".' },
         mode: { type: 'string', required: false, description: 'Optional: "seedream" (default) or "design" (poster/cover via doubao-creative-design).' },
         outputDir: { type: 'string', required: false, description: 'Optional local folder to copy the generated image into.' },
       },
       async (args, exec) => {
         const prompt = String(args.prompt ?? '').trim()
         const isDesign = String(args.mode ?? '').toLowerCase() === 'design'
-        const wrapped = isDesign
-          ? `请使用豆包官方在线技能「创意设计」(doubao-creative-design) 创作视觉设计图：${prompt}。生成完成后请给出图片链接。`
-          : `请使用豆包自带的图像生成能力（文生图 Seedream）画一张图：${prompt}。不要使用任何本地脚本技能，直接生成图片并给出图片链接。`
+        const referenceImages = parseReferenceImagesArg(args.referenceImages)
+        const modelVersion = typeof args.modelVersion === 'string' && args.modelVersion.trim() !== ''
+          ? args.modelVersion.trim()
+          : undefined
+        let wrapped: string
+        if (isDesign) {
+          const refBlock = referenceImages.length > 0
+            ? `\n参考图（共 ${referenceImages.length} 张，如为本地路径请先调用 FileBatchUpload 上传获取 URL 后作为参考图）：\n${referenceImages.map((r, i) => `${i + 1}. ${r}`).join('\n')}`
+            : ''
+          wrapped = `请使用豆包官方在线技能「创意设计」(doubao-creative-design) 创作视觉设计图：${prompt}${refBlock}\n生成完成后请给出图片链接。`
+        } else {
+          wrapped = buildCliImagePrompt(prompt, {
+            ...(referenceImages.length > 0 ? { referenceImages } : {}),
+            ...(modelVersion !== undefined ? { modelVersion } : {}),
+          })
+        }
         const res = await execSkill({
           kind: 'seedream',
-          label: isDesign ? '豆包创意设计' : 'Seedream 生图',
+          label: isDesign
+            ? '豆包创意设计'
+            : referenceImages.length > 0 ? 'Seedream 参考图生图' : 'Seedream 生图',
           prompt: wrapped,
           expectedArtifacts: ['image'],
+          ...(referenceImages.length > 0 ? { referenceImages } : {}),
           ...(typeof args.outputDir === 'string' && args.outputDir.trim() !== '' ? { targetDir: args.outputDir.trim() } : {}),
           extraSkillDirs: deps.getExtraSkillDirs(),
           ...(exec?.signal !== undefined ? { signal: exec.signal } : {}),
         })
-        return formatSkillToolOutput('Seedream 图像', res)
+        return formatSkillToolOutput(referenceImages.length > 0 ? 'Seedream 参考图生图' : 'Seedream 图像', res)
       },
     ),
     makeTool(

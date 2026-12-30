@@ -37,7 +37,7 @@
 ## 2. 功能特性（2.0.0）
 
 ### 2.0.0 重点新增
-- **入站多模态读图桥接**：除 `image-gen` 外的所有模型均声明 `input: ['text', 'image']` 并接入宿主 `attachments` 服务；通过 `src/doubao-image-input.ts` 将 base64 图片按 SHA-256 去重落盘到 `cliWorkdir()/uploads`（上限 20 MB、保留 7 天），由 CLI 自带 `Read` 工具读取，ACP 仅放行工作区内只读 `Read` 权限。
+- **入站多模态读图与参考图生图桥接**：全量模型（含生图 `image-gen`）均声明 `input: ['text', 'image']` 并接入宿主 `attachments` 服务；通过 `src/doubao-image-input.ts` 将 base64 图片按 SHA-256 去重落盘到 `cliWorkdir()/uploads`（上限 20 MB、保留 7 天），对话模型由 CLI 自带 `Read` 工具读取（ACP 仅放行工作区内只读 `Read` 权限），生图模型则走 `FileBatchUpload` → `image_edit` 完成像素级参考图生图（最多 10 张，支持本地附件与 `http(s)` 链接）。
 - **31 项官方在线技能与最多 10 个原生 DSH 工具**：按 7 组权限管理——创意/MediaKit/办公 3 组默认开启（`doubao_generate_image`、`doubao_generate_video`、`doubao_generate_music`、`doubao_visualize`、`doubao_mediakit`、`doubao_office_doc`），飞书套件/真实浏览器自动化/云端定时任务/礼品卡兑换 4 组默认关闭按需勾选（`doubao_lark_action`、`doubao_browser_agent`、`doubao_cron`、`doubao_redeem_gift_card`，其中礼品卡强制两步确认）。配套多模态产物落盘引擎（`src/doubao-artifacts.ts`）。
 - **4-Tab 设置控制台与三层对话框小卡片**：设置页升级为 Bento 摘要头 + 4-Tab（概览与额度 / 模型与倍率 / 能力与偏好 / 登录与运维）并注入自定义导航图标；对话框升级为 L1 积分胶囊（非豆包模型默认隐藏、可选迷你图标）+ L1b 模型窗口/读图徽章 + L2 3-Tab 悬浮小卡片（Pin、卡内签到、2×3 方案 A 防重复填入快捷模板、动态 ACP 指令与云端会话摘要）+ L3 条件上下文条（任务中止/Plan 审批/Goal 终止/余额告急）。
 - **跨设备云端会话与 CLI 守护服务运维**：支持云端会话列表、Markdown 摘要导出插入、重命名、删除及 Plan/Goal 审批；支持后台服务启停重启与一键健康诊断。
@@ -58,8 +58,8 @@
 - 豆包 CLI 的正文由上游集中返回而非逐 token 解码。为避免 DSH 原生「会话统计 → 输出速度（TPS）」把 1 毫秒集中送达算成几十万 tok/s，插件在自身 SSE 出口按目标约 45 tok/s 对输出分片做**真实时间表平滑发送**（纯文本窗口最长 8 秒、工具调用轮最长 0.9 秒；不伪造 usage 和时间戳），使原生统计稳定落在合理区间。
 - 插件自身统计卡片的「响应速度」展示纯墙钟事实：**首字 TTFT + 平均整轮耗时**。
 
-### Seedream 生图
-- 模型选择器中选 `image-gen`（豆包 生图 / Seedream），通过 CLI 触发豆包云端生图并解析图片地址（`stream-json` / 本地轨迹 / `--export` 多路提取），返回 Markdown 图片并支持落盘查看。
+### Seedream 生图与参考图生图
+- 模型选择器中选 `image-gen`（豆包 生图 / Seedream）：纯文字自动走 `image_gen`（文生图）；直接粘贴/拖入 1–10 张参考图（或传图片 URL）自动走 `FileBatchUpload` → `image_edit` 像素级参考图生图/改图/多图融合，并自动排除原参考图链接避免回流。原生工具 `doubao_generate_image` 亦支持 `referenceImages` 与 `modelVersion` 参数。
 
 ### 模型倍率标签
 - **模型选择器按钮**：模型名旁显示紧凑数字倍率（如 `0.01x`、`0.05x`），鼠标悬停可查看完整标签原文（如 `限时优惠 0.05x`）。
@@ -221,7 +221,7 @@ node scripts/validate-submission.mjs
 node scripts/publish-checklist.mjs
 ```
 
-当前测试基线：**32 个测试文件、320 个测试全部通过**（含 **318 个中英双语 locale 键**；所有推理与 HTTP 上游在测试中用假子进程或 mock 隔离，单元测试不访问真实个人 Cookie，也不读写真实状态文件）。详细架构与实测数据见 **[docs/CLI-UPSTREAM.md](./docs/CLI-UPSTREAM.md)**，逐版本变更见 **[CHANGELOG.md](./CHANGELOG.md)**。
+当前测试基线：**32 个测试文件、323 个测试全部通过**（含 **318 个中英双语 locale 键**；所有推理与 HTTP 上游在测试中用假子进程或 mock 隔离，单元测试不访问真实个人 Cookie，也不读写真实状态文件）。详细架构与实测数据见 **[docs/CLI-UPSTREAM.md](./docs/CLI-UPSTREAM.md)**，逐版本变更见 **[CHANGELOG.md](./CHANGELOG.md)**。
 
 ---
 

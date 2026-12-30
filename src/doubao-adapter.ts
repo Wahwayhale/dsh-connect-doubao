@@ -152,9 +152,10 @@ function toPiModel(info: DoubaoModelInfo, baseUrl: string, providerId: string): 
     api: 'openai-completions',
     provider: providerId,
     baseUrl,
-    // Doubao CLI reads staged image files via its own multimodal Read tool; only
-    // the text-to-image alias (`image-gen`) is text-only on the input side.
-    input: info.id === DOUBAO_IMAGE_MODEL_ID ? (['text'] as Array<'text' | 'image'>) : (['text', 'image'] as Array<'text' | 'image'>),
+    // All Doubao models accept image attachments: chat models read them via
+    // CLI's multimodal Read tool, and `image-gen` uses FileBatchUpload +
+    // image_edit for pixel-level reference-image generation (up to 10 images).
+    input: ['text', 'image'] as Array<'text' | 'image'>,
     cost: NO_COST,
     contextWindow: info.contextWindow ?? DOUBAO_CONTEXT_WINDOW,
     maxTokens: DOUBAO_MAX_TOKENS,

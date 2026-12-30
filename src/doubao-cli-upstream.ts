@@ -891,11 +891,90 @@ const CLI_NO_LOCAL_TOOLS_NOTE = [
   '所有文件与命令操作只能通过上面声明的 DSH 工具并以 ```doubao-tool 代码围栏输出，由外部 DSH 执行后把 [tool result] 发回给你。',
 ].join('\n')
 
-/** Wrap user image description in the prompt shape verified to trigger Seedream in CLI. */
-export function buildCliImagePrompt(rawPrompt: string): string {
+/** Supported explicit Seedream model versions accepted by upstream `image_gen` / `image_edit`. */
+export const SEEDREAM_MODEL_VERSIONS = [
+  'seedream_5.5',
+  'seedream_5.0_pro',
+  'seedream_5.0_flash',
+  'seedream_4.5',
+] as const
+export type SeedreamModelVersion = (typeof SEEDREAM_MODEL_VERSIONS)[number]
+
+const SEEDREAM_MODEL_VERSION_SET: ReadonlySet<string> = new Set(SEEDREAM_MODEL_VERSIONS)
+const MAX_CLI_REFERENCE_IMAGES = 10
+
+export interface CliImagePromptOptions {
+  /** Local file paths or http(s) URLs used as pixel-level reference images (max 10). */
+  referenceImages?: readonly string[]
+  /** Optional explicit Seedream model_version (`seedream_5.5`, `seedream_5.0_pro`, etc.). */
+  modelVersion?: string
+}
+
+/**
+ * Wrap user image description in the prompt shape verified to trigger Seedream
+ * in CLI. When `referenceImages` are supplied, guides CLI through the verified
+ * `FileBatchUpload` -> `image_edit` (`image_reference_url_list`) pipeline for
+ * true pixel-level reference-image generation / editing / multi-image fusion.
+ */
+export function buildCliImagePrompt(rawPrompt: string, options: CliImagePromptOptions = {}): string {
   const clean = rawPrompt.trim()
-  return `请使用豆包自带的图像生成能力（文生图 Seedream）画一张图：${clean}。` +
-    '注意：不要使用任何本地第三方脚本技能，直接生成图片并把图片链接发给我。'
+  const rawRefs = options.referenceImages ?? []
+  const refs: string[] = []
+  const seen = new Set<string>()
+  for (const item of rawRefs) {
+    if (refs.length >= MAX_CLI_REFERENCE_IMAGES) break
+    const trimmed = item.trim()
+    if (trimmed === '' || seen.has(trimmed)) continue
+    seen.add(trimmed)
+    refs.push(trimmed)
+  }
+  const versionRaw = options.modelVersion?.trim()
+  const version = versionRaw !== undefined && SEEDREAM_MODEL_VERSION_SET.has(versionRaw)
+    ? versionRaw
+    : undefined
+  const versionHint = version !== undefined
+    ? `请将 model_version 指定为 "${version}"。`
+    : ''
+
+  if (refs.length === 0) {
+    return `请使用豆包自带的图像生成能力（文生图 Seedream）画一张图：${clean}。` +
+      versionHint +
+      '注意：不要使用任何本地第三方脚本技能，直接生成图片并把图片链接发给我。'
+  }
+
+  const localPaths = refs.filter((r) => !/^https?:\/\//i.test(r))
+  const remoteUrls = refs.filter((r) => /^https?:\/\//i.test(r))
+  const lines: string[] = [
+    '请使用豆包自带的参考图生图/修图能力（Seedream image_edit）完成以下生图需求：',
+    clean || '基于参考图进行高清重绘与风格细节优化',
+    '',
+  ]
+  if (localPaths.length > 0) {
+    lines.push(`本地参考图绝对路径（共 ${localPaths.length} 张）：`)
+    localPaths.forEach((p, idx) => { lines.push(`${idx + 1}. ${p}`) })
+    lines.push('')
+  }
+  if (remoteUrls.length > 0) {
+    lines.push(`网络参考图 URL（共 ${remoteUrls.length} 张）：`)
+    remoteUrls.forEach((u, idx) => { lines.push(`${idx + 1}. ${u}`) })
+    lines.push('')
+  }
+  lines.push('操作要求：')
+  if (localPaths.length > 0) {
+    lines.push('1. 必须先调用 FileBatchUpload 工具上传上述全部本地参考图以获取图片 URL；')
+    lines.push(
+      remoteUrls.length > 0
+        ? '2. 再调用 image_edit 工具，将上传获得的 URL 与上述网络参考图 URL 一起填入 image_reference_url_list 完成图生图（不要退化为仅调用 image_gen 文生图）；'
+        : '2. 再调用 image_edit 工具，将上传获得的 URL 填入 image_reference_url_list 完成图生图（不要退化为仅调用 image_gen 文生图）；',
+    )
+  } else {
+    lines.push('1. 直接调用 image_edit 工具，将上述网络参考图 URL 填入 image_reference_url_list 完成图生图（不要退化为仅调用 image_gen 文生图）；')
+  }
+  if (versionHint !== '') {
+    lines.push(`${localPaths.length > 0 ? '3' : '2'}. ${versionHint}`)
+  }
+  lines.push('注意：局部修改/换风格时请保持原图比例（除非用户明确要求新比例）；不要使用任何本地第三方脚本技能，直接生成图片并把生成图链接发给我。')
+  return lines.join('\n')
 }
 
 /** Collect candidate image URLs from reply text and arbitrary event JSON fields. */
@@ -965,13 +1044,63 @@ function isImageBytes(buf: Buffer, contentType: string): boolean {
  * the RichMediaCard as `cgen_lwm3` (logo watermark template). Reading local
  * trajectory files is instant, read-only and costs zero inference quota.
  */
-export function collectSessionImageUris(sessionId: string): string[] {
-  if (!/^[A-Za-z0-9_-]{1,64}$/.test(sessionId)) return []
+function parseTrajectoryImageLinks(text: string): { generated: string[]; excludedRefs: Set<string> } {
+  const excludedRefs = new Set<string>()
+  const URL_RE = /https?:\/\/[^\s"'<>\\)\]）】]+/g
+
+  // Pass 1: identify uploaded reference image URLs from `FileBatchUpload` tool
+  // results and `image_edit` `image_reference_url_list` arguments so we never
+  // return the user's own reference image back as a generated output.
+  for (const line of text.split(/\r?\n/)) {
+    if (line === '') continue
+    if (/file\(s\)\s+uploaded\s+successfully|FileBatchUpload/i.test(line)) {
+      for (const m of line.match(URL_RE) ?? []) excludedRefs.add(m.replace(/[，。；、,;!.]+$/, ''))
+    }
+    for (const m of line.matchAll(/image_reference_url_list[\s\\"]*:\s*\[([^\]]*)\]/g)) {
+      const inner = m[1] ?? ''
+      for (const u of inner.match(URL_RE) ?? []) excludedRefs.add(u.replace(/[，。；、,;!.]+$/, ''))
+    }
+  }
+
+  const uriLinks: string[] = []
+  const richCardLinks: string[] = []
+  const otherShortLinks: string[] = []
+  const seen = new Set<string>()
+  const pushUnique = (list: string[], u: string): void => {
+    const clean = u.replace(/[，。；、,;!.]+$/, '')
+    if (excludedRefs.has(clean) || seen.has(clean) || list.length >= 16) return
+    seen.add(clean)
+    list.push(clean)
+  }
+
+  for (const m of text.matchAll(/<uri>\s*(https?:\/\/[^\s<]+?)\s*<\/uri>/g)) {
+    if (m[1]) pushUnique(uriLinks, m[1])
+  }
+  for (const m of text.matchAll(/<RichMediaCard>([\s\S]*?)<\/RichMediaCard>/gi)) {
+    const inner = m[1] ?? ''
+    for (const u of inner.match(/https?:\/\/aka\.doubaocdn\.com\/s\/[A-Za-z0-9]+/g) ?? []) {
+      pushUnique(richCardLinks, u)
+    }
+  }
+  if (uriLinks.length === 0 && richCardLinks.length === 0) {
+    for (const m of text.matchAll(/https?:\/\/aka\.doubaocdn\.com\/s\/[A-Za-z0-9]+/g)) {
+      pushUnique(otherShortLinks, m[0])
+    }
+  }
+
+  return {
+    generated: [...uriLinks, ...richCardLinks, ...otherShortLinks],
+    excludedRefs,
+  }
+}
+
+function collectSessionImageLinksDetail(sessionId: string): { generated: string[]; excludedRefs: Set<string> } {
+  if (!/^[A-Za-z0-9_-]{1,64}$/.test(sessionId)) return { generated: [], excludedRefs: new Set() }
   const base = process.env.DSH_DOUBAO_CLI_AGENT_MODE_DIR ??
     (process.env.LOCALAPPDATA
       ? join(process.env.LOCALAPPDATA, 'doubao_cli', 'agent_mode')
       : join(homedir(), '.local', 'share', 'doubao_cli', 'agent_mode'))
-  if (!existsSync(base)) return []
+  if (!existsSync(base)) return { generated: [], excludedRefs: new Set() }
 
   const sessionDirs: string[] = []
   const findSessionDirs = (dir: string, depth: number, budget: { n: number }): void => {
@@ -1003,28 +1132,31 @@ export function collectSessionImageUris(sessionId: string): string[] {
   }
   for (const sd of sessionDirs) findTrajectories(sd, 0)
 
-  const uriLinks: string[] = []
-  const otherShortLinks: string[] = []
+  const generated: string[] = []
   const seen = new Set<string>()
-  const pushUnique = (list: string[], u: string): void => {
-    if (!seen.has(u) && list.length < 16) { seen.add(u); list.push(u) }
-  }
+  const excludedRefs = new Set<string>()
   for (const file of files) {
     try {
-      // Read tail of trajectory if very large — image_gen results are near the end.
+      // Read tail of trajectory if very large — image_gen / image_edit results are near the end.
       const raw = readFileSync(file, 'utf8')
       const text = (raw.length > 4_000_000 ? raw.slice(-4_000_000) : raw).replace(/\\\//g, '/')
-      for (const m of text.matchAll(/<uri>\s*(https?:\/\/[^\s<]+?)\s*<\/uri>/g)) {
-        if (m[1]) pushUnique(uriLinks, m[1])
-      }
-      for (const m of text.matchAll(/https?:\/\/aka\.doubaocdn\.com\/s\/[A-Za-z0-9]+/g)) {
-        pushUnique(otherShortLinks, m[0])
+      const parsed = parseTrajectoryImageLinks(text)
+      for (const ex of parsed.excludedRefs) excludedRefs.add(ex)
+      for (const u of parsed.generated) {
+        if (!seen.has(u) && generated.length < 16) { seen.add(u); generated.push(u) }
       }
     } catch {
       // Skip unreadable file; other candidates still tried.
     }
   }
-  return [...uriLinks, ...otherShortLinks]
+  return {
+    generated: generated.filter((u) => !excludedRefs.has(u)),
+    excludedRefs,
+  }
+}
+
+export function collectSessionImageUris(sessionId: string): string[] {
+  return collectSessionImageLinksDetail(sessionId).generated
 }
 
 /** Strip RichMediaCard blocks, image Markdown links and bare URLs so caption stays clean. */
@@ -1091,8 +1223,9 @@ async function runCliImageTurn(
   options: ChatRequestOptions & { signal?: AbortSignal; callbacks?: StreamCallbacks },
 ): Promise<DoubaoChatResult> {
   const timeoutMs = CLI_IMAGE_TIMEOUT_MS
+  const refImages = options.referenceImages ?? []
   const result = await enqueueCliTurn(() => runCliStreamTurn({
-    prompt: buildCliImagePrompt(prompt),
+    prompt: buildCliImagePrompt(prompt, refImages.length > 0 ? { referenceImages: refImages } : {}),
     modelId: '9',
     permissionMode: 'always_allow',
     timeoutMs,
@@ -1106,20 +1239,38 @@ async function runCliImageTurn(
     ...urls.filter((u) => !/aka\.doubaocdn\.com\/s\//i.test(u)),
   ]
 
-  // Priority 1: local trajectory `<uri>` clean original links.
+  // Priority 1: local trajectory `<uri>` clean original links (excluding
+  // `FileBatchUpload` / `image_reference_url_list` input reference URLs).
   // Priority 2: stream-json text/event URLs (short links first).
-  const uriLinks = result.sessionId !== undefined ? collectSessionImageUris(result.sessionId) : []
+  const trajDetail = result.sessionId !== undefined
+    ? collectSessionImageLinksDetail(result.sessionId)
+    : { generated: [], excludedRefs: new Set<string>() }
+  const excludedUrls = new Set<string>(trajDetail.excludedRefs)
+  for (const ref of refImages) {
+    if (/^https?:\/\//i.test(ref)) excludedUrls.add(ref.trim())
+  }
+  const uriLinks = trajDetail.generated
   const streamUrls = extractCliImageUrls(result.text, result.events)
+    .filter((u) => !excludedUrls.has(u))
   const primary = shortLinksFirst([...new Set([...uriLinks, ...streamUrls])])
 
   const verifiedUrls: string[] = []
   const tried = new Set<string>()
   const hashes = new Set<string>()
+  // Pre-seed SHA-256 of local input reference images so the original reference
+  // file is never mistakenly returned as a newly generated image.
+  for (const ref of refImages) {
+    if (/^https?:\/\//i.test(ref)) continue
+    try {
+      const refBuf = readFileSync(ref)
+      if (refBuf.length > 0) hashes.add(createHash('sha256').update(refBuf).digest('hex'))
+    } catch { /* unreadable/missing ref path never blocks output verification */ }
+  }
 
   const downloadRound = async (candidates: readonly string[]): Promise<void> => {
     for (const url of candidates) {
       if (verifiedUrls.length >= 4 || tried.size >= 32) return
-      if (tried.has(url)) continue
+      if (excludedUrls.has(url) || tried.has(url)) continue
       tried.add(url)
       const buf = await verifyImageUrl(url, options.signal)
       if (buf === undefined) continue
@@ -1135,7 +1286,9 @@ async function runCliImageTurn(
   let exportResponses: string[] = []
   if (verifiedUrls.length === 0 && result.sessionId !== undefined) {
     exportResponses = await exportSessionResponses(result.sessionId, options.signal)
-    const exportUrls = shortLinksFirst(exportResponses.flatMap((t) => extractCliImageUrls(t, [])))
+    const exportUrls = shortLinksFirst(
+      exportResponses.flatMap((t) => extractCliImageUrls(t, [])).filter((u) => !excludedUrls.has(u)),
+    )
     await downloadRound(exportUrls)
   }
 

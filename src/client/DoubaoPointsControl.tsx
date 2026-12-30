@@ -531,8 +531,8 @@ const QUICK_SKILL_CARDS: readonly QuickSkillCardDef[] = [
     id: 'seedream',
     titleKey: 'mini.skillSeedream',
     descKey: 'mini.skillSeedreamDesc',
-    templateZh: '请使用豆包 Seedream 文生图能力生成一张高清图片：\n- 画面主体：\n- 风格与光影：\n- 画面比例：16:9',
-    templateEn: 'Generate a clean high-resolution image with Doubao Seedream:\n- Subject: \n- Style & lighting: \n- Aspect ratio: 16:9',
+    templateZh: '请使用豆包 Seedream 生图能力生成高清图片（支持直接粘贴/拖入最多 10 张参考图进行图生图或融合）：\n- 画面主体/修改说明：\n- 风格与光影：\n- 画面比例：16:9（图生图默认保持原图比例）',
+    templateEn: 'Generate a clean high-resolution image with Doubao Seedream (attach up to 10 reference images for image-to-image editing/fusion):\n- Subject / edit instructions: \n- Style & lighting: \n- Aspect ratio: 16:9 (keep original ratio for edits)',
     icon: <ImageGenIcon size={15} />,
   },
   {

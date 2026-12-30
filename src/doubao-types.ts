@@ -106,6 +106,12 @@ export interface ChatRequestOptions {
   workspace?: string
   /** True when this turn carries user image attachments staged for CLI `Read`. */
   hasImages?: boolean
+  /**
+   * Optional reference images (local file paths staged from attachments or
+   * remote http(s) URLs, up to 10) for Seedream reference-image generation
+   * (`FileBatchUpload` + `image_edit`).
+   */
+  referenceImages?: readonly string[]
 }
 
 export interface StreamCallbacks {

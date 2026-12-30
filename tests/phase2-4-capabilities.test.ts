@@ -321,6 +321,18 @@ describe('Phase 2: native DSH tool registration (`doubao-dsh-tools.ts`) & task t
     await giftTool.execute({ code: 'TEST-CODE-123', confirm: true })
     expect(prompts[1]).toContain('正式兑换礼品卡')
 
+    const imgTool = registered.get('doubao_generate_image')!
+    await imgTool.execute({
+      prompt: '将参考图转换为油画风格',
+      referenceImages: 'C:\\tmp\\ref1.png\nhttps://example.com/ref2.jpg',
+      modelVersion: 'seedream_5.5',
+    })
+    expect(prompts[2]).toContain('FileBatchUpload')
+    expect(prompts[2]).toContain('image_edit')
+    expect(prompts[2]).toContain('C:\\tmp\\ref1.png')
+    expect(prompts[2]).toContain('https://example.com/ref2.jpg')
+    expect(prompts[2]).toContain('seedream_5.5')
+
     controller.dispose()
     expect(registered.size).toBe(0)
   })

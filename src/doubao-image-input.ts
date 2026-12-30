@@ -28,6 +28,8 @@ import { cliWorkdir } from './doubao-cli-upstream.ts'
 
 /** Per-image decoded byte ceiling (matches adapter's maxRequestImageBytes budget). */
 export const MAX_IMAGE_INPUT_BYTES = 20 * 1024 * 1024
+/** Maximum reference images accepted by upstream Seedream `image_edit`. */
+export const MAX_REFERENCE_IMAGES = 10
 /** Rough base64 length guard before allocating a Buffer (~4/3 expansion + slack). */
 const MAX_BASE64_CHARS = Math.ceil(MAX_IMAGE_INPUT_BYTES / 3) * 4 + 4096
 /** Keep staged attachments long enough for 7-day session resume / fallback replays. */
@@ -197,6 +199,60 @@ export function stageImageInputs(content: unknown, dir: string = imageUploadDir(
   }
   sweepExpiredImages(dir, Date.now())
   return paths
+}
+
+/** Extract deduplicated remote http(s) image URLs from an OpenAI/Anthropic/pi-ai content field. */
+export function extractRemoteImageUrls(content: unknown): string[] {
+  if (!Array.isArray(content)) return []
+  const urls: string[] = []
+  const seen = new Set<string>()
+  const push = (candidate: unknown): void => {
+    if (typeof candidate !== 'string') return
+    const trimmed = candidate.trim()
+    if (!/^https?:\/\/\S+$/i.test(trimmed)) return
+    if (seen.has(trimmed)) return
+    seen.add(trimmed)
+    urls.push(trimmed)
+  }
+  for (const block of content) {
+    if (block === null || typeof block !== 'object') continue
+    const record = block as Record<string, unknown>
+    const type = typeof record['type'] === 'string' ? record['type'] : ''
+    if (type === 'image_url') {
+      const raw = record['image_url']
+      if (typeof raw === 'string') push(raw)
+      else if (raw !== null && typeof raw === 'object') push((raw as Record<string, unknown>)['url'])
+      else push(record['url'])
+      continue
+    }
+    if (type === 'image') {
+      push(record['url'])
+      const source = record['source']
+      if (source !== null && typeof source === 'object') {
+        push((source as Record<string, unknown>)['url'])
+      }
+    }
+  }
+  return urls
+}
+
+/**
+ * Collect reference images from one message `content` for Seedream `image_edit`:
+ * inline base64 images are staged to local files under `dir`, and remote
+ * `http(s)` image URLs are kept verbatim. Deduplicated and capped at 10.
+ */
+export function collectImageReferences(content: unknown, dir: string = imageUploadDir()): string[] {
+  const localPaths = stageImageInputs(content, dir)
+  const remoteUrls = extractRemoteImageUrls(content)
+  const combined: string[] = []
+  const seen = new Set<string>()
+  for (const item of [...localPaths, ...remoteUrls]) {
+    if (combined.length >= MAX_REFERENCE_IMAGES) break
+    if (seen.has(item)) continue
+    seen.add(item)
+    combined.push(item)
+  }
+  return combined
 }
 
 /** Instruction appended to a message that carries images so Doubao CLI reads them. */

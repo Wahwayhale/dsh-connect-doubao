@@ -2,7 +2,7 @@
   "name": "dsh-connect-doubao",
   "displayName": "DSH Connect Doubao",
   "description": "在 Windows x64 上将豆包官方 CLI 接入 DeepSeek Harness 0.3/0.4，支持多模型对话与入站读图、31 项上游技能与最多 10 个原生 DSH 工具、跨设备云端会话、守护服务运维、4-Tab 设置控制台、三层对话框小卡片、持久化积分账本与自动签到。",
-  "version": "2.0.0",
+  "version": "2.0.1",
   "license": "MIT",
   "keywords": [
     "dsh-plugin",

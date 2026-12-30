@@ -37,7 +37,7 @@ Starting with 1.0.0, the legacy `/chat/completion` Cookie transport, CDP page re
 ## 2. Features (2.0.0)
 
 ### What's new in 2.0.0
-- **Inbound multimodal image bridge**: all models except `image-gen` advertise `input: ['text', 'image']` via DSH `attachments`; `src/doubao-image-input.ts` stages decoded base64 images (SHA-256 deduplicated, 20 MB cap, 7-day TTL) into `cliWorkdir()/uploads` for the CLI's native `Read` tool, and ACP `session/request_permission` allows only read-only `Read` calls inside that workspace.
+- **Inbound multimodal image & reference-image bridge**: all models (including `image-gen`) advertise `input: ['text', 'image']` via DSH `attachments`; `src/doubao-image-input.ts` stages decoded base64 images (SHA-256 deduplicated, 20 MB cap, 7-day TTL) into `cliWorkdir()/uploads`. Chat models read them via CLI's `Read` tool (ACP allows only read-only `Read` inside that workspace), while `image-gen` routes up to 10 reference images through `FileBatchUpload` → `image_edit` for pixel-level image-to-image editing and fusion.
 - **31 official online skills & up to 10 native DSH tools**: 3 safe groups on by default (`creative`, `mediakit`, `office` -> `doubao_generate_image`, `doubao_generate_video`, `doubao_generate_music`, `doubao_visualize`, `doubao_mediakit`, `doubao_office_doc`) and 4 opt-in groups (`lark`, `browser`, `cron`, `giftcard` -> `doubao_lark_action`, `doubao_browser_agent`, `doubao_cron`, `doubao_redeem_gift_card` with mandatory two-step `confirm: true`), paired with `src/doubao-artifacts.ts`.
 - **4-Tab settings console & three-layer composer mini-cards**: Bento header + 4 tabs (Overview & Quota / Models & Rates / Capabilities & Preferences / Auth & Ops) with custom `settings.section.icon`; L1 points pill (hidden on non-Doubao models by default, optional mini icon), L1b model context-window/image badges, L2 3-Tab popover (Pin, in-card check-in, 2×3 Plan A template cards with deduplicated async-editor insertion, ACP commands, cloud session import), and L3 conditional context banner (`conversation.input.above`).
 - **Cloud sessions, daemon ops & DSH 0.4 hardening**: browse/export/rename/delete cross-device cloud sessions and approve/revise Plans or delete Goals; control CLI background service and run diagnostics; enforce `auth: 'required'` + `ctx.connection.admit` across routes (adding `/acp-pool`, `/skills`, `/tasks`, `/cloud-sessions`, `/system`); persist the points ledger for 7 days / 300 entries; handle check-in `710010702` (`client_required`) with `msToken` and `web_tab_id` query parameters.
@@ -56,8 +56,8 @@ Starting with 1.0.0, the legacy `/chat/completion` Cookie transport, CDP page re
 ### Honest output-speed stats (stream pacing)
 Doubao CLI delivers text in bursts rather than token-by-token decoding, which made DSH's native `sessionStats` TPS report absurd values (e.g. 347,000 tok/s for a 1ms burst). The plugin's SSE shim paces delta emission over a real wall-clock window (~45 tok/s target, capped at 8s for prose and 0.9s for tool-call turns; no fabricated `usage` or timestamps). Its own stats card shows measured **average TTFT and average turn duration**, and the API's `tps`/`avgTps` reports end-to-end throughput.
 
-### Seedream image generation
-Select `image-gen` to generate images via CLI with multi-source URL recovery (stream-json, local trajectory, `--export`) and local image saving, returned as Markdown images.
+### Seedream image & reference-image generation
+Select `image-gen` for text-to-image (`image_gen`) or attach up to 10 reference images (local attachments or `http(s)` URLs) for pixel-level image-to-image editing & multi-image fusion via `FileBatchUpload` → `image_edit`, with automatic filtering so uploaded reference URLs are never returned as outputs. The native `doubao_generate_image` tool also accepts `referenceImages` and `modelVersion`.
 
 ### Model rate tags
 - **Composer model-selector trigger**: compact numeric rate next to the model name (e.g. `0.01x`), with the full tag text in its hover tooltip.
@@ -156,7 +156,7 @@ node scripts/validate-submission.mjs
 node scripts/publish-checklist.mjs
 ```
 
-Baseline: **32 test files, 320 tests passing**, plus **318 zh/en locale keys**. See **[CHANGELOG.md](./CHANGELOG.md)** (Chinese release notes) and **[docs/CLI-UPSTREAM.md](./docs/CLI-UPSTREAM.md)** for detailed architecture notes.
+Baseline: **32 test files, 323 tests passing**, plus **318 zh/en locale keys**. See **[CHANGELOG.md](./CHANGELOG.md)** (Chinese release notes) and **[docs/CLI-UPSTREAM.md](./docs/CLI-UPSTREAM.md)** for detailed architecture notes.
 
 ---
 
