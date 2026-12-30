@@ -66,6 +66,16 @@ export interface DoubaoSettings {
    * stop it — see `registerAutoCheckin`.
    */
   autoCheckin: boolean
+  /** Show a compact Doubao quick-skill icon in the composer when another provider is selected (default false). */
+  showNonDoubaoTrigger?: boolean
+  /** Low-balance highlight threshold percentage (5..30, default 10). */
+  lowPointsThresholdPercent?: number
+  /** Enabled upstream official skill groups exposed as DSH tools / quick cards. */
+  enabledSkillGroups?: string[]
+  /** Extra local skill directories passed via `--skill-dir`. */
+  extraSkillDirs?: string[]
+  /** Default ACP execution mode (`default` isolated or `plan` plan-first). */
+  acpDefaultMode?: 'default' | 'plan'
 }
 
 /** The settings field holding the tool-emulation switch. */
@@ -76,6 +86,76 @@ export const PROFILE_DIR_FIELD = 'profileDir'
 
 /** The settings field holding the automatic daily sign-in switch. */
 export const AUTO_CHECKIN_FIELD = 'autoCheckin'
+
+/** Settings field: whether to show a tiny Doubao skill icon on non-Doubao models. */
+export const SHOW_NON_DOUBAO_TRIGGER_FIELD = 'showNonDoubaoTrigger'
+
+/** Settings field: low points balance alert threshold percentage (5..30). */
+export const LOW_POINTS_THRESHOLD_FIELD = 'lowPointsThresholdPercent'
+
+/** Settings field: enabled upstream skill group ids. */
+export const ENABLED_SKILL_GROUPS_FIELD = 'enabledSkillGroups'
+
+/** Settings field: extra local `--skill-dir` paths. */
+export const EXTRA_SKILL_DIRS_FIELD = 'extraSkillDirs'
+
+/** Settings field: default ACP execution mode. */
+export const ACP_DEFAULT_MODE_FIELD = 'acpDefaultMode'
+
+/** All valid upstream official skill group ids. */
+export const ALL_SKILL_GROUPS = [
+  'creative',
+  'mediakit',
+  'office',
+  'lark',
+  'browser',
+  'cron',
+  'giftcard',
+] as const
+
+export type DoubaoSkillGroupId = (typeof ALL_SKILL_GROUPS)[number]
+
+/** Safe skill groups enabled by default (opt-in required for Lark/browser/cron/giftcard). */
+export const DEFAULT_ENABLED_SKILL_GROUPS: readonly DoubaoSkillGroupId[] = [
+  'creative',
+  'mediakit',
+  'office',
+]
+
+export const DEFAULT_LOW_POINTS_THRESHOLD = 10
+
+/** Read the non-Doubao mini skill trigger preference; default false (hidden). */
+export function showNonDoubaoTriggerOf(config: unknown): boolean {
+  return (config as { showNonDoubaoTrigger?: unknown } | undefined)?.showNonDoubaoTrigger === true
+}
+
+/** Read the low-balance highlight percentage threshold; default 10 (clamped 5..30). */
+export function lowPointsThresholdOf(config: unknown): number {
+  const raw = (config as { lowPointsThresholdPercent?: unknown } | undefined)?.lowPointsThresholdPercent
+  if (typeof raw !== 'number' || !Number.isFinite(raw)) return DEFAULT_LOW_POINTS_THRESHOLD
+  return Math.min(30, Math.max(5, Math.round(raw)))
+}
+
+/** Read enabled upstream skill groups; defaults to safe creative/mediakit/office groups. */
+export function enabledSkillGroupsOf(config: unknown): DoubaoSkillGroupId[] {
+  const raw = (config as { enabledSkillGroups?: unknown } | undefined)?.enabledSkillGroups
+  if (!Array.isArray(raw)) return [...DEFAULT_ENABLED_SKILL_GROUPS]
+  const allowed = new Set<string>(ALL_SKILL_GROUPS)
+  return [...new Set(raw.filter((x): x is DoubaoSkillGroupId => typeof x === 'string' && allowed.has(x)))]
+}
+
+/** Read configured extra `--skill-dir` paths; default empty. */
+export function extraSkillDirsOf(config: unknown): string[] {
+  const raw = (config as { extraSkillDirs?: unknown } | undefined)?.extraSkillDirs
+  if (!Array.isArray(raw)) return []
+  return [...new Set(raw.filter((x): x is string => typeof x === 'string' && x.trim() !== '').map((x) => x.trim()))]
+}
+
+/** Read default ACP execution mode; default `'default'`. */
+export function acpDefaultModeOf(config: unknown): 'default' | 'plan' {
+  const raw = (config as { acpDefaultMode?: unknown } | undefined)?.acpDefaultMode
+  return raw === 'plan' ? 'plan' : 'default'
+}
 
 /** Read the automatic sign-in switch out of a config snapshot; default false. */
 export function autoCheckinOf(config: unknown): boolean {

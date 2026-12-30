@@ -25,9 +25,31 @@ import { doubaoCatalogEntries, type DoubaoModelInfo } from './doubao-catalog.ts'
 import { DOUBAO_CHECKIN_PATH, doubaoCheckinView, doubaoSignin, invalidateCheckinCache, type DoubaoCheckinView } from './doubao-checkin.ts'
 export { DOUBAO_CHECKIN_PATH } from './doubao-checkin.ts'
 import { invalidateBrowserFingerprint, invalidateRenewals } from './doubao-account-http.ts'
-import { cancelCliLogin, cliLoginSnapshot, startCliLogin } from './doubao-cli-upstream.ts'
+import { acpPoolStatus, cancelCliLogin, cliLoginSnapshot, resetCliAcpPool, startCliLogin } from './doubao-cli-upstream.ts'
+import { ALL_SKILL_GROUPS } from './doubao-config.ts'
+import type { AcpPoolStatusView } from './doubao-acp-pool.ts'
 import type { DoubaoCatalogEntry } from './doubao-catalog.ts'
 import type { DoubaoStatsView } from './doubao-stats.ts'
+import { invalidateCliSkillsCache, listCliSkills, type DoubaoSkillsView } from './doubao-skills.ts'
+import { getDoubaoTaskTracker, type DoubaoTaskTracker } from './doubao-tasks.ts'
+import {
+  approvePendingPlan,
+  deleteActiveGoal,
+  deleteCloudSession,
+  exportCloudSession,
+  listCloudSessions,
+  renameCloudSession,
+  revisePendingPlan,
+  type CloudSessionExportView,
+  type CloudSessionsListView,
+} from './doubao-cloud-sessions.ts'
+import {
+  getCliServiceStatus,
+  runCliHealthDiagnostic,
+  runCliServiceAction,
+  type CliDiagnosticReportView,
+  type CliServiceStatusView,
+} from './doubao-service.ts'
 
 /** Route path, relative to the plugin mount point. */
 export const DOUBAO_QUOTA_PATH = '/plugins/dsh-connect-doubao/quota'
@@ -40,6 +62,21 @@ export const DOUBAO_STATS_PATH = '/plugins/dsh-connect-doubao/stats'
 
 /** Route serving CLI login status and starting/cancelling QR login. */
 export const DOUBAO_CLI_PATH = '/plugins/dsh-connect-doubao/cli'
+
+/** Route serving live ACP warm session pool status and reset action. */
+export const DOUBAO_ACP_POOL_PATH = '/plugins/dsh-connect-doubao/acp-pool'
+
+/** Route serving discovered official + local CLI skills. */
+export const DOUBAO_SKILLS_PATH = '/plugins/dsh-connect-doubao/skills'
+
+/** Route serving running upstream tasks, Plan approvals, and Goal status. */
+export const DOUBAO_TASKS_PATH = '/plugins/dsh-connect-doubao/tasks'
+
+/** Route serving cross-device Doubao cloud sessions (list/export/rename/delete). */
+export const DOUBAO_CLOUD_SESSIONS_PATH = '/plugins/dsh-connect-doubao/cloud-sessions'
+
+/** Route serving official CLI background service control & health diagnostics. */
+export const DOUBAO_SYSTEM_PATH = '/plugins/dsh-connect-doubao/system'
 
 /** Hostnames an inbound browser request may come from. */
 const LOOPBACK_HOSTS = new Set(['127.0.0.1', 'localhost', '[::1]'])
@@ -86,13 +123,45 @@ function loopbackHostHeader(req: IncomingMessage): boolean {
   }
 }
 
+/** Optional host connection admission gate (DSH 0.3/0.4 soft-probed via ctx.get). */
+export interface HostConnectionLike {
+  admit?(req: IncomingMessage): unknown
+}
+
+export interface RouteContextLike {
+  webServer: WebServerLike
+  get?(name: string): unknown
+  connection?: HostConnectionLike
+}
+
+function resolveConnectionGate(ctx: RouteContextLike): HostConnectionLike | undefined {
+  if (ctx.connection !== undefined && typeof ctx.connection.admit === 'function') return ctx.connection
+  if (typeof ctx.get === 'function') {
+    try {
+      const conn = ctx.get('connection') as HostConnectionLike | undefined
+      if (conn !== undefined && typeof conn.admit === 'function') return conn
+    } catch {
+      /* Service absent on this host line. */
+    }
+  }
+  return undefined
+}
+
 /**
- * One gate for all four routes.
+ * One gate for all plugin HTTP routes.
  *
- * Order matters: cheap header checks first, so a rejected request never reaches
- * the filesystem or the credential store.
+ * Defense-in-depth across DSH 0.3 & 0.4:
+ *  1. Loopback Host, sec-fetch-site, loopback Origin and non-simple write header.
+ *  2. DSH 0.4 routes also declare `auth: 'required'` (enforced by webServer before
+ *     the handler runs, passing `peer`).
+ *  3. If the host exposes `ctx.connection.admit` and `peer` was not already passed,
+ *     verify admission explicitly before touching any local state.
  */
-function guard(req: IncomingMessage, res: ServerResponse, options: { write?: boolean } = {}): boolean {
+function guard(
+  req: IncomingMessage,
+  res: ServerResponse,
+  options: { write?: boolean; ctx?: RouteContextLike; peer?: unknown } = {},
+): boolean {
   if (!loopbackHostHeader(req)) {
     json(res, 403, { error: 'host-not-loopback' })
     return false
@@ -110,6 +179,27 @@ function guard(req: IncomingMessage, res: ServerResponse, options: { write?: boo
   if (options.write === true && req.headers[WRITE_HEADER] === undefined) {
     json(res, 403, { error: 'missing-write-header' })
     return false
+  }
+  if (options.peer === undefined && options.ctx !== undefined) {
+    const conn = resolveConnectionGate(options.ctx)
+    if (conn?.admit !== undefined) {
+      try {
+        const decision = conn.admit(req) as { kind?: unknown; allowed?: unknown; ok?: unknown; status?: unknown } | boolean | null | undefined
+        const denied = decision === false
+          || decision === null
+          || (typeof decision === 'object' && (decision.kind === 'deny' || decision.allowed === false || decision.ok === false))
+        if (denied) {
+          const status = typeof decision === 'object' && decision !== null && typeof decision.status === 'number'
+            ? decision.status
+            : 403
+          json(res, status, { error: 'host-admission-denied' })
+          return false
+        }
+      } catch {
+        json(res, 403, { error: 'host-admission-denied' })
+        return false
+      }
+    }
   }
   return true
 }
@@ -154,6 +244,14 @@ export interface QuotaWindowView {
   totalAmount: number | null
 }
 
+export interface QuotaBalanceUsageView {
+  category?: number
+  title: string
+  usedAmount?: number
+  totalAmount?: number
+  usedPercent?: number
+}
+
 export interface DoubaoQuotaView {
   ok: boolean
   profile: string
@@ -185,6 +283,8 @@ export interface DoubaoQuotaView {
   available: number | null
   /** Official `quota_remaining_amount` remaining points when reported, else `available`. */
   remainingPoints: number | null
+  /** Official category breakdown (`quota_blance_usage`: package / bonus etc.), when reported. */
+  balanceUsage?: QuotaBalanceUsageView[]
   fetchedAt: number
   error: string | null
   errorKind?: 'request_rejected' | 'risk_challenge'
@@ -264,6 +364,9 @@ export async function doubaoQuotaView(options: { force?: boolean } = {}): Promis
     },
     available: remainingTotal(quota),
     remainingPoints: quota.remainingPoints ?? remainingTotal(quota),
+    ...(quota.balanceUsage !== undefined && quota.balanceUsage.length > 0
+      ? { balanceUsage: quota.balanceUsage }
+      : {}),
     fetchedAt: quota.fetchedAt,
     error: quota.error ?? null,
     ...(quota.errorKind === undefined ? {} : { errorKind: quota.errorKind }),
@@ -275,7 +378,8 @@ export interface WebServerLike {
   register(route: {
     kind: 'exact'
     path: string
-    handler: (req: IncomingMessage, res: ServerResponse) => void | Promise<void>
+    auth?: 'required' | 'anonymous' | 'deny'
+    handler: (req: IncomingMessage, res: ServerResponse, peer?: unknown) => void | Promise<void>
   }): () => void
 }
 
@@ -309,7 +413,34 @@ export interface SettingsLike {
  * with the client-cookie path, and a field with no writer only invites a
  * half-applied change: it would land on disk but reach nothing until a restart.
  */
-const WRITABLE_FIELDS = new Set(['enabledModelIds', 'toolEmulation', 'autoCheckin'])
+const VALID_SKILL_GROUP_SET = new Set<string>(ALL_SKILL_GROUPS)
+
+const WRITABLE_FIELDS = new Set([
+  'enabledModelIds',
+  'toolEmulation',
+  'autoCheckin',
+  'showNonDoubaoTrigger',
+  'lowPointsThresholdPercent',
+  'enabledSkillGroups',
+  'extraSkillDirs',
+  'acpDefaultMode',
+])
+
+function isValidFieldValue(field: string, value: unknown): boolean {
+  if (field === 'enabledModelIds' || field === 'extraSkillDirs') {
+    return Array.isArray(value) && value.every(entry => typeof entry === 'string')
+  }
+  if (field === 'enabledSkillGroups') {
+    return Array.isArray(value) && value.every(entry => typeof entry === 'string' && VALID_SKILL_GROUP_SET.has(entry))
+  }
+  if (field === 'lowPointsThresholdPercent') {
+    return typeof value === 'number' && Number.isFinite(value) && value >= 5 && value <= 30
+  }
+  if (field === 'acpDefaultMode') {
+    return value === 'default' || value === 'plan'
+  }
+  return typeof value === 'boolean'
+}
 
 /** Read and parse a JSON request body, bounded. */
 async function readJsonBody(req: IncomingMessage): Promise<unknown> {
@@ -341,7 +472,7 @@ async function readJsonBody(req: IncomingMessage): Promise<unknown> {
  * only, a closed allow-list of two switches, no credential in the response.
  */
 export function registerDoubaoSaveRoute(
-  ctx: { webServer: WebServerLike },
+  ctx: RouteContextLike,
   deps: {
     /** Where the plugin keeps its own settings file. */
     write: (field: string, value: unknown) => void
@@ -359,12 +490,13 @@ export function registerDoubaoSaveRoute(
   return ctx.webServer.register({
     kind: 'exact',
     path: DOUBAO_SAVE_PATH,
-    handler: async (req, res) => {
+    auth: 'required',
+    handler: async (req, res, peer) => {
       if (req.method !== 'POST' && req.method !== 'GET') {
         json(res, 405, { error: 'method not allowed' })
         return
       }
-      if (!guard(req, res, { write: req.method === 'POST' })) return
+      if (!guard(req, res, { write: req.method === 'POST', ctx, peer })) return
       // GET is the READ half, and it exists because the injected settings scope
       // cannot see this plugin's file: the card would otherwise render defaults
       // no matter what was saved.
@@ -386,10 +518,7 @@ export function registerDoubaoSaveRoute(
         // Shape-check before touching the file: a wrong type would be written
         // verbatim and then rejected by the schema on the next host start.
         const value = body?.value
-        const valid = field === 'enabledModelIds'
-          ? Array.isArray(value) && value.every(entry => typeof entry === 'string')
-          : typeof value === 'boolean'
-        if (!valid) {
+        if (!isValidFieldValue(field, value)) {
           json(res, 400, { error: `invalid value for ${field}` })
           return
         }
@@ -416,7 +545,7 @@ export const DOUBAO_POINTS_USAGE_PATH = '/plugins/dsh-connect-doubao/points-usag
 
 /** Register the read-only points-usage ledger route (GET view, POST `{action:'reset'}` clears). */
 export function registerDoubaoPointsUsageRoute(
-  ctx: { webServer: WebServerLike },
+  ctx: RouteContextLike,
   deps: {
     read: () => import('./doubao-points-ledger.ts').PointsUsageView
     reset: () => void
@@ -425,12 +554,13 @@ export function registerDoubaoPointsUsageRoute(
   return ctx.webServer.register({
     kind: 'exact',
     path: DOUBAO_POINTS_USAGE_PATH,
-    handler: async (req, res) => {
+    auth: 'required',
+    handler: async (req, res, peer) => {
       if (req.method !== 'GET' && req.method !== 'POST') {
         json(res, 405, { error: 'method not allowed' })
         return
       }
-      if (!guard(req, res, { write: req.method === 'POST' })) return
+      if (!guard(req, res, { write: req.method === 'POST', ctx, peer })) return
       if (req.method === 'GET') {
         try {
           json(res, 200, deps.read())
@@ -458,18 +588,19 @@ export function registerDoubaoPointsUsageRoute(
 
 /** Register the quota route. Returns a disposer. */
 export function registerDoubaoQuotaRoute(
-  ctx: { webServer: WebServerLike },
+  ctx: RouteContextLike,
   deps: { onRefresh?: () => void } = {},
 ): () => void {
   return ctx.webServer.register({
     kind: 'exact',
     path: DOUBAO_QUOTA_PATH,
-    handler: async (req, res) => {
+    auth: 'required',
+    handler: async (req, res, peer) => {
       if (req.method !== 'GET' && req.method !== 'POST') {
         json(res, 405, { error: 'method not allowed' })
         return
       }
-      if (!guard(req, res, { write: req.method === 'POST' })) return
+      if (!guard(req, res, { write: req.method === 'POST', ctx, peer })) return
       // A POST is an explicit user-driven refresh; a GET reads the 5-minute cache.
       const force = req.method === 'POST'
       if (force) deps.onRefresh?.()
@@ -498,7 +629,7 @@ export interface DoubaoCatalogView {
  * GET serves the host snapshot. POST explicitly requests a refreshed catalog.
  */
 export function registerDoubaoCatalogRoute(
-  ctx: { webServer: WebServerLike },
+  ctx: RouteContextLike,
   deps: {
     modelsProvider?: () => readonly DoubaoModelInfo[]
     refreshModels?: () => Promise<void> | void
@@ -508,12 +639,13 @@ export function registerDoubaoCatalogRoute(
   return ctx.webServer.register({
     kind: 'exact',
     path: DOUBAO_CATALOG_PATH,
-    handler: async (req, res) => {
+    auth: 'required',
+    handler: async (req, res, peer) => {
       if (req.method !== 'GET' && req.method !== 'POST') {
         json(res, 405, { error: 'method not allowed' })
         return
       }
-      if (!guard(req, res, { write: req.method === 'POST' })) return
+      if (!guard(req, res, { write: req.method === 'POST', ctx, peer })) return
       // Preserve pending reads and the last good snapshot during manual refresh.
       if (req.method === 'POST') {
         await deps.refreshModels?.()
@@ -607,18 +739,19 @@ function authView(): DoubaoAuthView {
  * failure has exactly one place to be reported.
  */
 export function registerDoubaoAuthRoute(
-  ctx: { webServer: WebServerLike },
+  ctx: RouteContextLike,
   deps: { onSignedIn?: () => void } = {},
 ): () => void {
   return ctx.webServer.register({
     kind: 'exact',
     path: DOUBAO_AUTH_PATH,
-    handler: async (req, res) => {
+    auth: 'required',
+    handler: async (req, res, peer) => {
       if (req.method !== 'GET' && req.method !== 'POST') {
         json(res, 405, { error: 'method not allowed' })
         return
       }
-      if (!guard(req, res, { write: req.method === 'POST' })) return
+      if (!guard(req, res, { write: req.method === 'POST', ctx, peer })) return
 
       if (req.method === 'GET') {
         try {
@@ -691,7 +824,7 @@ export function registerDoubaoAuthRoute(
  * reported). POST `{"action":"reset"}` clears accumulated counters.
  */
 export function registerDoubaoStatsRoute(
-  ctx: { webServer: WebServerLike },
+  ctx: RouteContextLike,
   deps: {
     read: () => DoubaoStatsView
     reset?: () => void
@@ -700,12 +833,13 @@ export function registerDoubaoStatsRoute(
   return ctx.webServer.register({
     kind: 'exact',
     path: DOUBAO_STATS_PATH,
-    handler: async (req, res) => {
+    auth: 'required',
+    handler: async (req, res, peer) => {
       if (req.method !== 'GET' && req.method !== 'POST') {
         json(res, 405, { error: 'method not allowed' })
         return
       }
-      if (!guard(req, res, { write: req.method === 'POST' })) return
+      if (!guard(req, res, { write: req.method === 'POST', ctx, peer })) return
 
       if (req.method === 'GET') {
         try {
@@ -749,7 +883,7 @@ export function registerDoubaoStatsRoute(
  * disable the button to stay safe.
  */
 export function registerDoubaoCheckinRoute(
-  ctx: { webServer: WebServerLike },
+  ctx: RouteContextLike,
   deps: {
     autoStatus?: () => import('./doubao-checkin.ts').DoubaoAutoCheckinStatus
     onManualSigned?: (outcome: 'signed' | 'already') => void
@@ -761,16 +895,27 @@ export function registerDoubaoCheckinRoute(
   return ctx.webServer.register({
     kind: 'exact',
     path: DOUBAO_CHECKIN_PATH,
-    handler: async (req, res) => {
+    auth: 'required',
+    handler: async (req, res, peer) => {
       if (req.method !== 'GET' && req.method !== 'POST') {
         json(res, 405, { error: 'method not allowed' })
         return
       }
-      if (!guard(req, res, { write: req.method === 'POST' })) return
+      if (!guard(req, res, { write: req.method === 'POST', ctx, peer })) return
 
       if (req.method === 'GET') {
         try {
-          json(res, 200, withAuto(await doubaoCheckinView()))
+          let force = false
+          if (typeof req.url === 'string' && req.url !== '') {
+            try {
+              force = new URL(req.url, 'http://127.0.0.1').searchParams.get('force') === '1'
+            } catch {
+              force = false
+            }
+          }
+          const view = await doubaoCheckinView(force ? { force: true } : {})
+          if (view.ok && view.state === 'signed') deps.onManualSigned?.('already')
+          json(res, 200, withAuto(view))
         } catch (error: unknown) {
           json(res, 500, { ok: false, error: safeMessage(error) })
         }
@@ -826,19 +971,20 @@ export function registerDoubaoCheckinRoute(
  *   - `{"action":"refresh"}` forces an online `auth status --verify` re-read.
  */
 export function registerDoubaoCliRoute(
-  ctx: { webServer: WebServerLike },
+  ctx: RouteContextLike,
   deps: { onSignedIn?: () => void } = {},
 ): () => void {
   let wasPending = false
   return ctx.webServer.register({
     kind: 'exact',
     path: DOUBAO_CLI_PATH,
-    handler: async (req, res) => {
+    auth: 'required',
+    handler: async (req, res, peer) => {
       if (req.method !== 'GET' && req.method !== 'POST') {
         json(res, 405, { error: 'method not allowed' })
         return
       }
-      if (!guard(req, res, { write: req.method === 'POST' })) return
+      if (!guard(req, res, { write: req.method === 'POST', ctx, peer })) return
 
       try {
         if (req.method === 'GET') {
@@ -874,6 +1020,350 @@ export function registerDoubaoCliRoute(
           return
         }
         json(res, 400, { error: 'action must be "login", "relogin", "cancel-login" or "refresh"' })
+      } catch (error: unknown) {
+        json(res, 500, { ok: false, error: safeMessage(error) })
+      }
+    },
+  })
+}
+
+/**
+ * Register the live ACP warm pool status & reset route.
+ *
+ * GET returns active warm ACP session counts & metadata (secret-free).
+ * POST `{"action":"reset","force"?:boolean}` releases idle (or all) warm sessions.
+ */
+export function registerDoubaoAcpPoolRoute(
+  ctx: RouteContextLike,
+  deps: {
+    read?: () => AcpPoolStatusView
+    reset?: (forceAll: boolean) => AcpPoolStatusView
+  } = {},
+): () => void {
+  const readPool = deps.read ?? acpPoolStatus
+  const resetPool = deps.reset ?? resetCliAcpPool
+  return ctx.webServer.register({
+    kind: 'exact',
+    path: DOUBAO_ACP_POOL_PATH,
+    auth: 'required',
+    handler: async (req, res, peer) => {
+      if (req.method !== 'GET' && req.method !== 'POST') {
+        json(res, 405, { error: 'method not allowed' })
+        return
+      }
+      if (!guard(req, res, { write: req.method === 'POST', ctx, peer })) return
+      if (req.method === 'GET') {
+        try {
+          json(res, 200, readPool())
+        } catch (error: unknown) {
+          json(res, 500, { ok: false, error: safeMessage(error) })
+        }
+        return
+      }
+      let body: unknown
+      try {
+        body = await readJsonBody(req)
+      } catch (error: unknown) {
+        json(res, 400, { error: safeMessage(error) })
+        return
+      }
+      const payload = (body ?? {}) as { action?: unknown; force?: unknown }
+      if (payload.action !== 'reset') {
+        json(res, 400, { error: 'action must be "reset"' })
+        return
+      }
+      try {
+        json(res, 200, resetPool(payload.force === true))
+      } catch (error: unknown) {
+        json(res, 500, { ok: false, error: safeMessage(error) })
+      }
+    },
+  })
+}
+
+/**
+ * Register the live official & local skills discovery route (`/skills`).
+ *
+ * GET reads cached skills (pass `?force=1` to bypass the 5-minute TTL).
+ * POST `{"action":"refresh"}` invalidates and refreshes the CLI skill catalog.
+ */
+export function registerDoubaoSkillsRoute(
+  ctx: RouteContextLike,
+  deps: {
+    extraSkillDirs?: () => readonly string[]
+    list?: (options: { extraSkillDirs?: readonly string[]; force?: boolean }) => Promise<DoubaoSkillsView>
+  } = {},
+): () => void {
+  const listFn = deps.list ?? listCliSkills
+  return ctx.webServer.register({
+    kind: 'exact',
+    path: DOUBAO_SKILLS_PATH,
+    auth: 'required',
+    handler: async (req, res, peer) => {
+      if (req.method !== 'GET' && req.method !== 'POST') {
+        json(res, 405, { error: 'method not allowed' })
+        return
+      }
+      if (!guard(req, res, { write: req.method === 'POST', ctx, peer })) return
+      const dirs = deps.extraSkillDirs?.() ?? []
+      try {
+        if (req.method === 'GET') {
+          let force = false
+          if (typeof req.url === 'string' && req.url !== '') {
+            try {
+              force = new URL(req.url, 'http://127.0.0.1').searchParams.get('force') === '1'
+            } catch {
+              force = false
+            }
+          }
+          json(res, 200, await listFn({ extraSkillDirs: dirs, force }))
+          return
+        }
+        let body: unknown
+        try {
+          body = await readJsonBody(req)
+        } catch (error: unknown) {
+          json(res, 400, { error: safeMessage(error) })
+          return
+        }
+        const action = (body as { action?: unknown } | undefined)?.action
+        if (action !== 'refresh') {
+          json(res, 400, { error: 'action must be "refresh"' })
+          return
+        }
+        invalidateCliSkillsCache()
+        json(res, 200, await listFn({ extraSkillDirs: dirs, force: true }))
+      } catch (error: unknown) {
+        json(res, 500, { ok: false, error: safeMessage(error) })
+      }
+    },
+  })
+}
+
+/**
+ * Register the running upstream tasks, Plan approval, and active Goal route (`/tasks`).
+ *
+ * GET returns the current snapshot for the L3 conditional context banner.
+ * POST supports:
+ *   - `{"action":"cancel","id":"..."}`
+ *   - `{"action":"approve-plan","sessionId":"..."}`
+ *   - `{"action":"revise-plan","sessionId":"...","feedback":"..."}`
+ *   - `{"action":"dismiss-plan"}`
+ *   - `{"action":"delete-goal","sessionId":"..."}`
+ */
+export function registerDoubaoTasksRoute(
+  ctx: RouteContextLike,
+  deps: {
+    tracker?: DoubaoTaskTracker
+    approvePlan?: (sessionId: string) => Promise<{ ok: boolean; text: string; error: string | null }>
+    revisePlan?: (sessionId: string, feedback: string) => Promise<{ ok: boolean; text: string; error: string | null }>
+    deleteGoal?: (sessionId: string) => Promise<{ ok: boolean; error: string | null }>
+  } = {},
+): () => void {
+  const tracker = deps.tracker ?? getDoubaoTaskTracker()
+  const approve = deps.approvePlan ?? approvePendingPlan
+  const revise = deps.revisePlan ?? revisePendingPlan
+  const delGoal = deps.deleteGoal ?? deleteActiveGoal
+  return ctx.webServer.register({
+    kind: 'exact',
+    path: DOUBAO_TASKS_PATH,
+    auth: 'required',
+    handler: async (req, res, peer) => {
+      if (req.method !== 'GET' && req.method !== 'POST') {
+        json(res, 405, { error: 'method not allowed' })
+        return
+      }
+      if (!guard(req, res, { write: req.method === 'POST', ctx, peer })) return
+      if (req.method === 'GET') {
+        json(res, 200, tracker.snapshot())
+        return
+      }
+      let body: unknown
+      try {
+        body = await readJsonBody(req)
+      } catch (error: unknown) {
+        json(res, 400, { error: safeMessage(error) })
+        return
+      }
+      const payload = (body ?? {}) as { action?: unknown; id?: unknown; sessionId?: unknown; feedback?: unknown }
+      try {
+        if (payload.action === 'cancel') {
+          if (typeof payload.id !== 'string' || payload.id.trim() === '') {
+            json(res, 400, { error: 'id must be a non-empty string' })
+            return
+          }
+          const cancelled = tracker.cancel(payload.id.trim())
+          json(res, 200, { ok: true, cancelled, snapshot: tracker.snapshot() })
+          return
+        }
+        if (payload.action === 'dismiss-plan') {
+          tracker.setPendingPlan(null)
+          json(res, 200, { ok: true, snapshot: tracker.snapshot() })
+          return
+        }
+        if (payload.action === 'approve-plan') {
+          const sid = typeof payload.sessionId === 'string' ? payload.sessionId : (tracker.snapshot().pendingPlan?.sessionId ?? '')
+          const result = await approve(sid)
+          json(res, 200, { ...result, snapshot: tracker.snapshot() })
+          return
+        }
+        if (payload.action === 'revise-plan') {
+          const sid = typeof payload.sessionId === 'string' ? payload.sessionId : (tracker.snapshot().pendingPlan?.sessionId ?? '')
+          const fb = typeof payload.feedback === 'string' ? payload.feedback : ''
+          const result = await revise(sid, fb)
+          json(res, 200, { ...result, snapshot: tracker.snapshot() })
+          return
+        }
+        if (payload.action === 'delete-goal') {
+          const sid = typeof payload.sessionId === 'string' ? payload.sessionId : (tracker.snapshot().activeGoal?.sessionId ?? '')
+          const result = await delGoal(sid)
+          json(res, 200, { ...result, snapshot: tracker.snapshot() })
+          return
+        }
+        json(res, 400, { error: 'unsupported tasks action' })
+      } catch (error: unknown) {
+        json(res, 500, { ok: false, error: safeMessage(error) })
+      }
+    },
+  })
+}
+
+/**
+ * Register the cross-device Doubao cloud sessions management route (`/cloud-sessions`).
+ *
+ * GET lists sessions (`?limit=20&cursor=...&all=1`).
+ * POST supports `export`, `rename`, and `delete`.
+ */
+export function registerDoubaoCloudSessionsRoute(
+  ctx: RouteContextLike,
+  deps: {
+    list?: (options: { limit?: number; cursor?: string; all?: boolean }) => Promise<CloudSessionsListView>
+    exportSession?: (sessionId: string) => Promise<CloudSessionExportView>
+    rename?: (sessionId: string, title: string) => Promise<{ ok: boolean; error: string | null }>
+    remove?: (sessionId: string) => Promise<{ ok: boolean; error: string | null }>
+  } = {},
+): () => void {
+  const listFn = deps.list ?? listCloudSessions
+  const exportFn = deps.exportSession ?? exportCloudSession
+  const renameFn = deps.rename ?? renameCloudSession
+  const removeFn = deps.remove ?? deleteCloudSession
+  return ctx.webServer.register({
+    kind: 'exact',
+    path: DOUBAO_CLOUD_SESSIONS_PATH,
+    auth: 'required',
+    handler: async (req, res, peer) => {
+      if (req.method !== 'GET' && req.method !== 'POST') {
+        json(res, 405, { error: 'method not allowed' })
+        return
+      }
+      if (!guard(req, res, { write: req.method === 'POST', ctx, peer })) return
+      try {
+        if (req.method === 'GET') {
+          let limit = 20
+          let cursor: string | undefined
+          let all = false
+          if (typeof req.url === 'string' && req.url !== '') {
+            try {
+              const sp = new URL(req.url, 'http://127.0.0.1').searchParams
+              const rawLimit = Number(sp.get('limit'))
+              if (Number.isFinite(rawLimit) && rawLimit > 0) limit = Math.min(100, Math.round(rawLimit))
+              const rawCursor = sp.get('cursor')
+              if (rawCursor !== null && rawCursor.trim() !== '') cursor = rawCursor.trim()
+              all = sp.get('all') === '1'
+            } catch {
+              /* ignore malformed query string */
+            }
+          }
+          json(res, 200, await listFn({ limit, ...(cursor !== undefined ? { cursor } : {}), all }))
+          return
+        }
+        let body: unknown
+        try {
+          body = await readJsonBody(req)
+        } catch (error: unknown) {
+          json(res, 400, { error: safeMessage(error) })
+          return
+        }
+        const payload = (body ?? {}) as { action?: unknown; sessionId?: unknown; title?: unknown }
+        const sessionId = typeof payload.sessionId === 'string' ? payload.sessionId.trim() : ''
+        if (payload.action === 'export') {
+          json(res, 200, await exportFn(sessionId))
+          return
+        }
+        if (payload.action === 'rename') {
+          const title = typeof payload.title === 'string' ? payload.title : ''
+          json(res, 200, await renameFn(sessionId, title))
+          return
+        }
+        if (payload.action === 'delete') {
+          json(res, 200, await removeFn(sessionId))
+          return
+        }
+        json(res, 400, { error: 'action must be "export", "rename", or "delete"' })
+      } catch (error: unknown) {
+        json(res, 500, { ok: false, error: safeMessage(error) })
+      }
+    },
+  })
+}
+
+/**
+ * Register the CLI background service control & diagnostic self-check route (`/system`).
+ *
+ * GET returns current CLI background service status.
+ * POST supports `service-start`, `service-stop`, `service-restart`, and `diagnostic`.
+ */
+export function registerDoubaoSystemRoute(
+  ctx: RouteContextLike,
+  deps: {
+    status?: () => Promise<CliServiceStatusView>
+    runAction?: (action: 'start' | 'stop' | 'restart') => Promise<CliServiceStatusView>
+    diagnostic?: () => Promise<CliDiagnosticReportView>
+  } = {},
+): () => void {
+  const statusFn = deps.status ?? getCliServiceStatus
+  const actionFn = deps.runAction ?? runCliServiceAction
+  const diagFn = deps.diagnostic ?? runCliHealthDiagnostic
+  return ctx.webServer.register({
+    kind: 'exact',
+    path: DOUBAO_SYSTEM_PATH,
+    auth: 'required',
+    handler: async (req, res, peer) => {
+      if (req.method !== 'GET' && req.method !== 'POST') {
+        json(res, 405, { error: 'method not allowed' })
+        return
+      }
+      if (!guard(req, res, { write: req.method === 'POST', ctx, peer })) return
+      try {
+        if (req.method === 'GET') {
+          json(res, 200, await statusFn())
+          return
+        }
+        let body: unknown
+        try {
+          body = await readJsonBody(req)
+        } catch (error: unknown) {
+          json(res, 400, { error: safeMessage(error) })
+          return
+        }
+        const action = (body as { action?: unknown } | undefined)?.action
+        if (action === 'service-start') {
+          json(res, 200, await actionFn('start'))
+          return
+        }
+        if (action === 'service-stop') {
+          json(res, 200, await actionFn('stop'))
+          return
+        }
+        if (action === 'service-restart') {
+          json(res, 200, await actionFn('restart'))
+          return
+        }
+        if (action === 'diagnostic') {
+          json(res, 200, await diagFn())
+          return
+        }
+        json(res, 400, { error: 'action must be "service-start", "service-stop", "service-restart", or "diagnostic"' })
       } catch (error: unknown) {
         json(res, 500, { ok: false, error: safeMessage(error) })
       }

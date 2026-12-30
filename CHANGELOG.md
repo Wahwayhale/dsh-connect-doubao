@@ -4,6 +4,55 @@
 
 ---
 
+## 2.0.0 — 2026-12-30
+
+> **2.0.0 重大版本更新公告**：围绕**上游全部能力接入、入站多模态读图、安全与可靠性加固、全新 4-Tab 设置控制台、三层对话框小卡片与编辑器防重复填入**完成全面升级。已通过全量双端 TypeScript 类型检查、`tsdown` 构建、32 个测试文件 / 320 条单元测试与 318 键中英双语校验；`engines.dsh`（`>=0.3.0-rc.1 <0.4.0 || >=0.4.0-0 <0.5.0-0`）与 `peerDependencies` 范围保持不变，仅支持 Windows x64。
+
+### 1. 上游 31 项技能映射、多模态产物引擎与原生 DSH 工具矩阵
+
+- **官方技能目录与 `--skill-dir` 桥接（`src/doubao-skills.ts`）**：封装 `doubao skill list [--skill-dir ...] --json`，映射官方 `doubao` CLI（v2.42.1）全部 **31 项在线技能**至 7 个能力分组（创意/MediaKit/办公 **3 组默认开启**；飞书套件/真实浏览器自动化/云端定时任务/礼品卡兑换 **4 组默认关闭**，需在设置页按需勾选），并隔离本地用户技能。
+- **通用多模态产物落盘引擎（`src/doubao-artifacts.ts`）**：支持图片（PNG/JPG/WebP/GIF）、视频（MP4/WebM/MOV）、音频（MP3/WAV/M4A/OGG）、文档（PPTX/DOCX/PDF/XLSX）与网页（HTML/SVG）落盘，内置文件头魔数嗅探、SHA-256 内容去重、可选 `targetDir` 复制与 14 天自动清理。
+- **最多 10 个原生 DSH Agent 工具（`src/doubao-dsh-tools.ts`）**：软注入 `ctx.tools.register`，随设置项动态注册/卸载：
+  - **默认开启（6 个）**：`doubao_generate_image`（Seedream 生图）、`doubao_generate_video`（Seedance 2.5 / 创意视频）、`doubao_generate_music`（SeedMusic）、`doubao_visualize`（可视化图表）、`doubao_mediakit`（AI MediaKit 音视频处理）、`doubao_office_doc`（PPT/Word/PDF/Excel/HTML 办公文档）；
+  - **按需开启（4 个）**：`doubao_lark_action`（飞书套件与企业搜索）、`doubao_browser_agent`（真实浏览器自动化）、`doubao_cron`（云端定时任务）、`doubao_redeem_gift_card`（礼品卡兑换——**强制两步确认**，默认仅查询，显式传 `confirm: true` 才执行兑换）。
+- **任务进度与 Plan/Goal 状态追踪（`src/doubao-tasks.ts`）**：新增 `DoubaoTaskTracker`，实时追踪长耗时生成任务状态与 `AbortController` 中止，并维护待审批 Plan 与活跃 Goal 状态。
+
+### 2. 入站多模态读图桥接（支持上传图片对话）
+
+- **全模型开启读图能力声明（`src/doubao-adapter.ts`）**：除纯文生图 `image-gen` 外，所有对话模型均声明 `input: ['text', 'image']` 并接入 DSH `attachments` 持久化附件服务。
+- **工作区落盘桥接（`src/doubao-image-input.ts`、`src/doubao-shim.ts`）**：针对官方 CLI 2.42.x ACP 协议不直接接受 base64 `image` 块的限制，将入站 base64 图片按 SHA-256 去重解码落盘到 `cliWorkdir()/uploads`（单图上限 20 MB、保留 7 天自动清理），在 prompt 中引导 CLI 自带 `Read` 工具读取，绝不向 prompt 注入 base64 文本。
+- **最小权限放行（`src/doubao-acp-pool.ts`）**：ACP `session/request_permission` 继续默认拒绝所有本地修改与命令执行，仅对**工作目录内的只读 `Read` 调用**放行，保障图片读取可用且不扩大写权限边界。
+
+### 3. ACP 进阶协议、跨设备云端会话、CLI 守护服务与安全加固
+
+- **ACP 热池升级（`src/doubao-acp-pool.ts`、`src/doubao-cli-upstream.ts`）**：支持透传 `--skill-dir`、`session/set_mode`（`default` / `plan`）、动态捕获上游 `available_commands_update` 快捷指令，并提供实时热池快照与重置接口。
+- **跨设备云端会话管理（`src/doubao-cloud-sessions.ts`）**：封装 `--list --json`、`--export`（导出 Markdown 摘要可一键插入对话框）、`rename`、`delete --yes`，以及 `--approve-plan` / `--revise-plan` / `--delete-goal` 审批操作。
+- **CLI 守护服务控制与健康诊断（`src/doubao-service.ts`）**：封装 `--service-status` / `--service-start` / `--service-stop` / `--service-restart` 与一键只读诊断 `runCliHealthDiagnostic`。
+- **DSH 0.4 路由准入守卫（`src/doubao-status.ts`、`src/index.ts`）**：全路由升级 `auth: 'required'` 与 `ctx.connection.admit` 软准入守卫，新增 `/acp-pool`、`/skills`、`/tasks`、`/cloud-sessions`、`/system` 五个管理路由，并在插件卸载/热载时自动清理资源。
+- **积分账本持久化（`src/doubao-points-ledger.ts`）**：实测消耗记录从内存 100 条升级为原子文件持久化（`~/.dsh/dsh-connect-doubao-points-ledger.json`，保留 7 天 / 上限 300 条），新增当日调用次数与当日实测消耗统计。
+- **签到接口加固（`src/doubao-checkin.ts`、`src/doubao-auto-checkin.ts`）**：请求补齐 `msToken` 与 `web_tab_id` 参数；新增识别错误码 `710010702` 为 `client_required` 并纳入 `FATAL_REASONS`（当天停止无意义重试）；失败 `detail` 收敛为纯数字错误码 `code <digits>`，不透传上游原始文本。
+
+### 4. UI 美学重塑：4-Tab 设置控制台与三层对话框小卡片
+
+- **内联 SVG 图标库与导航品牌图标（`src/client/icons.tsx`、`src/client/styles.ts`）**：通过 `settings.section.icon` 注入专属品牌图标；全量采用宿主 `--dsw-*` 主题 token 与兜底色值（浅/深色自动跟随，零裸十六进制色值）。
+- **设置页重构为 Bento 摘要头 + 4-Tab 控制台（`src/client/DoubaoQuotaCard.tsx`）**：
+  - `概览与额度` / `模型与倍率`（支持搜索与厂商筛选）/ `能力与偏好`（技能分组开关、`--skill-dir` 管理、懒加载实时技能清单、ACP 默认模式、非豆包迷你图标开关、低余额阈值）/ `登录与运维`（跨设备云端会话管理器、CLI 守护服务控制与一键诊断）；保持打开零后台轮询约定。
+- **对话框三层小卡片（L1 + L1b + L2 + L3）**：
+  - **L1 积分胶囊**（`src/client/DoubaoPointsControl.tsx`）：展示热池状态点、金色余额、未签到提醒点；非豆包模型下**默认完全隐藏**，可选在设置中开启迷你技能图标。
+  - **L1b 模型行增强**（`src/client/DoubaoRateControls.tsx`）：模型下拉行补充上下文窗口（如 `256K` / `300K`）与读图微徽章。
+  - **L2 3-Tab 悬浮小卡片**：支持 Pin 钉住、卡内一键签到、双段额度条、**2×3 快捷能力模板卡片（方案 A：仅填入输入框，零误扣积分）**、动态 ACP 指令与最近云端会话摘要导入。
+  - **L3 条件上下文条**（`src/client/DoubaoContextBanner.tsx`）：挂载于 `conversation.input.above`，空闲时零 DOM 零占位，按优先级展示运行中任务中止、待审批 Plan、活跃 Goal 或余额告急提示。
+- **快捷模板写入修复与防重复保护（`src/client/composer-insert.ts`）**：
+  - 从当前工具栏锚点就近查找可见可编辑框（跳过隐藏辅助 `<textarea>`，支持 `plaintext-only`、`[role="textbox"]` 与 open Shadow DOM）；
+  - 兼容 `<textarea>`（React `_valueTracker` 重置 + 原生 setter）与异步富文本编辑器（CodeMirror 6 `cmView.view.dispatch`、`execCommand('insertText')`、`paste`、`beforeinput`），增加 `waitEditorCommit` 与事件消费判定，**彻底修复点击快捷卡片后文本被重复写入三遍的问题**；
+  - 补齐 `execCommand('copy')` 剪贴板兜底与即时的插入/复制/失败状态反馈。
+
+### 验证
+
+- `npm run check` 全绿：双端 `tsc` 零错误、`tsdown` 干净构建 `lib/index.js` + `lib/client.js`（CJS `__ModuleLoader__` 格式）、**32 个测试文件 / 320 条测试全部通过**（新增 `tests/image-input.test.ts`、`tests/phase1-enhancements.test.ts`、`tests/phase2-4-capabilities.test.ts` 并补充异步编辑器防重复填入回归用例）、**318 键中英双语 locale 校验通过**。
+
+---
+
 ## 1.0.1 — 2026-12-29
 
 > **修复补丁版（hotfix）**：针对用户反馈的**设置卡片里「登录豆包 CLI」二维码弹不出来、且失败后看不到任何原因**的问题，重写卡片内 CLI 扫码登录的状态机、前端提示与生命周期清理。模型对话、ACP 提速、倍率/积分与签到等功能保持不变；`engines.dsh` 与 `peerDependencies` 范围不变。

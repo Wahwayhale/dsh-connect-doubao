@@ -14,10 +14,19 @@
  *   - after-read + ledger append runs AFTER the response has finished to DSH
  *     (0ms added to turn duration and 0 impact on stream pacing / native TPS).
  */
+import { existsSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs'
+import { homedir } from 'node:os'
+import { dirname, join } from 'node:path'
 import { fetchQuota, type DoubaoQuota } from './doubao-quota.ts'
 import { loadDoubaoCredentials } from './doubao-auth.ts'
 
-export const MAX_POINTS_LEDGER_ENTRIES = 100
+export const MAX_POINTS_LEDGER_ENTRIES = 300
+export const POINTS_LEDGER_RETENTION_MS = 7 * 24 * 60 * 60 * 1000
+
+/** Default on-disk persistence path for the measured points ledger. */
+export function pointsLedgerFilePath(): string {
+  return join(homedir(), '.dsh', 'dsh-connect-doubao-points-ledger.json')
+}
 
 export interface PointsUsageEntry {
   id: string
@@ -45,6 +54,10 @@ export interface PointsUsageView {
   totalCalls: number
   measuredCount: number
   totalMeasuredPoints: number
+  /** Calls recorded on today's local calendar day. */
+  todayCalls?: number
+  /** Measured points deducted on today's local calendar day. */
+  todayMeasuredPoints?: number
   byModel: PointsUsageModelSummary[]
   /** Newest first. */
   entries: PointsUsageEntry[]
@@ -58,15 +71,71 @@ export interface PointsCallHandle {
 export class PointsUsageLedger {
   private entries: PointsUsageEntry[] = []
   private readonly maxEntries: number
+  private readonly retentionMs: number
   private readonly now: () => number
+  private readonly storagePath: string | undefined
   private seq = 0
 
   constructor(
     private readonly readRemainingPoints: () => Promise<number | undefined>,
-    options: { maxEntries?: number; now?: () => number } = {},
+    options: { maxEntries?: number; retentionMs?: number; now?: () => number; storagePath?: string } = {},
   ) {
     this.maxEntries = Math.max(1, options.maxEntries ?? MAX_POINTS_LEDGER_ENTRIES)
+    this.retentionMs = options.retentionMs ?? POINTS_LEDGER_RETENTION_MS
     this.now = options.now ?? (() => Date.now())
+    this.storagePath = options.storagePath
+    if (this.storagePath !== undefined) this.loadFromDisk()
+  }
+
+  private loadFromDisk(): void {
+    if (this.storagePath === undefined || !existsSync(this.storagePath)) return
+    try {
+      const parsed = JSON.parse(readFileSync(this.storagePath, 'utf8')) as { entries?: unknown }
+      if (!Array.isArray(parsed?.entries)) return
+      const cutoff = this.now() - this.retentionMs
+      const loaded: PointsUsageEntry[] = []
+      for (const raw of parsed.entries) {
+        if (raw === null || typeof raw !== 'object') continue
+        const r = raw as Record<string, unknown>
+        if (typeof r.id !== 'string' || typeof r.at !== 'number' || !Number.isFinite(r.at)) continue
+        if (r.at < cutoff) continue
+        if (typeof r.model !== 'string' || typeof r.modelName !== 'string') continue
+        const points = r.points === null ? null : (typeof r.points === 'number' && Number.isFinite(r.points) ? Math.max(0, Math.round(r.points)) : null)
+        loaded.push({
+          id: r.id,
+          at: r.at,
+          model: r.model,
+          modelName: r.modelName,
+          points,
+          inputTokens: typeof r.inputTokens === 'number' && Number.isFinite(r.inputTokens) ? Math.max(0, Math.round(r.inputTokens)) : 0,
+          outputTokens: typeof r.outputTokens === 'number' && Number.isFinite(r.outputTokens) ? Math.max(0, Math.round(r.outputTokens)) : 0,
+          durationMs: typeof r.durationMs === 'number' && Number.isFinite(r.durationMs) ? Math.max(0, Math.round(r.durationMs)) : 0,
+        })
+        if (loaded.length >= this.maxEntries) break
+      }
+      this.entries = loaded
+    } catch {
+      // Corrupt or unreadable ledger file never blocks startup.
+    }
+  }
+
+  private saveToDisk(): void {
+    if (this.storagePath === undefined) return
+    const temp = `${this.storagePath}.${process.pid.toString()}.tmp`
+    try {
+      mkdirSync(dirname(this.storagePath), { recursive: true })
+      writeFileSync(temp, `${JSON.stringify({ updatedAt: this.now(), entries: this.entries })}\n`, 'utf8')
+      renameSync(temp, this.storagePath)
+    } catch {
+      try { unlinkSync(temp) } catch { /* already gone */ }
+    }
+  }
+
+  private pruneExpired(now: number): void {
+    const cutoff = now - this.retentionMs
+    if (this.entries.length === 0) return
+    const filtered = this.entries.filter((e) => e.at >= cutoff)
+    if (filtered.length !== this.entries.length) this.entries = filtered
   }
 
   private async safeRead(): Promise<number | undefined> {
@@ -107,9 +176,11 @@ export class PointsUsageLedger {
           durationMs: Math.max(0, Math.round(stats.durationMs)),
         }
         this.entries.unshift(entry)
+        this.pruneExpired(this.now())
         if (this.entries.length > this.maxEntries) {
           this.entries.length = this.maxEntries
         }
+        this.saveToDisk()
       },
       discard: () => {
         discarded = true
@@ -119,13 +190,24 @@ export class PointsUsageLedger {
 
   clear(): void {
     this.entries = []
+    this.saveToDisk()
   }
 
   view(now = this.now()): PointsUsageView {
+    this.pruneExpired(now)
     const measured = this.entries.filter((e) => e.points !== null)
     const totalMeasuredPoints = measured.reduce((sum, e) => sum + (e.points ?? 0), 0)
+    const startOfToday = new Date(now)
+    startOfToday.setHours(0, 0, 0, 0)
+    const todayCutoff = startOfToday.getTime()
+    let todayCalls = 0
+    let todayMeasuredPoints = 0
     const modelMap = new Map<string, PointsUsageModelSummary>()
     for (const e of this.entries) {
+      if (e.at >= todayCutoff) {
+        todayCalls += 1
+        todayMeasuredPoints += e.points ?? 0
+      }
       const cur = modelMap.get(e.model) ?? { model: e.model, modelName: e.modelName, calls: 0, points: 0 }
       cur.calls += 1
       cur.points += e.points ?? 0
@@ -138,6 +220,8 @@ export class PointsUsageLedger {
       totalCalls: this.entries.length,
       measuredCount: measured.length,
       totalMeasuredPoints,
+      todayCalls,
+      todayMeasuredPoints,
       byModel,
       entries: [...this.entries],
     }
@@ -169,7 +253,7 @@ const defaultPointsUsageLedger = new PointsUsageLedger(async () => {
   if (!creds.ok) return undefined
   const quota = await fetchQuota({ credentials: creds })
   return remainingPointsOfQuota(quota)
-})
+}, { storagePath: pointsLedgerFilePath() })
 export { defaultPointsUsageLedger as pointsUsageLedger }
 
 let activeLedger: PointsUsageLedger = defaultPointsUsageLedger

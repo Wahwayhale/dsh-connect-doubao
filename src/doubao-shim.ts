@@ -56,6 +56,7 @@ import {
   type StreamCallbacks,
 } from './doubao-types.ts'
 import { cliChat, liveCliModels } from './doubao-cli-upstream.ts'
+import { formatImageNote, hasImageBlocks, stageImageInputs } from './doubao-image-input.ts'
 import {
   describeQuotaExhaustion,
   fetchQuota,
@@ -372,11 +373,10 @@ function markdownSafeUrl(raw: string): string {
 }
 
 /**
- * Flatten pi-ai's content shapes (string | block array) into plain text.
+ * Flatten pi-ai's text content shapes (string | block array) into plain text.
  *
- * Doubao's endpoint takes one `text_block`, so multimodal blocks are not
- * forwarded: this provider advertises text-only input and the adapter never
- * offers anything else.
+ * Image blocks are deliberately excluded here so base64 never enters the prompt;
+ * `buildPrompt` stages them to disk and appends local `Read` paths instead.
  */
 function flattenContent(content: unknown): string {
   if (typeof content === 'string') return content
@@ -495,7 +495,12 @@ export function buildPrompt(
   if (!Array.isArray(messages) || messages.length === 0) return ''
   const turns: string[] = []
   for (const message of messages) {
-    const text = flattenContent(message.content)
+    const rawText = flattenContent(message.content)
+    // Stage any image blocks to files inside the CLI workspace and tell the model
+    // to read them with its own Read tool. Pure-image turns (no caption) still
+    // produce a non-empty prompt through `imageNote`.
+    const imageNote = formatImageNote(stageImageInputs(message.content))
+    const text = imageNote === '' ? rawText : rawText.trim() !== '' ? `${rawText}\n\n${imageNote}` : imageNote
     const role = message.role ?? 'user'
     if (role === 'tool') {
       if (text) turns.push(toolResultAsText(message.name, text))
@@ -1438,6 +1443,7 @@ export function createDoubaoShim(options: DoubaoShimOptions = {}): DoubaoShim {
 
       const upstreamOptions = {
         ...selectedOptions,
+        ...((parsed.messages ?? []).some((m) => hasImageBlocks(m.content)) ? { hasImages: true } : {}),
         ...(credentials !== undefined ? { credentials } : {}),
         // Cancellation has to reach the socket, not just our side: without it
         // the upstream turn keeps running to completion after everyone left.

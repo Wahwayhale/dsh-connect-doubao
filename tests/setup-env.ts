@@ -20,3 +20,5 @@ process.env.DSH_DOUBAO_INTERVAL_JITTER_MS = '0'
 process.env.DSH_DOUBAO_BROWSER_RELAY = '0'
 // A test must never re-seal the user's real session with fixture cookies.
 process.env.DSH_DOUBAO_DISABLE_RENEWAL_PERSIST = '1'
+// Staged inbound images go to a per-process temp dir, never the real workspace.
+process.env.DSH_DOUBAO_IMAGE_DIR = join(tmpdir(), `dsh-doubao-test-images-${process.pid}`)

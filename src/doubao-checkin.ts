@@ -15,7 +15,8 @@
  *
  * @module dsh-connect-doubao/checkin
  */
-import { absorbSetCookies, browserFingerprint, buildHeaders } from './doubao-account-http.ts'
+import { randomUUID } from 'node:crypto'
+import { absorbSetCookies, browserFingerprint, buildHeaders, currentCookieValue } from './doubao-account-http.ts'
 import { loadDoubaoCredentials } from './doubao-auth.ts'
 
 /** Route path, relative to the plugin mount point. */
@@ -138,12 +139,15 @@ function beijingDate(now = Date.now()): string {
  * put a fragment of the session into the browser. The card only needs to know
  * which ACTION to suggest.
  */
-function classify(payload: { code?: unknown; message?: unknown }, httpStatus: number): string {
-  const text = String(payload.message ?? '')
-  const code = String(payload.code ?? '')
+function classify(payload: { code?: unknown; message?: unknown; msg?: unknown }, httpStatus: number): string {
+  const text = String(payload.message ?? payload.msg ?? '')
+  const code = String(payload.code ?? '').trim()
   // 710012001 is Doubao's session-rejected code (same as doubao-quota.ts).
   if (httpStatus === 401 || ['10001', '10002', '10003', '710012001'].includes(code)) return 'login_expired'
   if (text.includes('重新登录') || (text.includes('会话') && text.includes('过期'))) return 'login_expired'
+  // 710010702 is returned by landing/checkin when called outside the official
+  // Doubao client/page runtime context; retrying over plain HTTP cannot fix it.
+  if (code === '710010702') return 'client_required'
   if (text.includes('campaign') || text.includes('活动')) return 'campaign_changed'
   if (/captcha|verify|验证|风控|滑块/i.test(text)) return 'risk_control'
   return 'upstream_error'
@@ -171,6 +175,9 @@ async function postCampaign(
     // keeps one identity instead of merging two.
     Object.assign(query, fingerprintQuery, CAMPAIGN_PARAMS)
   }
+  const msToken = credentials.pairs instanceof Map ? currentCookieValue(credentials, 'msToken') : undefined
+  if (msToken) query.msToken = msToken
+  query.web_tab_id = randomUUID()
   const endpoint = `${path}?${new URLSearchParams(query).toString()}`
   const response = await fetch(endpoint, {
     method: 'POST',
@@ -259,7 +266,7 @@ export async function doubaoCheckinView(options: { force?: boolean } = {}): Prom
     const reason = (error as Error)?.message ?? 'unknown'
     // The classifier already produced a coarse word; anything else is a throw
     // from fetch itself (offline, DNS, TLS) and is reported as such.
-    const known = ['login_expired', 'risk_control', 'campaign_changed', 'upstream_error']
+    const known = ['login_expired', 'risk_control', 'client_required', 'campaign_changed', 'upstream_error']
     return failureView(known.includes(reason) ? reason : 'network_error', null)
   }
 }
@@ -301,10 +308,11 @@ export async function doubaoSignin(): Promise<DoubaoSigninResult> {
   }
   if (payload.code !== 0) {
     const reason = classify(payload, status)
-    const message = String(payload.message ?? '')
+    const rawCode = String(payload.code ?? '').trim()
+    const detail = /^[0-9]+$/.test(rawCode) ? `code ${rawCode}` : null
     return {
       ok: false, alreadySigned: false, rewardAmount: 0, continuousDays: null, date: null,
-      reason, detail: message.slice(0, 160) || null,
+      reason, detail,
     }
   }
   const data = (payload.data ?? {}) as {

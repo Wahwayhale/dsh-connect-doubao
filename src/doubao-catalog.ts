@@ -327,6 +327,8 @@ export interface DoubaoModelInfo {
   reasoning: boolean
   /** True when the model runs in 「工作任务」 (`mode_id: "3"`, `agent_mode: 1`) mode. */
   taskMode?: boolean
+  /** True when upstream CLI marks this model as account default (`is_default: true`). */
+  isDefault?: boolean
   /**
    * Billing-multiplier tag exactly as the client menu renders it ("0.65x"), or
    * a campaign label ("限时优惠 0.01x").
@@ -500,9 +502,9 @@ export function discoverDoubaoModels(
     name: model.badge === undefined ? model.name : `${model.name} · ${model.badge}`,
     contextWindow: model.contextWindow ?? DOUBAO_CONTEXT_WINDOW,
     maxTokens: DOUBAO_MAX_TOKENS,
-    // Text-only: this route sends one Doubao text_block and never forwards
-    // image parts, so advertising otherwise would be a lie the picker honours.
-    inputModalities: ['text'],
+    // Image parts are staged to disk by the shim and read by Doubao CLI's
+    // multimodal Read tool. Only the text-to-image alias stays text-only.
+    inputModalities: model.id === DOUBAO_IMAGE_MODEL_ID ? (['text'] as Array<'text' | 'image'>) : (['text', 'image'] as Array<'text' | 'image'>),
     reasoning: model.reasoning,
   }))
 }
@@ -541,6 +543,12 @@ export interface DoubaoCatalogEntry {
   badge: string | null
   /** Billing-multiplier / campaign tag from the client, or null. Display only. */
   rate: DoubaoModelRate | null
+  /** Upstream context window in tokens (e.g. 256000 or 300000). */
+  contextWindow?: number
+  /** True when this entry accepts image inputs. */
+  supportsImage?: boolean
+  /** True when upstream marks this model as default. */
+  isDefault?: boolean
   /** Reasoning-effort levels this model offers. */
   reasoningLevels: Array<{ id: string; name: string; level: number; verified: boolean }>
 }
@@ -553,6 +561,9 @@ export function doubaoCatalogEntries(
     name: model.name,
     badge: model.badge ?? null,
     rate: model.rate ?? null,
+    contextWindow: model.contextWindow ?? DOUBAO_CONTEXT_WINDOW,
+    supportsImage: model.id !== DOUBAO_IMAGE_MODEL_ID,
+    ...(model.isDefault === true ? { isDefault: true } : {}),
     // Empty for a no-CoT route. Advertising 低/中/高 here while the DSH picker
     // hides them would make the card and the picker disagree about the same
     // model, and the card is the one a user checks first.

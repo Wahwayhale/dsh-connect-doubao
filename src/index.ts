@@ -29,22 +29,48 @@ import {
   registerDoubaoCheckinRoute,
   registerDoubaoCliRoute,
   registerDoubaoPointsUsageRoute,
+  registerDoubaoAcpPoolRoute,
+  registerDoubaoSkillsRoute,
+  registerDoubaoTasksRoute,
+  registerDoubaoCloudSessionsRoute,
+  registerDoubaoSystemRoute,
 } from './doubao-status.ts'
 import { getPointsUsageLedger } from './doubao-points-ledger.ts'
-import { cancelCliLogin, cliChat, disposeCliAcpPool, liveCliModels, refreshCliModels } from './doubao-cli-upstream.ts'
+import {
+  cancelCliLogin,
+  cliChat,
+  configureCliRuntimeOptions,
+  disposeCliAcpPool,
+  liveCliModels,
+  refreshCliModels,
+} from './doubao-cli-upstream.ts'
 import { DoubaoStatsTracker } from './doubao-stats.ts'
 import { setProfileOverride } from './doubao-profile.ts'
 import { invalidateQuotaCache } from './doubao-quota.ts'
 import { invalidateCheckinCache } from './doubao-checkin.ts'
+import { invalidateCliSkillsCache } from './doubao-skills.ts'
+import { getDoubaoTaskTracker } from './doubao-tasks.ts'
+import { attachDoubaoDshTools } from './doubao-dsh-tools.ts'
 import type { WebServerLike } from './doubao-status.ts'
 import {
   DOUBAO_CONTEXT_WINDOW,
+  DOUBAO_IMAGE_MODEL_ID,
   DOUBAO_MAX_TOKENS,
   DOUBAO_PROVIDER,
   DOUBAO_PROVIDER_DISPLAY_NAME,
   enabledModelsOf,
 } from './doubao-catalog.ts'
-import { Config, autoCheckinOf, effectiveIds, loaderSettings, profileDirOf, toolEmulationOf } from './doubao-config.ts'
+import {
+  Config,
+  acpDefaultModeOf,
+  autoCheckinOf,
+  effectiveIds,
+  enabledSkillGroupsOf,
+  extraSkillDirsOf,
+  loaderSettings,
+  profileDirOf,
+  toolEmulationOf,
+} from './doubao-config.ts'
 import { registerAutoCheckin } from './doubao-auto-checkin.ts'
 import { writeStoredSetting, readStoredSettings, withStoredSettings } from './doubao-store.ts'
 import type { DoubaoLoaderSettings, DoubaoSettings } from './doubao-config.ts'
@@ -140,10 +166,26 @@ export {
   registerDoubaoCliRoute,
   registerDoubaoPointsUsageRoute,
   DOUBAO_POINTS_USAGE_PATH,
+  registerDoubaoAcpPoolRoute,
+  DOUBAO_ACP_POOL_PATH,
+  registerDoubaoSkillsRoute,
+  DOUBAO_SKILLS_PATH,
+  registerDoubaoTasksRoute,
+  DOUBAO_TASKS_PATH,
+  registerDoubaoCloudSessionsRoute,
+  DOUBAO_CLOUD_SESSIONS_PATH,
+  registerDoubaoSystemRoute,
+  DOUBAO_SYSTEM_PATH,
 } from './doubao-status.ts'
 export { PointsUsageLedger, pointsUsageLedger, getPointsUsageLedger, remainingPointsOfQuota, MAX_POINTS_LEDGER_ENTRIES } from './doubao-points-ledger.ts'
 export type { PointsUsageView, PointsUsageEntry, PointsUsageModelSummary, PointsCallHandle } from './doubao-points-ledger.ts'
 export { cliChat, disposeCliAcpPool, liveCliModels, refreshCliModels, cliAuthStatus, readUpstreamRateMap, rateFromTagList } from './doubao-cli-upstream.ts'
+export * from './doubao-skills.ts'
+export * from './doubao-artifacts.ts'
+export * from './doubao-tasks.ts'
+export * from './doubao-dsh-tools.ts'
+export * from './doubao-cloud-sessions.ts'
+export * from './doubao-service.ts'
 // `Config` is re-exported (not redefined) from './doubao-config.ts' above: the
 // Loader needs it as a real schemastery schema on this entry module.
 
@@ -254,6 +296,10 @@ export function apply(ctx: DoubaoPluginContext, config: DoubaoLoaderSettings | D
   // shim/quota/adapter all reach for credentials through the module-level
   // resolver — so the override has to be installed here, not lazily.
   setProfileOverride(profileDirOf(current))
+  configureCliRuntimeOptions({
+    extraSkillDirs: () => extraSkillDirsOf(current),
+    acpDefaultMode: () => acpDefaultModeOf(current),
+  })
 
   let notifyAdapters = (): void => {}
 
@@ -284,6 +330,13 @@ export function apply(ctx: DoubaoPluginContext, config: DoubaoLoaderSettings | D
       enabledModelIds: effectiveIds(current),
       modelsProvider: liveCliModels,
       onBaseUrlReady: notifyAdapters,
+      // Same attachment wiring as the built-in llm-pi-ai plugin, so image
+      // turns pass PiAiAdapter's durable-attachment gate and reach our shim.
+      resolveAttachments: () => ctx.get?.('attachments'),
+      resolveHostPath: (hostPath) => {
+        const fs = ctx.get?.('fs') as { processPathFromHostPath?: (p: string) => string | undefined } | undefined
+        return fs?.processPathFromHostPath?.(hostPath)
+      },
     })
     invalidateAdapter = invalidate
 
@@ -313,8 +366,18 @@ export function apply(ctx: DoubaoPluginContext, config: DoubaoLoaderSettings | D
       },
     })
 
+    // Softly register native DSH agent tools (`ctx.tools.register`) for the
+    // user's enabled Doubao upstream skill groups so ANY model in DSH can
+    // call Seedream, Seedance 2.5, SeedMusic, MediaKit, Office, etc.
+    const dshTools = attachDoubaoDshTools(ctx, {
+      getEnabledGroups: () => enabledSkillGroupsOf(current),
+      getExtraSkillDirs: () => extraSkillDirsOf(current),
+    })
+
     ctx.effect(() => () => {
       disposed = true
+      dshTools.dispose()
+      getDoubaoTaskTracker().dispose()
       autoCheckin.dispose()
       disposeCliAcpPool()
       cancelCliLogin()
@@ -352,7 +415,7 @@ export function apply(ctx: DoubaoPluginContext, config: DoubaoLoaderSettings | D
           name: model.name,
           contextWindow: model.contextWindow ?? DOUBAO_CONTEXT_WINDOW,
           maxTokens: DOUBAO_MAX_TOKENS,
-          inputModalities: ['text' as const],
+          inputModalities: model.id === DOUBAO_IMAGE_MODEL_ID ? ['text' as const] : ['text' as const, 'image' as const],
         }))
       })
     } catch (error: unknown) {
@@ -465,6 +528,8 @@ export function apply(ctx: DoubaoPluginContext, config: DoubaoLoaderSettings | D
         invalidateQuotaCache()
         invalidateCheckinCache()
       }
+      invalidateCliSkillsCache()
+      dshTools.sync()
       setEnabledModelIds(effectiveIds(current))
       notifyAdapters()
     }
@@ -481,9 +546,7 @@ export function apply(ctx: DoubaoPluginContext, config: DoubaoLoaderSettings | D
           onRefreshed: notifyAdapters,
         })
         const disposeSave = registerDoubaoSaveRoute(
-          {
-            webServer: (webCtx as unknown as { webServer: WebServerLike }).webServer,
-          },
+          webCtx as unknown as { webServer: WebServerLike; get?: (name: string) => unknown },
           {
             // Keep the card's existing persistence format across the migration.
             write: (field: string, value: unknown) => { writeStoredSetting(field, value) },
@@ -520,6 +583,13 @@ export function apply(ctx: DoubaoPluginContext, config: DoubaoLoaderSettings | D
           read: () => getPointsUsageLedger().view(),
           reset: () => { getPointsUsageLedger().clear() },
         })
+        const disposeAcpPool = registerDoubaoAcpPoolRoute(webCtx)
+        const disposeSkills = registerDoubaoSkillsRoute(webCtx, {
+          extraSkillDirs: () => extraSkillDirsOf(current),
+        })
+        const disposeTasks = registerDoubaoTasksRoute(webCtx)
+        const disposeCloudSessions = registerDoubaoCloudSessionsRoute(webCtx)
+        const disposeSystem = registerDoubaoSystemRoute(webCtx)
         ctx.effect(() => () => {
           disposeQuota()
           disposeCatalog()
@@ -529,6 +599,11 @@ export function apply(ctx: DoubaoPluginContext, config: DoubaoLoaderSettings | D
           disposeCheckin()
           disposeCli()
           disposePointsUsage()
+          disposeAcpPool()
+          disposeSkills()
+          disposeTasks()
+          disposeCloudSessions()
+          disposeSystem()
         })
       } catch (error: unknown) {
         ctx.logger.error('dsh-connect-doubao: web route registration failed', error)

@@ -47,7 +47,7 @@ import {
   type StreamCallbacks,
 } from './doubao-types.ts'
 import type { DoubaoCredentials } from './doubao-auth.ts'
-import { DoubaoAcpPool, type AcpChatCallOptions } from './doubao-acp-pool.ts'
+import { ACP_POOL_MAX_SESSIONS, ACP_SESSION_IDLE_TTL_MS, DoubaoAcpPool, type AcpChatCallOptions, type AcpPoolStatusView } from './doubao-acp-pool.ts'
 
 /** CLI `--effort` rungs in weakest → strongest order. */
 export const CLI_EFFORT_ORDER = ['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'] as const
@@ -103,20 +103,27 @@ function cliEnv(): NodeJS.ProcessEnv {
   return { ...process.env, DOUBAO_CLI_NO_UPDATE_CHECK: '1' }
 }
 
-/** Ensure the isolated workspace does not invite CLI into editing local files. */
+const WORKSPACE_AGENTS_NOTE = [
+  '# 外部调用隔离目录',
+  '',
+  '本目录由外部程序（DeepSeek Harness 插件）以非交互方式使用，不是用户的项目工作区。',
+  '- 普通对话与推理请求请直接输出文字回答，不要在本目录创建或修改文件，也不要运行本地 Bash/PowerShell 命令。',
+  '- 图片附件例外：当提示词中给出本目录 `uploads` 下的图片文件路径时，那些是用户上传的图片附件，请直接使用 `Read` 工具读取这些图片文件查看画面内容并回答，这是允许且预期的操作，不要拒绝读取。',
+  '- 只有当调用方在提示词中给出 ```doubao-tool 工具契约时，才严格按该契约输出围栏（那些工具由外部执行器运行）。',
+  '- 图像生成请求属于云端生图技能，正常生成图片并在回复中给出图片链接即可，无需在本地落盘。',
+  '',
+].join('\n')
+
+/**
+ * Ensure the isolated workspace does not invite CLI into editing local files,
+ * while explicitly allowing `Read` on staged user image attachments. Existing
+ * copies from older releases are refreshed in place so upgrades take effect.
+ */
 function ensureWorkspaceAgentsNote(workdir: string): void {
   try {
     const file = join(workdir, 'AGENTS.md')
-    if (existsSync(file)) return
-    writeFileSync(file, [
-      '# 外部纯文本调用隔离目录',
-      '',
-      '本目录由外部程序以非交互 `-p` 模式使用，不是用户的项目工作区。',
-      '对话与推理请求请直接输出文字回答，不要在本目录创建、修改或读取文件，也不要运行本地 Bash/PowerShell 命令。',
-      '只有当调用方在提示词中给出 ```doubao-tool 工具契约时，才严格按该契约输出围栏（那些工具由外部执行器运行）。',
-      '图像生成请求属于云端生图技能，正常生成图片并在回复中给出图片链接即可，无需在本地落盘。',
-      '',
-    ].join('\n'), 'utf8')
+    if (existsSync(file) && readFileSync(file, 'utf8') === WORKSPACE_AGENTS_NOTE) return
+    writeFileSync(file, WORKSPACE_AGENTS_NOTE, 'utf8')
   } catch {
     // Best effort — prompt-level constraints still apply when unwritable.
   }
@@ -402,6 +409,7 @@ export function toCliModelInfoList(
       id,
       name,
       reasoning: efforts.length > 0,
+      ...(raw.is_default === true ? { isDefault: true } : {}),
       ...(reasoningOptions.length > 0 ? { reasoningOptions } : {}),
       contextWindow: contextWindowForCliModel(id, windowMap),
       ...(rateMap[id] !== undefined ? { rate: rateMap[id] } : {}),
@@ -559,6 +567,8 @@ export interface CliStreamTurnInput {
   effort?: string
   resumeId?: string
   permissionMode?: string
+  /** Additional native CLI flags placed before `-p` (e.g. `--skill-dir`, `--plan`, `--approve-plan`). */
+  extraArgs?: readonly string[]
   timeoutMs?: number
   signal?: AbortSignal
   onText?: (delta: string) => void
@@ -624,6 +634,7 @@ export function runCliStreamTurn(input: CliStreamTurnInput): Promise<CliStreamTu
   if (input.resumeId) args.push('--resume', input.resumeId)
   if (input.modelId) args.push('--model', input.modelId)
   if (input.effort) args.push('--effort', input.effort)
+  if (input.extraArgs !== undefined && input.extraArgs.length > 0) args.push(...input.extraArgs)
   args.push('--permission-mode', input.permissionMode ?? 'ask_always', '--output-format', 'stream-json', '-p', '-')
 
   const timeoutMs = input.timeoutMs ?? CLI_CHAT_TIMEOUT_MS
@@ -1153,6 +1164,17 @@ type AcpChatFn = (prompt: string, options: AcpChatCallOptions) => Promise<Doubao
 let defaultAcpPool: DoubaoAcpPool | undefined
 let useAcpByDefault = true
 let acpChatOverride: AcpChatFn | undefined
+let runtimeSkillDirsProvider: (() => readonly string[]) | undefined
+let runtimeAcpModeProvider: (() => 'default' | 'plan') | undefined
+
+/** Configure live runtime providers for `--skill-dir` and default ACP mode. */
+export function configureCliRuntimeOptions(options: {
+  extraSkillDirs?: () => readonly string[]
+  acpDefaultMode?: () => 'default' | 'plan'
+}): void {
+  runtimeSkillDirsProvider = options.extraSkillDirs
+  runtimeAcpModeProvider = options.acpDefaultMode
+}
 
 function getDefaultAcpPool(): DoubaoAcpPool {
   if (defaultAcpPool === undefined) {
@@ -1162,6 +1184,7 @@ function getDefaultAcpPool(): DoubaoAcpPool {
       bin: resolveCliBinary(),
       cwd: workdir,
       env: cliEnv,
+      ...(runtimeSkillDirsProvider !== undefined ? { extraSkillDirs: runtimeSkillDirsProvider } : {}),
       enqueue: enqueueCliTurn,
       killProcessTree: killCliProcessTree,
       timeoutMs: CLI_CHAT_TIMEOUT_MS,
@@ -1182,6 +1205,30 @@ function disposeDefaultAcpPool(): void {
 /** Release warm ACP child processes on plugin dispose / hot reload. */
 export function disposeCliAcpPool(): void {
   disposeDefaultAcpPool()
+}
+
+/** Read live ACP warm pool status without spawning any process. */
+export function acpPoolStatus(): AcpPoolStatusView {
+  if (defaultAcpPool === undefined) {
+    return {
+      ok: true,
+      activeCount: 0,
+      busyCount: 0,
+      maxSessions: ACP_POOL_MAX_SESSIONS,
+      idleTtlMs: ACP_SESSION_IDLE_TTL_MS,
+      availableCommands: [],
+      sessions: [],
+    }
+  }
+  return defaultAcpPool.snapshot()
+}
+
+/** Reset idle (or all) warm ACP sessions on user request. */
+export function resetCliAcpPool(forceAll = false): AcpPoolStatusView {
+  if (defaultAcpPool !== undefined) {
+    defaultAcpPool.reset(forceAll)
+  }
+  return acpPoolStatus()
 }
 
 /** @internal Test seam — inject a fake ACP chat implementation (pass undefined to clear). */
@@ -1234,10 +1281,12 @@ export async function cliChat(
 
   if (acpFn !== undefined) {
     try {
+      const mode = runtimeAcpModeProvider?.()
       return await acpFn(basePrompt, {
         ...options,
         ...(modelId !== undefined ? { modelId } : {}),
         ...(effort !== undefined ? { effort } : {}),
+        ...(mode !== undefined ? { mode } : {}),
         ...(wrappedCallbacks !== undefined ? { callbacks: wrappedCallbacks } : {}),
       })
     } catch (error: unknown) {
@@ -1257,7 +1306,10 @@ export async function cliChat(
       ...(modelId !== undefined ? { modelId } : {}),
       ...(effort !== undefined ? { effort } : {}),
       ...(id !== undefined ? { resumeId: id } : {}),
-      permissionMode: 'ask_always',
+      // `-p` is non-interactive: under `ask_always` a Read permission prompt is
+      // refused or stalls. For image turns switch to `ask_risky`, where reading a
+      // staged image runs unattended while risky commands still require approval.
+      permissionMode: options.hasImages ? 'ask_risky' : 'ask_always',
       timeoutMs: CLI_CHAT_TIMEOUT_MS,
       ...(options.signal !== undefined ? { signal: options.signal } : {}),
       ...(options.callbacks?.onText !== undefined ? { onText: options.callbacks.onText } : {}),

@@ -47,7 +47,7 @@ export const INITIAL_TICK_DELAY_MS = 3_000
  * human to solve a slider. Retrying either is noise that also looks like
  * automation to the risk layer, so the day stops on the first one.
  */
-const FATAL_REASONS = new Set(['login_expired', 'risk_control'])
+const FATAL_REASONS = new Set(['login_expired', 'risk_control', 'client_required'])
 
 /** What the scheduler remembers between ticks. */
 export interface DayState {

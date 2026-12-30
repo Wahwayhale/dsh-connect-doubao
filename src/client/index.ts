@@ -30,6 +30,8 @@ import {
   type ModelLabelSlotProps,
 } from './DoubaoRateControls.tsx'
 import { DoubaoComposerPointsControl } from './DoubaoPointsControl.tsx'
+import { DoubaoContextBanner } from './DoubaoContextBanner.tsx'
+import { DoubaoNavIcon } from './icons.tsx'
 import { NAMESPACE, en, zh, translator } from './locales.ts'
 import type { DoubaoCardKey } from './locales.ts'
 
@@ -190,7 +192,25 @@ export function apply(ctx: DoubaoClientContext): void {
       }
     }
 
+    const registerSettingsSectionIcon = (): void => {
+      try {
+        ctx.slots.inject('settings.section.icon' as never, () => (ctx.slots as unknown as {
+          register(
+            options: { name: string; id: string; order: number },
+            component: unknown,
+          ): () => void
+        }).register({
+          name: 'settings.section.icon',
+          id: 'dsh-connect-doubao',
+          order: 40,
+        }, DoubaoNavIcon))
+      } catch (error: unknown) {
+        console.error('[dsh-connect-doubao] settings.section.icon failed to register:', error)
+      }
+    }
+
     registerSettingsSection()
+    registerSettingsSectionIcon()
 
     const resolveHostText = typeof (ctx.locale as unknown as { resolveText?: unknown }).resolveText === 'function'
       ? (text: unknown): string =>
@@ -272,8 +292,32 @@ export function apply(ctx: DoubaoClientContext): void {
       }
     }
 
+    const registerContextBanner = (): void => {
+      try {
+        ctx.slots.inject('conversation.input.above' as never, () => (ctx.slots as unknown as {
+          register(
+            options: {
+              name: string
+              id: string
+              order: number
+              inject: () => Pick<ComposerRightSlotProps, 't'>
+            },
+            component: unknown,
+          ): () => void
+        }).register({
+          name: 'conversation.input.above',
+          id: 'doubao-context-banner',
+          order: 50,
+          inject: () => ({ t }),
+        }, DoubaoContextBanner))
+      } catch (error: unknown) {
+        console.error('[dsh-connect-doubao] conversation.input.above failed to register:', error)
+      }
+    }
+
     registerModelRateLabel()
     registerComposerPointsControl()
+    registerContextBanner()
   } catch (error: unknown) {
     // Degrade silently on the page; developers see the cause in the console.
     console.error('[dsh-connect-doubao] client card failed to load (host provider unaffected):', error)
@@ -283,4 +327,6 @@ export function apply(ctx: DoubaoClientContext): void {
 export { DoubaoQuotaCard } from './DoubaoQuotaCard.tsx'
 export { DoubaoModelOptionLabel } from './DoubaoRateControls.tsx'
 export { DoubaoComposerPointsControl } from './DoubaoPointsControl.tsx'
+export { DoubaoContextBanner } from './DoubaoContextBanner.tsx'
+export { DoubaoNavIcon } from './icons.tsx'
 export { en, zh, translator } from './locales.ts'

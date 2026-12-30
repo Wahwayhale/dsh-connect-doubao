@@ -92,7 +92,10 @@ function collectRuleSelectors(css: string): string[] {
       cursor++
     }
     const inner = css.slice(open + 1, cursor - 1)
-    if (header.startsWith('@')) {
+    if (header.startsWith('@keyframes')) {
+      const name = header.replace(/^@keyframes\s+/, '').trim()
+      if (!name.startsWith('dbq-')) selectors.push(`@keyframes ${name}`)
+    } else if (header.startsWith('@')) {
       selectors.push(...collectRuleSelectors(inner))
     } else if (header !== '') {
       selectors.push(...header.split(',').map(part => part.trim()).filter(Boolean))

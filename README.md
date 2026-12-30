@@ -4,7 +4,7 @@
 [![license](https://img.shields.io/npm/l/dsh-connect-doubao.svg)](./LICENSE)
 [![dshfind](https://img.shields.io/badge/dshmarket-dshfind-blueviolet)](https://dshfind.dev)
 
-> **1.0.1 正式版**：把**豆包（Doubao）官方 CLI** 接入 DeepSeek Harness。多模型对话、提示词模拟工具调用、推理强度档位、模型目录与 Seedream 生图全部走官方 CLI（`@bytedance/doubao-cli`）；Cookie 会话只用于**额度卡片**与**每日签到**（纯 Cookie HTTP）。对话框提供**模型倍率标签**、**积分余额胶囊**与可按模型查看的**模型调用积分消耗明细**。1.0.1 修复了卡片内扫码登录二维码偶发不显示及失败无报错提示的问题。仅支持 Windows x64。
+> **2.0.0 正式版**：把**豆包（Doubao）官方 CLI** 完整接入 DeepSeek Harness。支持多模型对话与工作区 `Read` 入站读图、提示词模拟工具调用、推理强度档位与常驻 ACP 会话池（附 `-p` 兜底）；映射全部 **31 项上游在线技能**并提供最多 **10 个原生 DSH 工具**、多模态产物落盘引擎、跨设备云端会话管理、CLI 守护服务控制与健康诊断、DSH 0.4 路由准入守卫、7 天持久化积分账本，以及全新 **4-Tab 设置控制台**与**三层对话框小卡片**（积分胶囊、方案 A 防重复填入悬浮面板、条件上下文条）。仅支持 Windows x64。
 
 ![豆包卡片：额度面板与模型清单](docs/assets/dsh-connect-doubao-quota-card.png)
 
@@ -34,7 +34,14 @@
 
 ---
 
-## 2. 功能特性（1.0.0）
+## 2. 功能特性（2.0.0）
+
+### 2.0.0 重点新增
+- **入站多模态读图桥接**：除 `image-gen` 外的所有模型均声明 `input: ['text', 'image']` 并接入宿主 `attachments` 服务；通过 `src/doubao-image-input.ts` 将 base64 图片按 SHA-256 去重落盘到 `cliWorkdir()/uploads`（上限 20 MB、保留 7 天），由 CLI 自带 `Read` 工具读取，ACP 仅放行工作区内只读 `Read` 权限。
+- **31 项官方在线技能与最多 10 个原生 DSH 工具**：按 7 组权限管理——创意/MediaKit/办公 3 组默认开启（`doubao_generate_image`、`doubao_generate_video`、`doubao_generate_music`、`doubao_visualize`、`doubao_mediakit`、`doubao_office_doc`），飞书套件/真实浏览器自动化/云端定时任务/礼品卡兑换 4 组默认关闭按需勾选（`doubao_lark_action`、`doubao_browser_agent`、`doubao_cron`、`doubao_redeem_gift_card`，其中礼品卡强制两步确认）。配套多模态产物落盘引擎（`src/doubao-artifacts.ts`）。
+- **4-Tab 设置控制台与三层对话框小卡片**：设置页升级为 Bento 摘要头 + 4-Tab（概览与额度 / 模型与倍率 / 能力与偏好 / 登录与运维）并注入自定义导航图标；对话框升级为 L1 积分胶囊（非豆包模型默认隐藏、可选迷你图标）+ L1b 模型窗口/读图徽章 + L2 3-Tab 悬浮小卡片（Pin、卡内签到、2×3 方案 A 防重复填入快捷模板、动态 ACP 指令与云端会话摘要）+ L3 条件上下文条（任务中止/Plan 审批/Goal 终止/余额告急）。
+- **跨设备云端会话与 CLI 守护服务运维**：支持云端会话列表、Markdown 摘要导出插入、重命名、删除及 Plan/Goal 审批；支持后台服务启停重启与一键健康诊断。
+- **安全与持久化加固**：全路由升级 DSH 0.4 `auth: 'required'` 与 `ctx.connection.admit` 软准入守卫；积分账本持久化 7 天 / 300 条（`~/.dsh/dsh-connect-doubao-points-ledger.json`）；签到补齐 `msToken` / `web_tab_id`，识别 `710010702`（`client_required`）并收敛失败详情为纯数字错误码。
 
 ### 对话、工具与速度
 - **官方 CLI 模型目录与逐模型推理档位**：从 `doubao model list --json` 拉取模型清单与各模型声明的 `efforts`（如 `low/medium/high/xhigh/max`），选择器只提供该模型真正支持的档位。包含豆包系模型以及 `person-*` 第三方模型（DeepSeek、Kimi、Qwen、GLM、MiniMax 等，具体以账号菜单为准）。
@@ -126,6 +133,11 @@ dsh plugin --profile desktop add "E:\path\to\dsh-connect-doubao"
 | `toolEmulation` | `true` | 提示词模拟工具调用（`doubao-tool` 围栏 → `tool_calls`），关闭后模型不接收工具契约 |
 | `autoCheckin` | `false` | 开启每天自动签到（北京时间 09:00 后，每小时最多 1 次，每天最多 3 次） |
 | `profileDir` | `""`（自动探测） | 指定豆包客户端 `User Data` 目录（仅用于读取本地菜单缓存中的上下文窗口与倍率标签） |
+| `showNonDoubaoTrigger` | `false` | 非豆包模型下是否在对话框右侧显示迷你豆包技能图标（默认完全隐藏） |
+| `lowPointsThresholdPercent` | `10` | 低余额高亮提醒阈值百分比（范围 `5–30`） |
+| `enabledSkillGroups` | `["creative","mediakit","office"]` | 启用的上游技能分组（可选：`creative` / `mediakit` / `office` / `lark` / `browser` / `cron` / `giftcard`） |
+| `extraSkillDirs` | `[]` | 额外透传给 CLI 的本地 `--skill-dir` 目录列表 |
+| `acpDefaultMode` | `"default"` | ACP 默认执行模式（`default` 或 `plan`） |
 
 ### 常用环境变量
 
@@ -162,6 +174,11 @@ DSH (pi-ai / LlmAdapter)
 - `GET /stats`、`POST /stats`：插件运行统计读取与清零。
 - `GET /points-usage`、`POST /points-usage`：模型调用积分消耗账本读取 / 清空记录。
 - `GET|POST /cli`：官方豆包 CLI 登录状态查询与卡片内扫码登录控制。
+- `GET|POST /acp-pool`：常驻 ACP 热池状态快照、动态指令列表与重置。
+- `GET /skills`：实时查询官方在线技能与本地 `--skill-dir` 技能清单。
+- `GET|POST /tasks`：长耗时任务进度、中止与 Plan/Goal 审批状态。
+- `GET|POST /cloud-sessions`：跨设备云端会话列表、导出摘要、重命名、删除与 Plan/Goal 操作。
+- `GET|POST /system`：CLI 守护服务状态控制（启停重启）与一键健康诊断。
 
 ---
 
@@ -196,7 +213,7 @@ node scripts/validate-submission.mjs
 node scripts/publish-checklist.mjs
 ```
 
-当前测试基线：**28 个测试文件、281 个测试全部通过**（所有推理与 HTTP 上游在测试中用假子进程或 mock 隔离，单元测试不访问真实个人 Cookie，也不读写真实状态文件）。详细架构与实测数据见 **[docs/CLI-UPSTREAM.md](./docs/CLI-UPSTREAM.md)**，逐版本变更见 **[CHANGELOG.md](./CHANGELOG.md)**。
+当前测试基线：**32 个测试文件、320 个测试全部通过**（含 **318 个中英双语 locale 键**；所有推理与 HTTP 上游在测试中用假子进程或 mock 隔离，单元测试不访问真实个人 Cookie，也不读写真实状态文件）。详细架构与实测数据见 **[docs/CLI-UPSTREAM.md](./docs/CLI-UPSTREAM.md)**，逐版本变更见 **[CHANGELOG.md](./CHANGELOG.md)**。
 
 ---
 

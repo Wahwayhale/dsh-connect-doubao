@@ -111,6 +111,24 @@ describe('auto checkin scheduler', () => {
     handle.dispose()
   })
 
+  it('stops the day on client_required (710010702) without hourly retries', async () => {
+    const signin = vi.fn().mockResolvedValue({
+      ok: false, alreadySigned: false, rewardAmount: 0, continuousDays: null,
+      date: null, reason: 'client_required', detail: 'code 710010702',
+    })
+    let now = BEIJING_10AM
+    const handle = registerAutoCheckin({ enabled: () => true, signin, now: () => now })
+    await handle.tick()
+    expect(handle.state().done).toBe(true)
+    expect(handle.state().outcome).toBe('failed')
+    expect(handle.state().reason).toBe('client_required')
+
+    now += 2 * HOUR
+    await handle.tick()
+    expect(signin).toHaveBeenCalledTimes(1)
+    handle.dispose()
+  })
+
   it('gives up after the attempt cap', async () => {
     let now = BEIJING_10AM
     const signin = vi.fn().mockResolvedValue({

@@ -1,95 +1,114 @@
 /**
- * The Doubao quota + model card, rendered into the host's Plugin
- * configuration surface.
+ * The Doubao connection & control center card, rendered into DSH Settings
+ * (`settings.section` & `plugins.*.config`).
  *
- * SCOPE (deliberately narrow): two quota bars with reset countdowns, the plan
- * name, the account status line, a manual refresh button, four
- * distinct error states, and the model checklist. No account pool, no region
- * tabs, no credit multipliers, no check-in.
+ * Architecture: Top Bento Overview Header + 4 Segmented Tabs:
+ *   1. Overview & Quota (quota bars, balance split, daily/auto check-in, session stats, account status)
+ *   2. Models & Multipliers (search, vendor filters, 2-col capability grid, save bar)
+ *   3. Upstream Capabilities & Preferences (official skill groups, tool emulation, mini-card prefs)
+ *   4. Auth & Ops (official Doubao CLI QR login, cookie session, live ACP warm pool monitor)
  *
- * THE ONE HONESTY REQUIREMENT: Doubao is content-driven. The request body
- * carries `bot_id`, never a model id — the server picks the model after reading
- * the prompt (see `../doubao-catalog.ts`). So the checklist does NOT choose a
- * model. Ticking an entry decides whether that ENTRY appears in DSH's model
- * picker. Every label in the model block says so, because a checklist that
- * looked like model selection would be a lie the user acts on.
- *
- * SECURITY: this component renders only the allow-listed fields of
- * `DoubaoQuotaView` / `DoubaoCatalogView`. It never reads, stores or displays a
- * cookie, token or account id, and it never reads a setting other than the
- * ticked model ids.
+ * SECURITY: renders only allow-listed numeric/status fields; never reads or displays cookies/tokens.
+ * ZERO POLLING ON MOUNT: reads each endpoint once on open and stays idle until user action.
  *
  * @module dsh-connect-doubao/client-card
  */
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { useCallback, useEffect, useMemo, useState } from 'react'
 import type { ReactElement } from 'react'
 import {
-  DOUBAO_CATALOG_PATH,
-  DOUBAO_ENABLED_MODELS_FIELD,
-  DOUBAO_QUOTA_PATH,
-  DOUBAO_SAVE_PATH,
+  ALL_SKILL_GROUPS,
+  DEFAULT_ENABLED_SKILL_GROUPS,
+  DOUBAO_ACP_DEFAULT_MODE_FIELD,
+  DOUBAO_ACP_POOL_PATH,
   DOUBAO_AUTH_PATH,
   DOUBAO_AUTO_CHECKIN_FIELD,
+  DOUBAO_CATALOG_PATH,
   DOUBAO_CHECKIN_PATH,
   DOUBAO_CLI_PATH,
+  DOUBAO_CLOUD_SESSIONS_PATH,
+  DOUBAO_ENABLED_MODELS_FIELD,
+  DOUBAO_ENABLED_SKILL_GROUPS_FIELD,
+  DOUBAO_EXTRA_SKILL_DIRS_FIELD,
+  DOUBAO_LOW_POINTS_THRESHOLD_FIELD,
+  DOUBAO_QUOTA_PATH,
+  DOUBAO_SAVE_PATH,
+  DOUBAO_SHOW_NON_DOUBAO_TRIGGER_FIELD,
+  DOUBAO_SKILLS_PATH,
   DOUBAO_STATS_PATH,
-  autoCheckinOf,
-  classifyQuotaView,
-  clampPercent,
-  enabledModelIdsOf,
+  DOUBAO_SYSTEM_PATH,
   DOUBAO_TOOL_EMULATION_FIELD,
-  toolEmulationOf,
-  formatCountdown,
+  acpDefaultModeOf,
+  autoCheckinOf,
+  clampPercent,
+  classifyQuotaView,
+  enabledModelIdsOf,
+  enabledSkillGroupsOf,
+  extraSkillDirsOf,
   formatCompactTokens,
+  formatContextWindow,
+  formatCountdown,
+  lowPointsThresholdOf,
+  showNonDoubaoTriggerOf,
+  toolEmulationOf,
 } from './contract.ts'
 import type {
+  AcpPoolStatusView,
+  CliDiagnosticReportView,
+  CliServiceStatusView,
+  CloudSessionEntry,
+  CloudSessionExportView,
+  CloudSessionsListView,
   DoubaoAccountState,
   DoubaoAuthView,
   DoubaoCatalogView,
-  DoubaoModelEntry,
   DoubaoCheckinView,
   DoubaoCliView,
+  DoubaoModelEntry,
   DoubaoQuotaView,
-  DoubaoStatsView,
   DoubaoSignedInView,
+  DoubaoSkillGroupId,
+  DoubaoSkillsView,
+  DoubaoStatsView,
 } from './contract.ts'
 import type { DoubaoCardKey, Translate } from './locales.ts'
 import { DOUBAO_CARD_CSS } from './styles.ts'
 import { setDoubaoCatalogSnapshot } from './DoubaoCatalogStore.ts'
+import { computePointsBalance, formatPointsNumber, setDoubaoComposerPrefs } from './DoubaoPointsControl.tsx'
+import { insertPromptIntoComposer } from './composer-insert.ts'
+import {
+  CheckCircleIcon,
+  DoubaoBrandIcon,
+  EyeVisionIcon,
+  GiftCheckinIcon,
+  SearchIcon,
+  ShieldCheckIcon,
+  SlidersIcon,
+  SparkPointsIcon,
+  TerminalCliIcon,
+  ZapBoltIcon,
+} from './icons.tsx'
 
 /** How often the local clock ticks, so countdowns move without any request. */
 const TICK_MS = 1000
 
-/**
- * Props the slot delivers.
- *
- * Both members are OPTIONAL on purpose and the card is written to work with
- * neither: `t` falls back to the key, and with no `settingsScope` the model
- * block renders read-only. A host line that provides only one of the two seats
- * must still get a working card rather than a blank slot.
- */
+const LOW_THRESHOLD_OPTIONS = [5, 10, 15, 20, 30] as const
+
+type SettingsTab = 'overview' | 'models' | 'capabilities' | 'system'
+type VendorFilter = 'all' | 'doubao' | 'deepseek' | 'kimi' | 'qwen' | 'glm' | 'image' | 'other'
+
 export interface DoubaoCardInjected {
   t: Translate
   settingsScope?: {
     getSnapshot(): { status: string; value?: unknown; writable: boolean }
     subscribe(listener: () => void): () => void
-    /** Whether the Host accepted the write; `void` on older lines. */
     set(field: string, value: unknown): Promise<boolean | void>
   }
 }
 
-/** Props as received from the Plugin configuration slot. */
 export type DoubaoCardProps = Partial<DoubaoCardInjected> & { view?: string }
 
 type T = (key: DoubaoCardKey, vars?: Record<string, string | number>) => string
 
-/**
- * Fallback translator: renders the key itself.
- *
- * Better than throwing. If the locale registration failed, the card still shows
- * its structure (bars, state dot, controls) with visible key names, which is
- * diagnosable — a thrown render would blank the slot and hide the failure.
- */
 const fallbackT: T = key => key
 
 /** Inject the stylesheet once per document. */
@@ -97,22 +116,18 @@ function useCardStyles(): void {
   useEffect(() => {
     if (typeof document === 'undefined') return
     const id = 'dbq-card-styles'
-    if (document.getElementById(id) !== null) return
-    const el = document.createElement('style')
-    el.id = id
-    el.textContent = DOUBAO_CARD_CSS
-    document.head?.appendChild(el)
+    let el = document.getElementById(id) as HTMLStyleElement | null
+    if (el === null) {
+      el = document.createElement('style')
+      el.id = id
+      document.head?.appendChild(el)
+    }
+    if (el.textContent !== DOUBAO_CARD_CSS) {
+      el.textContent = DOUBAO_CARD_CSS
+    }
   }, [])
 }
 
-/**
- * Header every write carries.
- *
- * Not a secret: it makes the request non-simple, so a hostile page cannot send
- * it without a CORS preflight — which these routes never approve. Without it the
- * host rejects the write, which is exactly what should happen to a cross-site
- * request that has no business flipping settings.
- */
 const WRITE_HEADERS = { 'x-dsh-doubao-write': '1' } as const
 
 async function readQuotaResponse(response: Response): Promise<DoubaoQuotaView> {
@@ -126,10 +141,6 @@ async function readQuotaResponse(response: Response): Promise<DoubaoQuotaView> {
   return (await response.json()) as DoubaoQuotaView
 }
 
-/**
- * GET the quota view. Throws with the route error message on HTTP/network failure
- * so the card can distinguish a loading or route error from a DPAPI failure.
- */
 async function fetchQuota(signal: AbortSignal): Promise<DoubaoQuotaView> {
   const response = await fetch(DOUBAO_QUOTA_PATH, {
     method: 'GET',
@@ -140,7 +151,6 @@ async function fetchQuota(signal: AbortSignal): Promise<DoubaoQuotaView> {
   return readQuotaResponse(response)
 }
 
-/** Explicit refresh. The host coalesces repeated clicks. */
 async function refreshQuota(signal?: AbortSignal): Promise<DoubaoQuotaView> {
   const response = await fetch(DOUBAO_QUOTA_PATH, {
     method: 'POST',
@@ -151,13 +161,10 @@ async function refreshQuota(signal?: AbortSignal): Promise<DoubaoQuotaView> {
   return readQuotaResponse(response)
 }
 
-/**
- * Read today's sign-in state. Never throws — a failed read renders as
- * `unknown`, which is what the card shows instead of a wrong "not signed in".
- */
-async function fetchCheckin(signal?: AbortSignal): Promise<DoubaoCheckinView | undefined> {
+async function fetchCheckin(signal?: AbortSignal, force = false): Promise<DoubaoCheckinView | undefined> {
   try {
-    const response = await fetch(DOUBAO_CHECKIN_PATH, {
+    const url = force ? `${DOUBAO_CHECKIN_PATH}?force=1` : DOUBAO_CHECKIN_PATH
+    const response = await fetch(url, {
       method: 'GET',
       credentials: 'same-origin',
       ...(signal === undefined ? {} : { signal }),
@@ -170,12 +177,6 @@ async function fetchCheckin(signal?: AbortSignal): Promise<DoubaoCheckinView | u
   }
 }
 
-/**
- * Sign in for today.
- *
- * The host route demands the write header, so a cross-site page cannot trigger
- * it. Idempotent upstream: pressing twice grants nothing extra.
- */
 async function postSignin(): Promise<DoubaoSignedInView> {
   const response = await fetch(DOUBAO_CHECKIN_PATH, {
     method: 'POST',
@@ -192,7 +193,6 @@ async function postSignin(): Promise<DoubaoSignedInView> {
   return (await response.json()) as DoubaoSignedInView
 }
 
-/** Opening settings reads the host snapshot. Only the refresh button requests an update. */
 async function fetchCatalog(force: boolean): Promise<DoubaoCatalogView | undefined> {
   const response = await fetch(DOUBAO_CATALOG_PATH, {
     method: force ? 'POST' : 'GET',
@@ -203,7 +203,6 @@ async function fetchCatalog(force: boolean): Promise<DoubaoCatalogView | undefin
   return (await response.json()) as DoubaoCatalogView
 }
 
-/** Read runtime session & token statistics. Never throws. */
 async function fetchStats(signal?: AbortSignal): Promise<DoubaoStatsView | undefined> {
   const response = await fetch(DOUBAO_STATS_PATH, {
     method: 'GET',
@@ -215,7 +214,6 @@ async function fetchStats(signal?: AbortSignal): Promise<DoubaoStatsView | undef
   return (await response.json()) as DoubaoStatsView
 }
 
-/** Reset runtime session & token statistics on the host. */
 async function resetStatsRequest(): Promise<DoubaoStatsView | undefined> {
   const response = await fetch(DOUBAO_STATS_PATH, {
     method: 'POST',
@@ -227,6 +225,38 @@ async function resetStatsRequest(): Promise<DoubaoStatsView | undefined> {
   return (await response.json()) as DoubaoStatsView
 }
 
+async function fetchAcpPool(signal?: AbortSignal): Promise<AcpPoolStatusView | undefined> {
+  try {
+    const response = await fetch(DOUBAO_ACP_POOL_PATH, {
+      method: 'GET',
+      credentials: 'same-origin',
+      ...(signal === undefined ? {} : { signal }),
+      headers: { accept: 'application/json' },
+    })
+    if (!response.ok) return undefined
+    const data = (await response.json()) as AcpPoolStatusView
+    return typeof data.activeCount === 'number' ? data : undefined
+  } catch {
+    return undefined
+  }
+}
+
+async function postResetAcpPool(force: boolean): Promise<AcpPoolStatusView | undefined> {
+  try {
+    const response = await fetch(DOUBAO_ACP_POOL_PATH, {
+      method: 'POST',
+      credentials: 'same-origin',
+      headers: { 'Content-Type': 'application/json', accept: 'application/json', ...WRITE_HEADERS },
+      body: JSON.stringify({ action: 'reset', force }),
+    })
+    if (!response.ok) return undefined
+    const data = (await response.json()) as AcpPoolStatusView
+    return typeof data.activeCount === 'number' ? data : undefined
+  } catch {
+    return undefined
+  }
+}
+
 function formatLatencyMs(ms: number | null): string {
   if (ms === null || !Number.isFinite(ms)) return '--'
   if (ms >= 1000) return `${(ms / 1000).toFixed(2)}s`
@@ -236,6 +266,27 @@ function formatLatencyMs(ms: number | null): string {
 function formatRatePercent(rate: number | null): string {
   if (rate === null || !Number.isFinite(rate)) return '--'
   return `${Math.round(rate * 100)}%`
+}
+
+function formatIdleShort(ms: number): string {
+  const sec = Math.max(0, Math.round(ms / 1000))
+  if (sec < 60) return `${sec}s`
+  return `${Math.floor(sec / 60)}m`
+}
+
+/** Classify a catalog model into a vendor filter bucket. */
+export function classifyModelVendor(model: Pick<DoubaoModelEntry, 'id' | 'name'>): Exclude<VendorFilter, 'all'> {
+  const id = model.id.toLowerCase()
+  const name = model.name.toLowerCase()
+  if (id === 'image-gen' || id.includes('image-gen') || name.includes('生图') || name.includes('seedream')) return 'image'
+  if (id.includes('deepseek') || name.includes('deepseek')) return 'deepseek'
+  if (id.includes('kimi') || name.includes('kimi')) return 'kimi'
+  if (id.includes('qwen') || name.includes('qwen')) return 'qwen'
+  if (id.includes('glm') || name.includes('glm')) return 'glm'
+  if (id === '9' || id === '4' || id === '0' || id === '3' || id === '5' || id.startsWith('seed-') || name.includes('豆包') || name.includes('doubao') || name === 'auto') {
+    return 'doubao'
+  }
+  return 'other'
 }
 
 /** Human-readable auto-checkin status line under the toggle (pure & testable). */
@@ -258,14 +309,6 @@ export function autoCheckinStatusText(
   return { text: t('checkin.auto.pending'), error: false }
 }
 
-/**
- * The trailing half of a bar's meta line: when the instant is known, when it
- * is not, or why it is not.
- *
- * "Not started yet" is not the same statement as "unknown": Doubao opens a
- * weekly window on first use, and saying 「开始使用后计时」 is the truth the app
- * itself shows, while 「重置时间未知」 would read as a server problem.
- */
 function instantLabel(t: T, resetsInMs: number | null | undefined, kind: 'reset' | 'expire'): string {
   if (resetsInMs !== null && resetsInMs !== undefined) {
     return kind === 'expire'
@@ -275,20 +318,14 @@ function instantLabel(t: T, resetsInMs: number | null | undefined, kind: 'reset'
   return t('quota.resetUnknown')
 }
 
-/** One quota bar: label, used percent, bar, reset countdown. */
 function QuotaBar(props: {
   label: string
   usedPercent: number | undefined
-  /** Absolute instant, so the countdown ticks client-side without a request. */
   resetsAt: number | null | undefined
-  /** Null when Doubao sent no window timestamps: the instant is unknown. */
   resetsInMs: number | null | undefined
-  /** True when the window only starts counting on first use. */
   startsOnUse?: boolean | undefined
-  /** Amounts, when the plan reports them: 「已用 782 / 1,600」 reads better than 48%. */
   usedAmount?: number | null | undefined
   totalAmount?: number | null | undefined
-  /** What the instant means: a rolling reset, or a grant expiring. */
   instantKind?: 'reset' | 'expire'
   t: T
   now: number
@@ -305,9 +342,6 @@ function QuotaBar(props: {
     )
   }
   const used = clampPercent(usedPercent)
-  // The gauge answers "how much is left", so it fills with what remains and the
-  // numbers beside it say the same thing: a bar that fills as it empties is a
-  // reading error waiting to happen.
   const percent = clampPercent(100 - used)
   const instantMs =
     resetsAt !== null && resetsAt !== undefined && resetsAt > 0 ? Math.max(0, resetsAt - now) : null
@@ -316,18 +350,11 @@ function QuotaBar(props: {
     totalAmount !== null && totalAmount !== undefined && totalAmount > 0
       ? Math.max(0, totalAmount - (usedAmount ?? 0))
       : null
-  // Keyed on what is LEFT: nearly empty is the warning state now that the bar
-  // measures remaining, not consumed.
   const tone = percent <= 0 ? ' dbq-full' : percent <= 20 ? ' dbq-warn' : ''
-  // The countdown is recomputed from the host's absolute reset instant rather
-  // than by decrementing the host's remaining ms, so a stale payload cannot
-  // drift: a tab left open for an hour still shows the true remaining time.
   return (
     <div className="dbq-row">
       <div className="dbq-row-head">
         <span className="dbq-label">{label}</span>
-        {/* One loud number per row — what is LEFT — instead of a line that
-            carried the figure, the percentage and the countdown at once. */}
         <span className="dbq-figure">
           {remainingAmount !== null
             ? t('quota.remainingAmount', {
@@ -363,22 +390,18 @@ function QuotaBar(props: {
   )
 }
 
-/** Tier number → its label. Doubao's `need_deep_think` is 0 / 1 / 3. */
-function tierLabel(tier: number, t: T): string | undefined {
-  if (tier === 0) return t('models.tierFast')
-  if (tier === 1) return t('models.tierThink')
-  if (tier === 3) return t('models.tierExpert')
-  return undefined
-}
-
 /**
  * Official Doubao CLI model-backend status + QR login block.
  *
- * Kept as its own component so its hooks never shift `DoubaoQuotaCard`'s hook
- * order, and polls ONLY while a QR login is pending (`loginPending === true`).
+ * Kept as its own exported component so standalone tests (`tests/cli-login.test.ts`)
+ * and hook order remain completely isolated; polls ONLY while `loginPending === true`.
  */
-export function DoubaoCliSection(props: { t: T; canWrite: boolean }): ReactElement {
-  const { t, canWrite } = props
+export function DoubaoCliSection(props: {
+  t: T
+  canWrite: boolean
+  onStatusChange?: (view: DoubaoCliView) => void
+}): ReactElement {
+  const { t, canWrite, onStatusChange } = props
   const [view, setView] = useState<DoubaoCliView | undefined>(undefined)
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState<string | null>(null)
@@ -391,14 +414,14 @@ export function DoubaoCliSection(props: { t: T; canWrite: boolean }): ReactEleme
       })
       if (!response.ok) throw new Error(`HTTP ${String(response.status)}`)
       const data = await response.json() as DoubaoCliView
-      // Ignore malformed/foreign route responses instead of clobbering state.
       if (typeof data.loginPending !== 'boolean') return
       setView(data)
+      onStatusChange?.(data)
       setError(null)
     } catch (err: unknown) {
       setError((err as Error)?.message ?? 'unknown')
     }
-  }, [])
+  }, [onStatusChange])
 
   useEffect(() => { void load() }, [load])
 
@@ -423,12 +446,13 @@ export function DoubaoCliSection(props: { t: T; canWrite: boolean }): ReactEleme
         throw new Error(`HTTP ${String(response.status)}`)
       }
       setView(data)
+      onStatusChange?.(data)
     } catch (err: unknown) {
       setError((err as Error)?.message ?? 'unknown')
     } finally {
       setBusy(false)
     }
-  }, [])
+  }, [onStatusChange])
 
   const stageText = (() => {
     switch (view?.stage) {
@@ -444,13 +468,16 @@ export function DoubaoCliSection(props: { t: T; canWrite: boolean }): ReactEleme
   return (
     <div className="dbq-section">
       <div className="dbq-section-title">
-        <span>{t('cli.title')}</span>
+        <span className="dbq-section-title-left">
+          <TerminalCliIcon size={14} />
+          <span>{t('cli.title')}</span>
+        </span>
         <span className="dbq-count">
           {view === undefined ? t('cli.unknown') : view.loggedIn ? t('cli.loggedIn') : t('cli.signedOut')}
         </span>
       </div>
       <div className="dbq-state">
-        <span className={`dbq-dot${view?.loggedIn ? '' : ' dbq-warn'}`} />
+        <span className={`dbq-dot${view?.loggedIn ? ' dbq-ok' : ' dbq-warn'}`} />
         <span className="dbq-state-text">
           {view?.loggedIn ? t('cli.loggedIn') : loginPending ? (stageText ?? t('cli.logging')) : t('cli.signedOut')}
         </span>
@@ -460,18 +487,18 @@ export function DoubaoCliSection(props: { t: T; canWrite: boolean }): ReactEleme
       )}
       <div className="dbq-note">{t('cli.note')}</div>
       {loginPending && (
-        <div style={{ margin: '8px 0' }}>
+        <div className="dbq-qr-panel">
           {view?.qrDataUrl != null && view.qrDataUrl !== '' ? (
             <img
               src={view.qrDataUrl}
               alt={t('cli.title')}
-              style={{ width: 200, height: 200, display: 'block', background: '#ffffff', padding: 4, borderRadius: 8 }}
+              className="dbq-qr-img"
             />
           ) : (
             <div className="dbq-note">{stageText ?? t('cli.stagePreparing')}</div>
           )}
           {stageText !== null && view?.qrDataUrl != null && view.qrDataUrl !== '' && (
-            <div className="dbq-note" style={{ fontWeight: 600 }}>{stageText}</div>
+            <div className="dbq-label">{stageText}</div>
           )}
           <div className="dbq-note">{t('cli.qrHint')}</div>
         </div>
@@ -505,17 +532,34 @@ export function DoubaoCliSection(props: { t: T; canWrite: boolean }): ReactEleme
         ) : null}
       </div>
       {view?.detail != null && view.detail !== '' && (
-        <div className="dbq-error" style={{ display: 'block', marginTop: 6, whiteSpace: 'pre-wrap' }}>{view.detail}</div>
+        <div className="dbq-error">{view.detail}</div>
       )}
-      {error !== null && <div className="dbq-error" style={{ display: 'block', marginTop: 4 }}>{error}</div>}
+      {error !== null && <div className="dbq-error">{error}</div>}
     </div>
   )
 }
+
+const SAFE_SKILL_SET = new Set<DoubaoSkillGroupId>(DEFAULT_ENABLED_SKILL_GROUPS)
+
+const VENDOR_FILTERS: ReadonlyArray<{ id: VendorFilter; labelKey: DoubaoCardKey }> = [
+  { id: 'all', labelKey: 'models.vendorAll' },
+  { id: 'doubao', labelKey: 'models.vendorDoubao' },
+  { id: 'deepseek', labelKey: 'models.vendorDeepSeek' },
+  { id: 'kimi', labelKey: 'models.vendorKimi' },
+  { id: 'qwen', labelKey: 'models.vendorQwen' },
+  { id: 'glm', labelKey: 'models.vendorGlm' },
+  { id: 'image', labelKey: 'models.vendorImage' },
+  { id: 'other', labelKey: 'models.vendorOther' },
+]
 
 export function DoubaoQuotaCard(props: DoubaoCardProps): ReactElement {
   const t = (props.t ?? fallbackT) as T
   const scope = props.settingsScope
   useCardStyles()
+
+  const [activeTab, setActiveTab] = useState<SettingsTab>('overview')
+  const [modelSearch, setModelSearch] = useState('')
+  const [vendorFilter, setVendorFilter] = useState<VendorFilter>('all')
 
   const [quota, setQuota] = useState<DoubaoQuotaView | undefined>(undefined)
   const [quotaLoading, setQuotaLoading] = useState(true)
@@ -525,24 +569,17 @@ export function DoubaoQuotaCard(props: DoubaoCardProps): ReactElement {
   const [statsBusy, setStatsBusy] = useState(false)
   const [catalog, setCatalog] = useState<DoubaoCatalogView | undefined>(undefined)
   const [catalogBusy, setCatalogBusy] = useState(false)
-  /** Ticking `settingsScope` bumps this so the model block re-reads the snapshot. */
   const [settingsRevision, setSettingsRevision] = useState(0)
-  /** Only set once the settings write has been read back and confirmed. */
   const [saved, setSaved] = useState(false)
   const [saveError, setSaveError] = useState<string | null>(null)
   const [checkin, setCheckin] = useState<DoubaoCheckinView | undefined>(undefined)
   const [checkinBusy, setCheckinBusy] = useState(false)
   const [checkinNotice, setCheckinNotice] = useState<string | null>(null)
+  const [cliSummary, setCliSummary] = useState<DoubaoCliView | undefined>(undefined)
+  const [acpPool, setAcpPool] = useState<AcpPoolStatusView | undefined>(undefined)
+  const [poolBusy, setPoolBusy] = useState(false)
+  const [prefError, setPrefError] = useState<string | null>(null)
 
-  /**
-   * The settings snapshot, used ONLY as a fallback.
-   *
-   * The authoritative copy is now the plugin's own file, read through
-   * `DOUBAO_SAVE_PATH` below: this plugin's fiber never reaches ACTIVE on DSH
-   * 0.2.1, so the host neither lists nor writes its namespace (`No configurable
-   * plugin entry`). A snapshot that cannot see a save is worse than no
-   * snapshot, hence the file wins when both are available.
-   */
   const scopedValue = useMemo(() => {
     if (scope === undefined) return undefined
     try {
@@ -552,7 +589,6 @@ export function DoubaoQuotaCard(props: DoubaoCardProps): ReactElement {
     }
   }, [scope, settingsRevision])
 
-  /** Settings as persisted by the plugin itself. `undefined` = not read yet. */
   const [stored, setStored] = useState<unknown>(undefined)
   const [storeError, setStoreError] = useState<string | null>(null)
 
@@ -562,10 +598,9 @@ export function DoubaoQuotaCard(props: DoubaoCardProps): ReactElement {
       if (!response.ok) throw new Error(`HTTP ${String(response.status)}`)
       const body = await response.json() as { value?: unknown }
       setStored(body.value)
+      setDoubaoComposerPrefs(body.value)
       setStoreError(null)
     } catch (error: unknown) {
-      // Falling back rather than failing: an older host without this route
-      // still renders, at the cost of not seeing filesystem-persisted values.
       setStoreError((error as Error)?.message ?? 'unknown error')
       setStored(scope === undefined ? undefined : scopedValue)
     }
@@ -574,37 +609,23 @@ export function DoubaoQuotaCard(props: DoubaoCardProps): ReactElement {
   useEffect(() => { void loadSettings() }, [loadSettings])
 
   const configured = stored ?? scopedValue
-
-  /**
-   * Writes go through the plugin's own endpoint, so they do NOT depend on the
-   * host's `writable` flag — that flag is exactly what was false here.
-   */
   const canWrite = stored !== undefined || storeError === null
 
-  // Re-read whenever the host announces a settings change.
   useEffect(() => {
     if (scope === undefined) return
     return scope.subscribe(() => setSettingsRevision(value => value + 1))
   }, [scope])
 
-  // ---- a local clock: countdowns tick every second, zero requests ----
-  //
-  // The host sends absolute instants, so "time until reset/expiry" is pure
-  // subtraction. Refreshing once a second to animate a countdown would be both
-  // slower and rude to the endpoint.
   const [now, setNow] = useState<number>(() => Date.now())
   useEffect(() => {
     const timer = setInterval(() => setNow(Date.now()), TICK_MS)
     return () => clearInterval(timer)
   }, [])
 
-  // Read once on open. The clock above only updates the local countdown.
+  // Read once on open (strictly zero background polling in the settings card).
   useEffect(() => {
     let alive = true
     const controller = new AbortController()
-    // Quota and stats are fetched independently so a stalled upstream quota
-    // request never delays local token statistics, and a transient route error
-    // preserves the error text instead of falsifying a DPAPI failure.
     const loadQuota = async (): Promise<void> => {
       try {
         const quotaView = await fetchQuota(controller.signal)
@@ -622,15 +643,30 @@ export function DoubaoQuotaCard(props: DoubaoCardProps): ReactElement {
       const statsView = await fetchStats(controller.signal).catch(() => undefined)
       if (alive && statsView !== undefined) setStats(statsView)
     }
+    const loadCliSummary = async (): Promise<void> => {
+      try {
+        const res = await fetch(DOUBAO_CLI_PATH, { method: 'GET', signal: controller.signal, headers: { accept: 'application/json' } })
+        if (!res.ok) return
+        const data = (await res.json()) as DoubaoCliView
+        if (alive && typeof data.loginPending === 'boolean') setCliSummary(data)
+      } catch {
+        /* Safe when route absent or mocked strictly. */
+      }
+    }
+    const loadPool = async (): Promise<void> => {
+      const poolView = await fetchAcpPool(controller.signal)
+      if (alive && poolView !== undefined) setAcpPool(poolView)
+    }
     void loadQuota()
     void loadStats()
+    void loadCliSummary()
+    void loadPool()
     return () => {
       alive = false
       controller.abort()
     }
   }, [])
 
-  // ---- manual refresh ---------------------------------------------------
   const onRefresh = useCallback(async (): Promise<void> => {
     setBusy(true)
     setQuotaLoading(true)
@@ -667,10 +703,12 @@ export function DoubaoQuotaCard(props: DoubaoCardProps): ReactElement {
     }
   }, [])
 
-  // ---- daily sign-in ---------------------------------------------------
-  const loadCheckin = useCallback(async (): Promise<void> => {
-    const next = await fetchCheckin()
-    if (next !== undefined) setCheckin(next)
+  const loadCheckin = useCallback(async (force = false): Promise<void> => {
+    const next = await fetchCheckin(undefined, force)
+    if (next !== undefined) {
+      setCheckin(next)
+      if (next.state === 'signed') setCheckinNotice(null)
+    }
   }, [])
 
   const onSignin = useCallback(async (): Promise<void> => {
@@ -679,16 +717,21 @@ export function DoubaoQuotaCard(props: DoubaoCardProps): ReactElement {
     try {
       const outcome = await postSignin()
       if (!outcome.ok) {
+        const reasonKey = `checkin.reason.${outcome.reason ?? 'upstream_error'}` as DoubaoCardKey
+        const baseReason = outcome.reason !== null && outcome.reason !== undefined && t(reasonKey) !== reasonKey
+          ? t(reasonKey)
+          : t('checkin.reason.upstream_error')
+        const codeSuffix = outcome.reason === 'upstream_error' && outcome.detail !== null && /^code \d+$/.test(outcome.detail)
+          ? ` (${outcome.detail})`
+          : ''
         setCheckinNotice(t('checkin.failed', {
-          reason: t(`checkin.reason.${outcome.reason ?? 'upstream_error'}` as DoubaoCardKey),
+          reason: `${baseReason}${codeSuffix}`,
         }))
       } else if (outcome.alreadySigned) {
         setCheckinNotice(t('checkin.already'))
       } else {
         setCheckinNotice(t('checkin.success', { amount: outcome.rewardAmount }))
       }
-      // The write answers with a fresh view; fall back to a re-read so the
-      // numbers on screen always follow the sign-in that just happened.
       if (outcome.view !== undefined) setCheckin(outcome.view)
       else await loadCheckin()
     } catch {
@@ -712,7 +755,16 @@ export function DoubaoQuotaCard(props: DoubaoCardProps): ReactElement {
     }
   }, [])
 
-  // ---- catalog (the checklist's source) --------------------------------
+  const onResetAcpPool = useCallback(async (force: boolean): Promise<void> => {
+    setPoolBusy(true)
+    try {
+      const next = await postResetAcpPool(force)
+      if (next !== undefined) setAcpPool(next)
+    } finally {
+      setPoolBusy(false)
+    }
+  }, [])
+
   const loadCatalog = useCallback(async (force = false): Promise<void> => {
     setCatalogBusy(true)
     try {
@@ -728,13 +780,6 @@ export function DoubaoQuotaCard(props: DoubaoCardProps): ReactElement {
 
   useEffect(() => { void loadCatalog() }, [loadCatalog])
 
-  /**
-   * The draft: which entries are ticked.
-   *
-   * `undefined` means "no draft yet" — the card derives one from the catalog
-   * (ticking everything, so a first-time user sees a usable picker) rather than
-   * rendering an empty list that reads as a failure.
-   */
   const [draft, setDraft] = useState<Set<string> | undefined>(undefined)
 
   useEffect(() => {
@@ -750,14 +795,15 @@ export function DoubaoQuotaCard(props: DoubaoCardProps): ReactElement {
   const models: readonly DoubaoModelEntry[] = catalog?.models ?? []
   const enabledCount = draft === undefined ? 0 : draft.size
 
-  /**
-   * Whether the draft differs from what is saved.
-   *
-   * Compared as SETS of ids, so reordering the catalog never marks the card
-   * dirty, and a saved value that the current catalog does not contain does not
-   * either. Only ids present in the catalog can be toggled, so an id that has
-   * since disappeared upstream is simply ignored.
-   */
+  const filteredModels = useMemo(() => {
+    const q = modelSearch.trim().toLowerCase()
+    return models.filter((model) => {
+      if (vendorFilter !== 'all' && classifyModelVendor(model) !== vendorFilter) return false
+      if (q !== '' && !model.name.toLowerCase().includes(q) && !model.id.toLowerCase().includes(q)) return false
+      return true
+    })
+  }, [models, modelSearch, vendorFilter])
+
   const dirty = useMemo(() => {
     if (draft === undefined) return false
     const savedIds = enabledModelIdsOf(configured)
@@ -790,16 +836,6 @@ export function DoubaoQuotaCard(props: DoubaoCardProps): ReactElement {
     setSaveError(null)
   }, [])
 
-  /**
-   * Persist one settings field through the plugin's OWN endpoint.
-   *
-   * Neither `scope.set()` NOR `settings.mutate` can persist this plugin: its
-   * fiber never reaches ACTIVE on DSH 0.2.1, so the host reports
-   * `No configurable plugin entry "dsh-connect-doubao"` and drops every write.
-   * The endpoint writes a JSON file the plugin owns (write-temp-then-rename),
-   * and returns the value it now reads back — so a successful response is
-   * proof of persistence, not a claim.
-   */
   const persistField = useCallback(async (field: string, value: unknown): Promise<unknown> => {
     let response: Response
     try {
@@ -821,32 +857,18 @@ export function DoubaoQuotaCard(props: DoubaoCardProps): ReactElement {
       const reason = `${String(detail.errorName ?? '')} ${String(detail.error ?? '')}`.trim()
       throw new Error(reason === '' ? `HTTP ${String(response.status)}` : reason)
     }
-    // The endpoint returns the file's state AFTER the write, so the card can
-    // render the committed value without a second round trip.
     setStored(detail.value)
+    setDoubaoComposerPrefs(detail.value)
     setStoreError(null)
     return detail.value
   }, [])
 
-  /**
-   * Save the draft, then READ IT BACK.
-   *
-   * The endpoint reporting `ok` is the commit; the read-back only confirms the
-   * page's own snapshot caught up. Here it matters more than usual because a
-   * save discards the draft — so a snapshot that never refreshes is reported
-   * rather than silently losing the user's edits.
-   */
   const onSave = useCallback(async (): Promise<void> => {
     if (draft === undefined) return
     setBusy(true)
     setSaveError(null)
     const ids = [...draft]
     try {
-      // `persistField` resolves with the file state AFTER the write, so it is
-      // already the read-back. The old loop that polled the host snapshot is
-      // gone: it was polling a channel this plugin does not appear in, so it
-      // could only ever time out (which is what produced the false "save
-      // failed" this whole rewrite exists to remove).
       const committed = enabledModelIdsOf(await persistField(DOUBAO_ENABLED_MODELS_FIELD, ids))
       const landed = committed !== undefined && committed.length === ids.length &&
         ids.every(id => committed?.includes(id))
@@ -862,27 +884,11 @@ export function DoubaoQuotaCard(props: DoubaoCardProps): ReactElement {
     }
   }, [persistField, draft, t])
 
-  /**
-   * The tool-emulation switch.
-   *
-   * Written immediately (no Save button) because it is a single independent
-   * toggle: bundling it into the checklist's draft would make a model-selection
-   * edit and a privilege change share one commit, and the user cannot tell which
-   * one they are confirming.
-   *
-   * Read back for the same reason the checklist is: the host's write can resolve
-   * while the value never lands (see `onSave`), and silently failing to turn OFF
-   * a capability that lets a model touch files is the worse error.
-   */
-  // ---- automatic sign-in switch ----------------------------------------
   const autoOn = autoCheckinOf(configured)
   const [autoError, setAutoError] = useState<string | null>(null)
   const onToggleAuto = useCallback(async (next: boolean): Promise<void> => {
     setAutoError(null)
     try {
-      // The endpoint returns the state AFTER the write, so this is a read-back
-      // rather than a claim: a switch that silently failed to save is worse
-      // than one that reports the failure.
       const committed = autoCheckinOf(await persistField(DOUBAO_AUTO_CHECKIN_FIELD, next))
       if (committed !== next) {
         setAutoError(t('models.saveFailed', { reason: '已写入磁盘，但回读的值与提交的不一致' }))
@@ -897,8 +903,6 @@ export function DoubaoQuotaCard(props: DoubaoCardProps): ReactElement {
   const onToggleTools = useCallback(async (next: boolean): Promise<void> => {
     setToolsError(null)
     try {
-      // Same as `onSave`: the returned value IS the read-back, so no polling of
-      // a snapshot that cannot see this plugin's storage.
       const committed = toolEmulationOf(await persistField(DOUBAO_TOOL_EMULATION_FIELD, next))
       if (committed !== next) {
         setToolsError(t('models.saveFailed', { reason: '已写入磁盘，但回读的值与提交的不一致' }))
@@ -908,14 +912,270 @@ export function DoubaoQuotaCard(props: DoubaoCardProps): ReactElement {
     }
   }, [persistField, t])
 
-  // ---- session ----------------------------------------------------------
-  /**
-   * The session, read from its own route.
-   *
-   * Deliberately NOT taken from the settings snapshot: what is signed in is not
-   * a setting. The route reads the sealed session itself, so it is the only
-   * honest source for "signed in / expires in N days".
-   */
+  const enabledSkillGroups = enabledSkillGroupsOf(configured)
+  const extraSkillDirs = extraSkillDirsOf(configured)
+  const showNonDoubaoTrigger = showNonDoubaoTriggerOf(configured)
+  const lowPointsThreshold = lowPointsThresholdOf(configured)
+  const acpDefaultMode = acpDefaultModeOf(configured)
+
+  // ---- Lazy Phase 2-4 states (NEVER fetched on Overview mount!) ----
+  const [newSkillDir, setNewSkillDir] = useState('')
+  const [liveSkills, setLiveSkills] = useState<DoubaoSkillsView | undefined>(undefined)
+  const [skillsOpen, setSkillsOpen] = useState(false)
+  const [skillsBusy, setSkillsBusy] = useState(false)
+
+  const [cloudSessions, setCloudSessions] = useState<CloudSessionEntry[]>([])
+  const [cloudNextCursor, setCloudNextCursor] = useState<string | null>(null)
+  const [cloudHasMore, setCloudHasMore] = useState(false)
+  const [cloudLoaded, setCloudLoaded] = useState(false)
+  const [cloudBusy, setCloudBusy] = useState(false)
+  const [cloudQuery, setCloudQuery] = useState('')
+  const [cloudNotice, setCloudNotice] = useState<string | null>(null)
+  const [renamingId, setRenamingId] = useState<string | null>(null)
+  const [renameDraft, setRenameDraft] = useState('')
+  const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null)
+
+  const [serviceStatus, setServiceStatus] = useState<CliServiceStatusView | undefined>(undefined)
+  const [serviceBusy, setServiceBusy] = useState(false)
+  const [diagReport, setDiagReport] = useState<CliDiagnosticReportView | undefined>(undefined)
+  const [diagBusy, setDiagBusy] = useState(false)
+
+  const loadLiveSkills = useCallback(async (force = false): Promise<void> => {
+    setSkillsBusy(true)
+    try {
+      const response = await fetch(force ? `${DOUBAO_SKILLS_PATH}?force=1` : DOUBAO_SKILLS_PATH, {
+        method: 'GET',
+        headers: { accept: 'application/json' },
+      })
+      if (response.ok) {
+        const data = (await response.json()) as DoubaoSkillsView
+        if (typeof data.count === 'number') setLiveSkills(data)
+      }
+    } catch {
+      /* Older host without /skills route. */
+    } finally {
+      setSkillsBusy(false)
+    }
+  }, [])
+
+  const loadCloudSessions = useCallback(async (append = false, cursor?: string | null): Promise<void> => {
+    setCloudBusy(true)
+    try {
+      const params = new URLSearchParams({ limit: '15' })
+      if (append && cursor) params.set('cursor', cursor)
+      const response = await fetch(`${DOUBAO_CLOUD_SESSIONS_PATH}?${params.toString()}`, {
+        method: 'GET',
+        headers: { accept: 'application/json' },
+      })
+      if (response.ok) {
+        const data = (await response.json()) as CloudSessionsListView
+        if (data.ok && Array.isArray(data.sessions)) {
+          setCloudSessions((prev) => (append ? [...prev, ...data.sessions] : data.sessions))
+          setCloudNextCursor(data.nextCursor)
+          setCloudHasMore(data.hasMore)
+        }
+      }
+      setCloudLoaded(true)
+    } catch {
+      /* Older host without /cloud-sessions route. */
+    } finally {
+      setCloudBusy(false)
+    }
+  }, [])
+
+  const loadServiceStatus = useCallback(async (): Promise<void> => {
+    try {
+      const response = await fetch(DOUBAO_SYSTEM_PATH, {
+        method: 'GET',
+        headers: { accept: 'application/json' },
+      })
+      if (response.ok) {
+        const data = (await response.json()) as CliServiceStatusView
+        if (typeof data.running === 'boolean') setServiceStatus(data)
+      }
+    } catch {
+      /* Older host without /system route. */
+    }
+  }, [])
+
+  // Load Tab 4 ops panels lazily ONLY after the user switches to Auth & Ops.
+  useEffect(() => {
+    if (activeTab !== 'system') return
+    if (!cloudLoaded) void loadCloudSessions(false)
+    if (serviceStatus === undefined) void loadServiceStatus()
+  }, [activeTab, cloudLoaded, loadCloudSessions, serviceStatus, loadServiceStatus])
+
+  const onAddExtraSkillDir = useCallback(async (): Promise<void> => {
+    const clean = newSkillDir.trim()
+    if (clean === '') return
+    setPrefError(null)
+    const next = [...new Set([...extraSkillDirs, clean])]
+    try {
+      await persistField(DOUBAO_EXTRA_SKILL_DIRS_FIELD, next)
+      setNewSkillDir('')
+      if (skillsOpen) void loadLiveSkills(true)
+    } catch (error: unknown) {
+      setPrefError(t('models.saveFailed', { reason: (error as Error)?.message ?? 'unknown error' }))
+    }
+  }, [newSkillDir, extraSkillDirs, persistField, skillsOpen, loadLiveSkills, t])
+
+  const onRemoveExtraSkillDir = useCallback(async (dir: string): Promise<void> => {
+    setPrefError(null)
+    const next = extraSkillDirs.filter((d) => d !== dir)
+    try {
+      await persistField(DOUBAO_EXTRA_SKILL_DIRS_FIELD, next)
+      if (skillsOpen) void loadLiveSkills(true)
+    } catch (error: unknown) {
+      setPrefError(t('models.saveFailed', { reason: (error as Error)?.message ?? 'unknown error' }))
+    }
+  }, [extraSkillDirs, persistField, skillsOpen, loadLiveSkills, t])
+
+  const onExportCloudSession = useCallback(async (sessionId: string): Promise<void> => {
+    setCloudNotice(null)
+    setCloudBusy(true)
+    try {
+      const res = await fetch(DOUBAO_CLOUD_SESSIONS_PATH, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', accept: 'application/json', ...WRITE_HEADERS },
+        body: JSON.stringify({ action: 'export', sessionId }),
+      })
+      if (!res.ok) return
+      const data = (await res.json()) as CloudSessionExportView
+      if (data.ok && data.markdown) {
+        await insertPromptIntoComposer(data.markdown)
+        setCloudNotice(t('sessions.imported'))
+      }
+    } finally {
+      setCloudBusy(false)
+    }
+  }, [t])
+
+  const onCommitRenameSession = useCallback(async (sessionId: string): Promise<void> => {
+    const clean = renameDraft.trim()
+    if (clean === '') return
+    setCloudBusy(true)
+    try {
+      const res = await fetch(DOUBAO_CLOUD_SESSIONS_PATH, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', accept: 'application/json', ...WRITE_HEADERS },
+        body: JSON.stringify({ action: 'rename', sessionId, title: clean }),
+      })
+      if (res.ok) {
+        const data = (await res.json()) as { ok?: boolean }
+        if (data.ok) {
+          setCloudSessions((prev) => prev.map((s) => (s.sessionId === sessionId ? { ...s, title: clean } : s)))
+          setRenamingId(null)
+          setRenameDraft('')
+        }
+      }
+    } finally {
+      setCloudBusy(false)
+    }
+  }, [renameDraft])
+
+  const onDeleteCloudSession = useCallback(async (sessionId: string): Promise<void> => {
+    setCloudBusy(true)
+    try {
+      const res = await fetch(DOUBAO_CLOUD_SESSIONS_PATH, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', accept: 'application/json', ...WRITE_HEADERS },
+        body: JSON.stringify({ action: 'delete', sessionId }),
+      })
+      if (res.ok) {
+        const data = (await res.json()) as { ok?: boolean }
+        if (data.ok) {
+          setCloudSessions((prev) => prev.filter((s) => s.sessionId !== sessionId))
+          setConfirmDeleteId(null)
+        }
+      }
+    } finally {
+      setCloudBusy(false)
+    }
+  }, [])
+
+  const onRunServiceAction = useCallback(async (action: 'service-start' | 'service-stop' | 'service-restart'): Promise<void> => {
+    setServiceBusy(true)
+    try {
+      const res = await fetch(DOUBAO_SYSTEM_PATH, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', accept: 'application/json', ...WRITE_HEADERS },
+        body: JSON.stringify({ action }),
+      })
+      if (res.ok) {
+        const data = (await res.json()) as CliServiceStatusView
+        if (typeof data.running === 'boolean') setServiceStatus(data)
+      }
+    } finally {
+      setServiceBusy(false)
+    }
+  }, [])
+
+  const onRunDiagnostic = useCallback(async (): Promise<void> => {
+    setDiagBusy(true)
+    try {
+      const res = await fetch(DOUBAO_SYSTEM_PATH, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', accept: 'application/json', ...WRITE_HEADERS },
+        body: JSON.stringify({ action: 'diagnostic' }),
+      })
+      if (res.ok) {
+        const data = (await res.json()) as CliDiagnosticReportView
+        if (Array.isArray(data.notes)) {
+          setDiagReport(data)
+          if (data.service) setServiceStatus(data.service)
+        }
+      }
+    } finally {
+      setDiagBusy(false)
+    }
+  }, [])
+
+  const filteredCloudSessions = useMemo(() => {
+    const q = cloudQuery.trim().toLowerCase()
+    if (q === '') return cloudSessions
+    return cloudSessions.filter((s) => s.title.toLowerCase().includes(q) || s.sessionId.toLowerCase().includes(q))
+  }, [cloudSessions, cloudQuery])
+
+  const onToggleSkillGroup = useCallback(async (groupId: DoubaoSkillGroupId, enabled: boolean): Promise<void> => {
+    setPrefError(null)
+    const set = new Set<DoubaoSkillGroupId>(enabledSkillGroups)
+    if (enabled) set.add(groupId)
+    else set.delete(groupId)
+    try {
+      await persistField(DOUBAO_ENABLED_SKILL_GROUPS_FIELD, [...set])
+    } catch (error: unknown) {
+      setPrefError(t('models.saveFailed', { reason: (error as Error)?.message ?? 'unknown error' }))
+    }
+  }, [enabledSkillGroups, persistField, t])
+
+  const onToggleNonDoubao = useCallback(async (next: boolean): Promise<void> => {
+    setPrefError(null)
+    try {
+      await persistField(DOUBAO_SHOW_NON_DOUBAO_TRIGGER_FIELD, next)
+    } catch (error: unknown) {
+      setPrefError(t('models.saveFailed', { reason: (error as Error)?.message ?? 'unknown error' }))
+    }
+  }, [persistField, t])
+
+  const onChangeThreshold = useCallback(async (pct: number): Promise<void> => {
+    setPrefError(null)
+    try {
+      await persistField(DOUBAO_LOW_POINTS_THRESHOLD_FIELD, pct)
+    } catch (error: unknown) {
+      setPrefError(t('models.saveFailed', { reason: (error as Error)?.message ?? 'unknown error' }))
+    }
+  }, [persistField, t])
+
+  const onChangeAcpMode = useCallback(async (mode: 'default' | 'plan'): Promise<void> => {
+    setPrefError(null)
+    try {
+      await persistField(DOUBAO_ACP_DEFAULT_MODE_FIELD, mode)
+    } catch (error: unknown) {
+      setPrefError(t('models.saveFailed', { reason: (error as Error)?.message ?? 'unknown error' }))
+    }
+  }, [persistField, t])
+
+  // ---- session (cookie auth) ----
   const [auth, setAuth] = useState<DoubaoAuthView | undefined>(undefined)
   const [authLoading, setAuthLoading] = useState(true)
   const [authBusy, setAuthBusy] = useState(false)
@@ -943,7 +1203,6 @@ export function DoubaoQuotaCard(props: DoubaoCardProps): ReactElement {
     const response = await fetch(DOUBAO_AUTH_PATH, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', ...WRITE_HEADERS },
-      // The route accepts exactly this one body; anything else is a 400.
       body: JSON.stringify({ action: 'login' }),
     })
     const detail = await response.json().catch(
@@ -956,13 +1215,6 @@ export function DoubaoQuotaCard(props: DoubaoCardProps): ReactElement {
     return detail
   }, [])
 
-  /**
-   * Start a fresh browser sign-in.
-   *
-   * The route holds this request open for the whole scan, so the button has to
-   * survive a multi-minute wait — `authBusy` is what keeps the user from firing
-   * three overlapping browser windows.
-   */
   const relogin = useCallback(async (): Promise<void> => {
     setAuthError(null)
     setAuthBusy(true)
@@ -980,456 +1232,1076 @@ export function DoubaoQuotaCard(props: DoubaoCardProps): ReactElement {
     }
   }, [postAuth, onRefresh, t])
 
-  // ---- render -----------------------------------------------------------
+  // ---- derived presentation state ----
   const state: DoubaoAccountState = classifyQuotaView(quota, {
     loading: quotaLoading && quota === undefined,
     auth,
     routeError: quotaFetchError,
   })
   const stateText = t(`account.${state}`)
-  const stateTone = state === 'ok' || state === 'loading'
-    ? ''
-    : state === 'exhausted' || state === 'network' ? ' dbq-bad' : ' dbq-warn'
+  const stateTone = state === 'ok'
+    ? ' dbq-ok'
+    : state === 'loading'
+      ? ''
+      : state === 'exhausted' || state === 'network' ? ' dbq-bad' : ' dbq-warn'
   const hasQuotaGuidance = state === 'request_rejected' || state === 'risk_challenge' || state === 'quota_throttled'
   const quotaFailure = quotaFetchError ?? quota?.error ?? null
+  const heroBalance = computePointsBalance(quota)
+  const mainWindow = quota?.windows?.package ?? quota?.windows?.incentive?.[0] ?? quota?.windows?.fiveHour ?? quota?.windows?.weekly ?? null
+  const isHeroLow = heroBalance !== null && (heroBalance <= 0 || (mainWindow !== null && mainWindow.remainingPercent <= lowPointsThreshold) || quota?.exhausted === true)
 
   return (
     <div className="dbq-card">
-      <div className="dbq-head">
-        <span className="dbq-title">{t('card.title')}</span>
-        <span className="dbq-sub">{t('card.subtitle')}</span>
-      </div>
-      <DoubaoCliSection t={t} canWrite={canWrite} />
-
-      {/* ---- quota ---- */}
-      <div className="dbq-section">
-        <div className="dbq-section-title">
-          <span>{t('quota.plan')}</span>
-          <span className="dbq-count">{quota?.plan ?? '—'}</span>
+      {/* ---- Top Bento Overview Header ---- */}
+      <div className="dbq-bento">
+        <div className="dbq-bento-left">
+          <div className="dbq-head">
+            <span className="dbq-brand-badge"><DoubaoBrandIcon size={16} /></span>
+            <span className="dbq-title">{t('card.title')}</span>
+            {quota?.plan != null && quota.plan !== '' && (
+              <span className="dbq-count">{quota.plan}</span>
+            )}
+          </div>
+          <span className="dbq-sub">{t('card.subtitle')}</span>
+          <div className="dbq-bento-chips">
+            {cliSummary !== undefined && (
+              <span className={`dbq-status-chip${cliSummary.loggedIn ? ' dbq-status-chip-ok' : ' dbq-status-chip-warn'}`}>
+                <TerminalCliIcon size={11} />
+                <span>{cliSummary.loggedIn ? t('cli.loggedIn') : t('cli.signedOut')}</span>
+                {cliSummary.version ? <span>{cliSummary.version}</span> : null}
+              </span>
+            )}
+            {acpPool !== undefined && (
+              <span className={`dbq-status-chip${acpPool.activeCount > 0 ? ' dbq-status-chip-ok' : ''}`}>
+                <ZapBoltIcon size={11} />
+                <span>{t('hero.acpPool', { active: acpPool.activeCount, max: acpPool.maxSessions })}</span>
+              </span>
+            )}
+            {auth?.signedIn === true && auth.daysLeft !== null && (
+              <span className="dbq-status-chip">
+                <span>{t('hero.cookieDays', { days: auth.daysLeft })}</span>
+              </span>
+            )}
+          </div>
         </div>
-        {/*
-          The headline number the Doubao app itself leads with: package
-          balance + bonus balance. It is a SUM of disjoint entitlements,
-          not a percentage of anything, so it gets a figure instead of a
-          bar — a bar would imply a ceiling that does not exist.
-        */}
-        {quota?.available !== null && quota?.available !== undefined && (
-          <div className="dbq-row">
-            <div className="dbq-row-head">
-              <span className="dbq-label">{t('quota.available')}</span>
-              <span className="dbq-figure">{quota.available.toLocaleString('en-US')}</span>
+
+        <div className="dbq-bento-right">
+          {heroBalance !== null && (
+            <div className="dbq-hero-points-box">
+              <span className="dbq-hero-points-label">{t('hero.pointsUnit')}</span>
+              <span className={`dbq-hero-points-val${isHeroLow ? ' dbq-hero-points-val-low' : ''}`}>
+                <SparkPointsIcon size={16} className="dbq-spark-gold" />
+                <span>{formatPointsNumber(heroBalance)}</span>
+              </span>
             </div>
-          </div>
-        )}
-        {/*
-          The package balance is the ONE allowance Doubao bills against
-          since the rolling windows were retired, so it leads. The 5-hour
-          and weekly rows below only render when a plan still reports
-          them — an empty greyed row for a window that no longer exists
-          is noise, not information.
-        */}
-        {quota?.windows.package !== null && quota?.windows.package !== undefined && (
-          <QuotaBar
-            label={t('quota.package')}
-            usedPercent={quota.windows.package.usedPercent}
-            resetsInMs={quota.windows.package.resetsInMs}
-            resetsAt={quota.windows.package.resetsAt}
-            startsOnUse={quota.windows.package.startsOnUse}
-            usedAmount={quota.windows.package.usedAmount}
-            totalAmount={quota.windows.package.totalAmount}
-            t={t}
-            now={now}
-          />
-        )}
-        {(quota?.windows.incentive ?? []).map((window, index) => (
-          <QuotaBar
-            key={`incentive-${index}`}
-            label={window.label ?? t('quota.incentive')}
-            usedPercent={window.usedPercent}
-            resetsInMs={window.resetsInMs}
-            resetsAt={window.resetsAt}
-            usedAmount={window.usedAmount}
-            totalAmount={window.totalAmount}
-            instantKind="expire"
-            t={t}
-            now={now}
-          />
-        ))}
-        {/* Retired windows: only an older payload still reports these. */}
-        {quota?.windows.fiveHour !== null && quota?.windows.fiveHour !== undefined && (
-          <QuotaBar
-            label={t('quota.fiveHour')}
-            usedPercent={quota.windows.fiveHour.usedPercent}
-            resetsInMs={quota.windows.fiveHour.resetsInMs}
-            resetsAt={quota.windows.fiveHour.resetsAt}
-            startsOnUse={quota.windows.fiveHour.startsOnUse}
-            usedAmount={quota.windows.fiveHour.usedAmount}
-            totalAmount={quota.windows.fiveHour.totalAmount}
-            t={t}
-            now={now}
-          />
-        )}
-        {quota?.windows.weekly !== null && quota?.windows.weekly !== undefined && (
-          <QuotaBar
-            label={t('quota.weekly')}
-            usedPercent={quota.windows.weekly.usedPercent}
-            resetsInMs={quota.windows.weekly.resetsInMs}
-            resetsAt={quota.windows.weekly.resetsAt}
-            startsOnUse={quota.windows.weekly.startsOnUse}
-            usedAmount={quota.windows.weekly.usedAmount}
-            totalAmount={quota.windows.weekly.totalAmount}
-            t={t}
-            now={now}
-          />
-        )}
-        {quotaFailure && (
-          <div className="dbq-note dbq-error">
-            {hasQuotaGuidance && !quotaFetchError ? stateText : t('quota.fetchFailed', { reason: quotaFailure })}
-          </div>
-        )}
-        <div className="dbq-actions">
-          <button type="button" className="dbq-btn" onClick={() => void onRefresh()} disabled={busy || quotaLoading}>
-            {busy ? t('quota.refreshing') : t('quota.refresh')}
-          </button>
-          <span className="dbq-note">{t('quota.autoNote')}</span>
+          )}
+          {checkin?.state === 'unsigned' ? (
+            <button
+              type="button"
+              className="dbq-btn dbq-btn-gold dbq-btn-sm"
+              onClick={() => void onSignin()}
+              disabled={checkinBusy}
+            >
+              <GiftCheckinIcon size={12} />
+              <span>{checkinBusy ? t('checkin.signing') : t('hero.quickCheckin')}</span>
+            </button>
+          ) : checkin?.state === 'signed' && checkin.continuousDays !== null ? (
+            <span className="dbq-status-chip dbq-status-chip-ok">
+              <CheckCircleIcon size={11} />
+              <span>{t('hero.checkedIn', { days: checkin.continuousDays })}</span>
+            </span>
+          ) : null}
         </div>
       </div>
 
-      {/* ---- session stats & token usage ------------------------ */}
-      <div className="dbq-section">
-        <div className="dbq-section-title">
-          <span>{t('stats.title')}</span>
-          <span className="dbq-count">
-            {stats === undefined
-              ? '—'
-              : t('stats.sessionsActive', { count: stats.activeConversations })}
-          </span>
-        </div>
-        {stats === undefined || stats.totals.requests === 0 ? (
-          <div className="dbq-note">{stats === undefined ? t('stats.loadFailed') : t('stats.empty')}</div>
-        ) : (
-          <>
-            <div className="dbq-row">
-              <div className="dbq-row-head">
-                <span className="dbq-label">{t('stats.requestsLabel')}</span>
-                <span className="dbq-figure">
-                  {t('stats.requestsValue', {
-                    succeeded: stats.totals.succeeded,
-                    continuations: stats.totals.continuations,
-                    failed: stats.totals.failed,
-                  })}
-                </span>
-              </div>
+      {/* ---- 4-Tab Segmented Navigation ---- */}
+      <div className="dbq-tabs" role="tablist" aria-label={t('card.title')}>
+        <button
+          type="button"
+          role="tab"
+          aria-selected={activeTab === 'overview'}
+          className={`dbq-tab${activeTab === 'overview' ? ' dbq-tab-active' : ''}`}
+          onClick={() => setActiveTab('overview')}
+        >
+          <span>{t('tabs.overview')}</span>
+        </button>
+        <button
+          type="button"
+          role="tab"
+          aria-selected={activeTab === 'models'}
+          className={`dbq-tab${activeTab === 'models' ? ' dbq-tab-active' : ''}`}
+          onClick={() => setActiveTab('models')}
+        >
+          <span>{t('tabs.models')}</span>
+          {models.length > 0 && <span className="dbq-tab-badge">{enabledCount}</span>}
+        </button>
+        <button
+          type="button"
+          role="tab"
+          aria-selected={activeTab === 'capabilities'}
+          className={`dbq-tab${activeTab === 'capabilities' ? ' dbq-tab-active' : ''}`}
+          onClick={() => setActiveTab('capabilities')}
+        >
+          <span>{t('tabs.capabilities')}</span>
+        </button>
+        <button
+          type="button"
+          role="tab"
+          aria-selected={activeTab === 'system'}
+          className={`dbq-tab${activeTab === 'system' ? ' dbq-tab-active' : ''}`}
+          onClick={() => setActiveTab('system')}
+        >
+          <span>{t('tabs.system')}</span>
+        </button>
+      </div>
+
+      {/* ================================================================
+       * TAB 1: Overview & Quota (default active tab)
+       * ================================================================ */}
+      {activeTab === 'overview' && (
+        <>
+          {/* ---- quota ---- */}
+          <div className="dbq-section">
+            <div className="dbq-section-title">
+              <span>{t('quota.plan')}</span>
+              <span className="dbq-count">{quota?.plan ?? '—'}</span>
             </div>
-            <div className="dbq-row">
-              <div className="dbq-row-head">
-                <span className="dbq-label">{t('stats.totalTokensLabel')}</span>
-                <span className="dbq-figure">
-                  {t('stats.totalTokensValue', {
-                    total: formatCompactTokens(stats.totals.totalTokens),
-                    input: formatCompactTokens(stats.totals.promptTokens),
-                    output: formatCompactTokens(stats.totals.completionTokens),
-                  })}
-                </span>
+            {quota?.available !== null && quota?.available !== undefined && (
+              <div className="dbq-row">
+                <div className="dbq-row-head">
+                  <span className="dbq-label">{t('quota.available')}</span>
+                  <span className="dbq-figure">{quota.available.toLocaleString('en-US')}</span>
+                </div>
+                {(quota.balanceUsage?.length ?? 0) > 0 && (
+                  <div className="dbq-balance-split">
+                    {(quota.balanceUsage ?? []).map((b, i) => (
+                      <span key={`${b.title}-${i}`} className="dbq-balance-pill">
+                        <span>{b.title}</span>
+                        {b.usedAmount !== undefined && b.totalAmount !== undefined && (
+                          <span>{`${formatPointsNumber(Math.max(0, b.totalAmount - b.usedAmount))} / ${formatPointsNumber(b.totalAmount)}`}</span>
+                        )}
+                      </span>
+                    ))}
+                  </div>
+                )}
               </div>
-              <div className="dbq-row-foot">
-                <span className="dbq-meta">
+            )}
+            {quota?.windows.package !== null && quota?.windows.package !== undefined && (
+              <QuotaBar
+                label={t('quota.package')}
+                usedPercent={quota.windows.package.usedPercent}
+                resetsInMs={quota.windows.package.resetsInMs}
+                resetsAt={quota.windows.package.resetsAt}
+                startsOnUse={quota.windows.package.startsOnUse}
+                usedAmount={quota.windows.package.usedAmount}
+                totalAmount={quota.windows.package.totalAmount}
+                t={t}
+                now={now}
+              />
+            )}
+            {(quota?.windows.incentive ?? []).map((window, index) => (
+              <QuotaBar
+                key={`incentive-${index}`}
+                label={window.label ?? t('quota.incentive')}
+                usedPercent={window.usedPercent}
+                resetsInMs={window.resetsInMs}
+                resetsAt={window.resetsAt}
+                usedAmount={window.usedAmount}
+                totalAmount={window.totalAmount}
+                instantKind="expire"
+                t={t}
+                now={now}
+              />
+            ))}
+            {quota?.windows.fiveHour !== null && quota?.windows.fiveHour !== undefined && (
+              <QuotaBar
+                label={t('quota.fiveHour')}
+                usedPercent={quota.windows.fiveHour.usedPercent}
+                resetsInMs={quota.windows.fiveHour.resetsInMs}
+                resetsAt={quota.windows.fiveHour.resetsAt}
+                startsOnUse={quota.windows.fiveHour.startsOnUse}
+                usedAmount={quota.windows.fiveHour.usedAmount}
+                totalAmount={quota.windows.fiveHour.totalAmount}
+                t={t}
+                now={now}
+              />
+            )}
+            {quota?.windows.weekly !== null && quota?.windows.weekly !== undefined && (
+              <QuotaBar
+                label={t('quota.weekly')}
+                usedPercent={quota.windows.weekly.usedPercent}
+                resetsInMs={quota.windows.weekly.resetsInMs}
+                resetsAt={quota.windows.weekly.resetsAt}
+                startsOnUse={quota.windows.weekly.startsOnUse}
+                usedAmount={quota.windows.weekly.usedAmount}
+                totalAmount={quota.windows.weekly.totalAmount}
+                t={t}
+                now={now}
+              />
+            )}
+            {quotaFailure && (
+              <div className="dbq-note dbq-error">
+                {hasQuotaGuidance && !quotaFetchError ? stateText : t('quota.fetchFailed', { reason: quotaFailure })}
+              </div>
+            )}
+            <div className="dbq-actions">
+              <button type="button" className="dbq-btn" onClick={() => void onRefresh()} disabled={busy || quotaLoading}>
+                {busy ? t('quota.refreshing') : t('quota.refresh')}
+              </button>
+              <span className="dbq-note">{t('quota.autoNote')}</span>
+            </div>
+          </div>
+
+          {/* ---- daily sign-in ---- */}
+          <div className="dbq-section">
+            <div className="dbq-section-title">
+              <span className="dbq-section-title-left">
+                <GiftCheckinIcon size={13} />
+                <span>{t('checkin.title')}</span>
+              </span>
+              <span className="dbq-count">
+                {checkin === undefined
+                  ? '—'
+                  : checkin.state === 'signed'
+                    ? t('checkin.signed')
+                    : checkin.state === 'unsigned'
+                      ? t('checkin.unsigned')
+                      : t('checkin.unknown')}
+              </span>
+            </div>
+            {checkin !== undefined && (
+              <div className="dbq-row">
+                <div className="dbq-row-head">
+                  <span className="dbq-label">
+                    {checkin.continuousDays !== null
+                      ? t('checkin.continuous', { days: checkin.continuousDays })
+                      : t('checkin.unknown')}
+                  </span>
+                  <span className="dbq-figure">
+                    {checkin.totalEarned !== null ? t('checkin.earned', { amount: checkin.totalEarned }) : ''}
+                  </span>
+                </div>
+                {checkin.claimableCount > 0 && (
+                  <div className="dbq-row-foot">
+                    <span className="dbq-note">
+                      {t('checkin.claimable', { count: checkin.claimableCount })}
+                    </span>
+                  </div>
+                )}
+              </div>
+            )}
+            {checkinNotice !== null && <div className="dbq-note">{checkinNotice}</div>}
+            <div className="dbq-actions">
+              <button
+                type="button"
+                className={checkin?.state === 'unsigned' ? 'dbq-btn dbq-btn-gold' : 'dbq-btn'}
+                onClick={() => void onSignin()}
+                disabled={checkinBusy || checkin?.state === 'signed'}
+              >
+                {checkinBusy ? t('checkin.signing') : t('checkin.button')}
+              </button>
+              <button
+                type="button"
+                className="dbq-btn"
+                onClick={() => void loadCheckin(true)}
+                disabled={checkinBusy}
+              >
+                {t('checkin.refresh')}
+              </button>
+            </div>
+            <label className="dbq-model">
+              <input
+                type="checkbox"
+                checked={autoOn}
+                disabled={!canWrite}
+                onChange={event => void onToggleAuto(event.currentTarget.checked)}
+              />
+              <span className="dbq-model-main">
+                <span className="dbq-model-name"><span>{t('checkin.auto.toggle')}</span></span>
+                <span className="dbq-model-desc">{autoOn ? t('checkin.auto.note') : t('checkin.auto.offNote')}</span>
+              </span>
+            </label>
+            {(() => {
+              const status = autoCheckinStatusText(checkin, t)
+              if (status === null) return null
+              return <div className={status.error ? 'dbq-error' : 'dbq-note'}>{status.text}</div>
+            })()}
+            {autoError !== null && <span className="dbq-error">{autoError}</span>}
+          </div>
+
+          {/* ---- session stats & token usage ---- */}
+          <div className="dbq-section">
+            <div className="dbq-section-title">
+              <span>{t('stats.title')}</span>
+              <span className="dbq-count">
+                {stats === undefined
+                  ? '—'
+                  : t('stats.sessionsActive', { count: stats.activeConversations })}
+              </span>
+            </div>
+            {stats === undefined || stats.totals.requests === 0 ? (
+              <div className="dbq-note">{stats === undefined ? t('stats.loadFailed') : t('stats.empty')}</div>
+            ) : (
+              <>
+                <div className="dbq-kpi-grid">
+                  <div className="dbq-kpi">
+                    <span className="dbq-kpi-label">{t('stats.requestsLabel')}</span>
+                    <span className="dbq-kpi-val">
+                      {t('stats.requestsValue', {
+                        succeeded: stats.totals.succeeded,
+                        continuations: stats.totals.continuations,
+                        failed: stats.totals.failed,
+                      })}
+                    </span>
+                  </div>
+                  <div className="dbq-kpi">
+                    <span className="dbq-kpi-label">{t('stats.totalTokensLabel')}</span>
+                    <span className="dbq-kpi-val">
+                      {t('stats.totalTokensValue', {
+                        total: formatCompactTokens(stats.totals.totalTokens),
+                        input: formatCompactTokens(stats.totals.promptTokens),
+                        output: formatCompactTokens(stats.totals.completionTokens),
+                      })}
+                    </span>
+                    <span className="dbq-kpi-sub">
+                      {t('stats.cacheHitRate', { rate: formatRatePercent(stats.totals.cacheHitRate) })}
+                    </span>
+                  </div>
+                  <div className="dbq-kpi">
+                    <span className="dbq-kpi-label">{t('stats.latencyLabel')}</span>
+                    <span className="dbq-kpi-val">
+                      {t('stats.latencyValue', {
+                        ttft: formatLatencyMs(stats.totals.avgTtftMs),
+                        duration: formatLatencyMs(
+                          stats.totals.succeeded > 0
+                            ? Math.round(stats.totals.totalDurationMs / stats.totals.succeeded)
+                            : null,
+                        ),
+                      })}
+                    </span>
+                  </div>
+                </div>
+                <div className="dbq-note">
                   {t('stats.tokenBreakdown', {
                     uncached: formatCompactTokens(stats.totals.uncachedInputTokens),
                     cached: formatCompactTokens(stats.totals.cachedInputTokens),
                     reasoning: formatCompactTokens(stats.totals.reasoningTokens),
                   })}
-                </span>
-                <span className="dbq-figure-sub">
-                  {t('stats.cacheHitRate', { rate: formatRatePercent(stats.totals.cacheHitRate) })}
-                </span>
-              </div>
-            </div>
-            <div className="dbq-row">
-              <div className="dbq-row-head">
-                <span className="dbq-label">{t('stats.latencyLabel')}</span>
-                <span className="dbq-figure">
-                  {t('stats.latencyValue', {
-                    ttft: formatLatencyMs(stats.totals.avgTtftMs),
-                    duration: formatLatencyMs(
-                      stats.totals.succeeded > 0
-                        ? Math.round(stats.totals.totalDurationMs / stats.totals.succeeded)
-                        : null,
-                    ),
-                  })}
-                </span>
-              </div>
-            </div>
-            {stats.lastTurn?.upstreamContextWindow != null && (
-              <div className="dbq-row">
-                <div className="dbq-row-head">
-                  <span className="dbq-label">{t('stats.upstreamWindowLabel')}</span>
-                  <span className="dbq-meta">
-                    {t('stats.upstreamWindowValue', {
-                      used: formatCompactTokens(stats.lastTurn.upstreamContextWindow.totalUsed),
-                      window: formatCompactTokens(stats.lastTurn.upstreamContextWindow.totalWindowSize),
-                      system: formatCompactTokens(stats.lastTurn.upstreamContextWindow.systemPrompt),
-                      messages: formatCompactTokens(stats.lastTurn.upstreamContextWindow.messages),
-                      tools: formatCompactTokens(stats.lastTurn.upstreamContextWindow.tools),
-                    })}
-                  </span>
                 </div>
-              </div>
+                {stats.lastTurn?.upstreamContextWindow != null && (
+                  <div className="dbq-row">
+                    <div className="dbq-row-head">
+                      <span className="dbq-label">{t('stats.upstreamWindowLabel')}</span>
+                      <span className="dbq-meta">
+                        {t('stats.upstreamWindowValue', {
+                          used: formatCompactTokens(stats.lastTurn.upstreamContextWindow.totalUsed),
+                          window: formatCompactTokens(stats.lastTurn.upstreamContextWindow.totalWindowSize),
+                          system: formatCompactTokens(stats.lastTurn.upstreamContextWindow.systemPrompt),
+                          messages: formatCompactTokens(stats.lastTurn.upstreamContextWindow.messages),
+                          tools: formatCompactTokens(stats.lastTurn.upstreamContextWindow.tools),
+                        })}
+                      </span>
+                    </div>
+                  </div>
+                )}
+              </>
             )}
-          </>
-        )}
-        <div className="dbq-actions">
-          <button type="button" className="dbq-btn" onClick={() => void onRefreshStats()} disabled={statsBusy}>
-            {statsBusy ? t('stats.refreshing') : t('stats.refresh')}
-          </button>
-          <button
-            type="button"
-            className="dbq-btn"
-            onClick={() => void onResetStats()}
-            disabled={statsBusy || (stats?.totals.requests ?? 0) === 0}
-          >
-            {t('stats.reset')}
-          </button>
-          <span className="dbq-note">{t('stats.note')}</span>
-        </div>
-      </div>
+            <div className="dbq-actions">
+              <button type="button" className="dbq-btn" onClick={() => void onRefreshStats()} disabled={statsBusy}>
+                {statsBusy ? t('stats.refreshing') : t('stats.refresh')}
+              </button>
+              <button
+                type="button"
+                className="dbq-btn"
+                onClick={() => void onResetStats()}
+                disabled={statsBusy || (stats?.totals.requests ?? 0) === 0}
+              >
+                {t('stats.reset')}
+              </button>
+              <span className="dbq-note">{t('stats.note')}</span>
+            </div>
+          </div>
 
-
-      {/* ---- daily sign-in -------------------------------------- */}
-      <div className="dbq-section">
-        <div className="dbq-section-title">
-          <span>{t('checkin.title')}</span>
-          <span className="dbq-count">
-            {checkin === undefined
-              ? '—'
-              : checkin.state === 'signed'
-                ? t('checkin.signed')
-                : checkin.state === 'unsigned'
-                  ? t('checkin.unsigned')
-                  : t('checkin.unknown')}
-          </span>
-        </div>
-        {checkin !== undefined && (
-          <div className="dbq-row">
-            <div className="dbq-row-head">
-              <span className="dbq-label">
-                {checkin.continuousDays !== null
-                  ? t('checkin.continuous', { days: checkin.continuousDays })
-                  : t('checkin.unknown')}
-              </span>
-              <span className="dbq-figure">
-                {checkin.totalEarned !== null ? t('checkin.earned', { amount: checkin.totalEarned }) : ''}
+          {/* ---- compact account & cookie status ---- */}
+          <div className="dbq-section">
+            <div className="dbq-section-title">
+              <span>{t('account.title')}</span>
+              <span className="dbq-count">
+                {auth === undefined
+                  ? '—'
+                  : auth.signedIn ? t('auth.signedIn') : t('auth.signedOut')}
               </span>
             </div>
-            {checkin.claimableCount > 0 && (
-              <div className="dbq-row-foot">
+            <div className="dbq-state">
+              <span className={`dbq-dot${stateTone}`} />
+              <span className="dbq-state-text">{stateText}</span>
+            </div>
+            {auth?.signedIn === true && (
+              <div className="dbq-note">
+                {auth.expiresAt === null
+                  ? t('auth.expiryUnknown')
+                  : t('auth.expires', { days: auth.daysLeft ?? 0 })}
+              </div>
+            )}
+            {auth?.signedIn === false && auth.detail !== null && (
+              <div className="dbq-note dbq-warn">{auth.detail}</div>
+            )}
+            {quota?.profile !== undefined && (
+              <div className="dbq-profile">{t('account.profile')}: {quota.profile}</div>
+            )}
+            {quota === undefined && quotaFetchError !== null && (
+              <div className="dbq-profile">{quotaFetchError}</div>
+            )}
+            <div className="dbq-actions">
+              <button
+                type="button"
+                className="dbq-btn dbq-primary"
+                onClick={() => void relogin()}
+                disabled={!canWrite || authBusy || authLoading}
+              >
+                {authBusy ? t('auth.relogining') : t('auth.relogin')}
+              </button>
+              <span className="dbq-note">{t('auth.note')}</span>
+            </div>
+            {authError !== null && <span className="dbq-error">{authError}</span>}
+          </div>
+        </>
+      )}
+
+      {/* ================================================================
+       * TAB 2: Models & Multipliers (search + vendor filters + 2-col grid)
+       * ================================================================ */}
+      {activeTab === 'models' && (
+        <div className="dbq-section">
+          <div className="dbq-section-title">
+            <span>{t('models.title')}</span>
+            <span className="dbq-count">{t('models.enabledCount', { count: enabledCount })}</span>
+          </div>
+          <div className="dbq-note">{t('models.routingNote')}</div>
+          {!canWrite && <div className="dbq-note">{t('models.readOnly')}</div>}
+          {catalog === undefined && <div className="dbq-note">{t('models.loadFailed')}</div>}
+          {catalog?.ok === true && models.length === 0 && <div className="dbq-note">{t('models.empty')}</div>}
+          {models.some(model => model.rate !== null) && (
+            <div className="dbq-note">{t('models.rateNote')}</div>
+          )}
+
+          {models.length > 0 && (
+            <>
+              <div className="dbq-search-wrap">
+                <span className="dbq-search-icon"><SearchIcon size={13} /></span>
+                <input
+                  type="search"
+                  className="dbq-search-input"
+                  value={modelSearch}
+                  placeholder={t('models.searchPlaceholder')}
+                  aria-label={t('models.searchPlaceholder')}
+                  onChange={(e) => setModelSearch(e.currentTarget.value)}
+                />
+              </div>
+
+              <div className="dbq-filter-row" role="group">
+                {VENDOR_FILTERS.map((vf) => (
+                  <button
+                    key={vf.id}
+                    type="button"
+                    className={`dbq-filter-chip${vendorFilter === vf.id ? ' dbq-filter-chip-active' : ''}`}
+                    onClick={() => setVendorFilter(vf.id)}
+                  >
+                    {t(vf.labelKey)}
+                  </button>
+                ))}
+              </div>
+            </>
+          )}
+
+          {filteredModels.length === 0 && models.length > 0 ? (
+            <div className="dbq-note">{t('models.noMatches')}</div>
+          ) : (
+            <div className="dbq-models">
+              {filteredModels.map(model => {
+                const checked = draft?.has(model.id) ?? false
+                const ctxLabel = formatContextWindow(model.contextWindow)
+                return (
+                  <label key={model.id} className={`dbq-model${checked ? ' dbq-model-checked' : ''}`}>
+                    <input
+                      type="checkbox"
+                      checked={checked}
+                      disabled={!canWrite || draft === undefined}
+                      onChange={() => toggle(model.id)}
+                    />
+                    <span className="dbq-model-main">
+                      <span className="dbq-model-name">
+                        <span>{model.name}</span>
+                        {model.isDefault === true && (
+                          <span className="dbq-badge dbq-badge-default">{t('models.defaultTag')}</span>
+                        )}
+                        {model.badge !== null && <span className="dbq-badge">{model.badge}</span>}
+                        {model.rate !== null && (
+                          <span className={model.rate.kind === 'promo' ? 'dbq-rate dbq-rate-promo' : 'dbq-rate'}>
+                            {model.rate.text}
+                          </span>
+                        )}
+                      </span>
+                      <span className="dbq-model-meta-row">
+                        {ctxLabel !== null && <span className="dbq-ctx-pill">{ctxLabel}</span>}
+                        {model.supportsImage === true && (
+                          <span className="dbq-ctx-pill" title={t('models.visionTag')}>
+                            <EyeVisionIcon size={11} />
+                          </span>
+                        )}
+                        {model.reasoningLevels.length > 0 && (
+                          <span className="dbq-levels">
+                            {model.reasoningLevels.map(level => (
+                              <span
+                                key={level.id}
+                                className={level.verified ? 'dbq-level' : 'dbq-level dbq-level-unverified'}
+                                title={level.verified ? t('models.levelVerified') : t('models.levelUnverified')}
+                              >
+                                {level.name}
+                              </span>
+                            ))}
+                          </span>
+                        )}
+                      </span>
+                    </span>
+                  </label>
+                )
+              })}
+            </div>
+          )}
+
+          <div className={`dbq-save-bar${dirty ? ' dbq-save-bar-dirty' : ''}`}>
+            <div className="dbq-actions">
+              <button type="button" className="dbq-btn" onClick={() => void loadCatalog(true)} disabled={catalogBusy}>
+                {catalogBusy ? t('models.refreshing') : t('models.refresh')}
+              </button>
+              <button type="button" className="dbq-btn" onClick={selectAll} disabled={!canWrite}>{t('models.selectAll')}</button>
+              <button type="button" className="dbq-btn" onClick={selectNone} disabled={!canWrite}>{t('models.selectNone')}</button>
+            </div>
+            <div className="dbq-actions">
+              {dirty && <span className="dbq-dirty-flag">{t('models.dirty')}</span>}
+              {!dirty && saved && <span className="dbq-saved">{t('models.saved')}</span>}
+              {saveError !== null && <span className="dbq-error">{saveError}</span>}
+              <button
+                type="button"
+                className={`dbq-btn dbq-primary${dirty ? ' dbq-dirty' : ''}`}
+                onClick={() => void onSave()}
+                disabled={!canWrite || !dirty || busy}
+              >
+                {busy ? t('models.saving') : t('models.save')}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* ================================================================
+       * TAB 3: Upstream Capabilities & Composer Preferences
+       * ================================================================ */}
+      {activeTab === 'capabilities' && (
+        <>
+          <div className="dbq-section">
+            <div className="dbq-section-title">
+              <span className="dbq-section-title-left">
+                <ShieldCheckIcon size={14} />
+                <span>{t('cap.skillsTitle')}</span>
+              </span>
+              <span className="dbq-count">
+                {t('cap.enabledSummary', { count: enabledSkillGroups.length, total: ALL_SKILL_GROUPS.length })}
+              </span>
+            </div>
+            <div className="dbq-note">{t('cap.skillsSubtitle')}</div>
+            <div className="dbq-models">
+              {ALL_SKILL_GROUPS.map((groupId) => {
+                const checked = enabledSkillGroups.includes(groupId)
+                const isSafe = SAFE_SKILL_SET.has(groupId)
+                return (
+                  <label key={groupId} className={`dbq-model${checked ? ' dbq-model-checked' : ''}`}>
+                    <input
+                      type="checkbox"
+                      checked={checked}
+                      disabled={!canWrite}
+                      onChange={(e) => void onToggleSkillGroup(groupId, e.currentTarget.checked)}
+                    />
+                    <span className="dbq-model-main">
+                      <span className="dbq-model-name">
+                        <span>{t(`cap.group.${groupId}.name` as DoubaoCardKey)}</span>
+                        <span className={isSafe ? 'dbq-badge dbq-badge-safe' : 'dbq-badge dbq-badge-optin'}>
+                          {isSafe ? t('cap.safeBadge') : t('cap.optInBadge')}
+                        </span>
+                      </span>
+                      <span className="dbq-model-desc">{t(`cap.group.${groupId}.desc` as DoubaoCardKey)}</span>
+                    </span>
+                  </label>
+                )
+              })}
+            </div>
+
+            <div className="dbq-actions">
+              <button
+                type="button"
+                className="dbq-btn dbq-btn-sm"
+                onClick={() => {
+                  const next = !skillsOpen
+                  setSkillsOpen(next)
+                  if (next && liveSkills === undefined) void loadLiveSkills(false)
+                }}
+              >
+                {skillsOpen ? t('skills.hideList') : t('skills.showList')}
+              </button>
+              {skillsOpen && (
+                <button
+                  type="button"
+                  className="dbq-btn dbq-btn-sm"
+                  disabled={skillsBusy}
+                  onClick={() => void loadLiveSkills(true)}
+                >
+                  {skillsBusy ? t('skills.loading') : t('skills.refresh')}
+                </button>
+              )}
+              {liveSkills !== undefined && (
                 <span className="dbq-note">
-                  {t('checkin.claimable', { count: checkin.claimableCount })}
+                  {t('skills.liveCount', { official: liveSkills.officialCount, local: liveSkills.localCount })}
                 </span>
+              )}
+            </div>
+
+            {skillsOpen && liveSkills !== undefined && liveSkills.skills.length > 0 && (
+              <div className="dbq-live-skill-grid">
+                {liveSkills.skills.map((sk) => (
+                  <div key={sk.id} className="dbq-live-skill-item">
+                    <div className="dbq-live-skill-head">
+                      <span className="dbq-live-skill-name" title={sk.id}>{sk.name}</span>
+                      <span className="dbq-badge">{sk.group}</span>
+                    </div>
+                    {sk.description && (
+                      <span className="dbq-live-skill-desc" title={sk.description}>{sk.description}</span>
+                    )}
+                  </div>
+                ))}
               </div>
             )}
           </div>
-        )}
-        {checkinNotice !== null && (
-          <div className="dbq-note">{checkinNotice}</div>
-        )}
-        <div className="dbq-actions">
-          <button
-            type="button"
-            className="dbq-btn"
-            onClick={() => void onSignin()}
-            disabled={checkinBusy || checkin?.state === 'signed'}
-          >
-            {checkinBusy ? t('checkin.signing') : t('checkin.button')}
-          </button>
-          <span className="dbq-note">
-            {checkin?.state === 'signed' && checkin.continuousDays !== null
-              ? t('checkin.continuous', { days: checkin.continuousDays })
-              : null}
-          </span>
-          <button
-            type="button"
-            className="dbq-btn"
-            onClick={() => void loadCheckin()}
-            disabled={checkinBusy}
-          >
-            {t('checkin.refresh')}
-          </button>
-        </div>
 
-        <label className="dbq-model">
-          <input
-            type="checkbox"
-            checked={autoOn}
-            disabled={!canWrite}
-            onChange={event => void onToggleAuto(event.currentTarget.checked)}
-          />
-          <span className="dbq-model-main">
-            <span className="dbq-model-name"><span>{t('checkin.auto.toggle')}</span></span>
-          </span>
-        </label>
-        <div className="dbq-note">{autoOn ? t('checkin.auto.note') : t('checkin.auto.offNote')}</div>
-        {(() => {
-          const status = autoCheckinStatusText(checkin, t)
-          if (status === null) return null
-          return <div className={status.error ? 'dbq-error' : 'dbq-note'}>{status.text}</div>
-        })()}
-        {autoError !== null && <span className="dbq-error">{autoError}</span>}
-      </div>
-      {/* ---- account status ---- */}
-      <div className="dbq-section">
-        <div className="dbq-section-title"><span>{t('account.title')}</span></div>
-        <div className="dbq-state">
-          <span className={`dbq-dot${stateTone}`} />
-          <span className="dbq-state-text">{stateText}</span>
-        </div>
-        {quota?.profile !== undefined && (
-          <div className="dbq-profile">{t('account.profile')}: {quota.profile}</div>
-        )}
-        {quota === undefined && quotaFetchError !== null && (
-          <div className="dbq-profile">{quotaFetchError}</div>
-        )}
-      </div>
-
-      {/* ---- session --------------------------------------------- */}
-      <div className="dbq-section">
-        <div className="dbq-section-title">
-          <span>{t('auth.title')}</span>
-          <span className="dbq-count">
-            {auth === undefined
-              ? '—'
-              : auth.signedIn ? t('auth.signedIn') : t('auth.signedOut')}
-          </span>
-        </div>
-        {auth?.signedIn === true && (
-          <div className="dbq-note">
-            {auth.expiresAt === null
-              ? t('auth.expiryUnknown')
-              : t('auth.expires', { days: auth.daysLeft ?? 0 })}
+          <div className="dbq-section">
+            <div className="dbq-section-title">
+              <span>{t('skills.extraDirsTitle')}</span>
+              <span className="dbq-count">{String(extraSkillDirs.length)}</span>
+            </div>
+            <div className="dbq-note">{t('skills.extraDirsNote')}</div>
+            <div className="dbq-dir-input-row">
+              <input
+                type="text"
+                className="dbq-banner-input"
+                value={newSkillDir}
+                disabled={!canWrite}
+                placeholder={t('skills.extraDirsPlaceholder')}
+                onChange={(e) => setNewSkillDir(e.currentTarget.value)}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter') void onAddExtraSkillDir()
+                }}
+              />
+              <button
+                type="button"
+                className="dbq-btn dbq-btn-sm"
+                disabled={!canWrite || newSkillDir.trim() === ''}
+                onClick={() => void onAddExtraSkillDir()}
+              >
+                {t('skills.addDir')}
+              </button>
+            </div>
+            {extraSkillDirs.length === 0 ? (
+              <div className="dbq-note">{t('skills.emptyDirs')}</div>
+            ) : (
+              <div className="dbq-dir-list">
+                {extraSkillDirs.map((dir) => (
+                  <div key={dir} className="dbq-dir-chip">
+                    <span>{dir}</span>
+                    <button
+                      type="button"
+                      className="dbq-btn dbq-btn-sm"
+                      disabled={!canWrite}
+                      onClick={() => void onRemoveExtraSkillDir(dir)}
+                    >
+                      {t('skills.removeDir')}
+                    </button>
+                  </div>
+                ))}
+              </div>
+            )}
           </div>
-        )}
-        {auth?.signedIn === false && auth.detail !== null && (
-          <div className="dbq-note dbq-warn">{auth.detail}</div>
-        )}
-        <div className="dbq-actions">
-          <button
-            type="button"
-            className="dbq-btn dbq-primary"
-            onClick={() => void relogin()}
-            disabled={!canWrite || authBusy || authLoading}
-          >
-            {authBusy ? t('auth.relogining') : t('auth.relogin')}
-          </button>
-        </div>
-        <div className="dbq-note">{t('auth.note')}</div>
-        {authError !== null && <span className="dbq-error">{authError}</span>}
-      </div>
 
-      {/* ---- model checklist ---- */}
-      <div className="dbq-section">
-        <div className="dbq-section-title">
-          <span>{t('models.title')}</span>
-          <span className="dbq-count">{t('models.enabledCount', { count: enabledCount })}</span>
-        </div>
-        {/* The honesty line. Without it the checklist reads as model selection,
-            which the upstream does not honour. */}
-        <div className="dbq-note">{t('models.routingNote')}</div>
+          <div className="dbq-section">
+            <div className="dbq-section-title">
+              <span className="dbq-section-title-left">
+                <SlidersIcon size={14} />
+                <span>{t('cap.composerTitle')}</span>
+              </span>
+            </div>
 
-        {/* Read-only is now about the plugin's own store, not the host scope:
-            the scope is present but useless here (it cannot see this plugin). */}
-        {!canWrite && <div className="dbq-note">{t('models.readOnly')}</div>}
-        {catalog === undefined && <div className="dbq-note">{t('models.loadFailed')}</div>}
-        {catalog?.ok === true && models.length === 0 && <div className="dbq-note">{t('models.empty')}</div>}
-        {/* Only worth saying when a multiplier is actually on screen: the claim is
-            the client's, and a user who acts on it needs to know who made it. */}
-        {models.some(model => model.rate !== null) && (
-          <div className="dbq-note">{t('models.rateNote')}</div>
-        )}
-
-        <div className="dbq-models">
-          {models.map(model => (
-            <label key={model.id} className="dbq-model">
+            <label className="dbq-model">
               <input
                 type="checkbox"
-                checked={draft?.has(model.id) ?? false}
-                disabled={!canWrite || draft === undefined}
-                onChange={() => toggle(model.id)}
+                checked={showNonDoubaoTrigger}
+                disabled={!canWrite}
+                onChange={(e) => void onToggleNonDoubao(e.currentTarget.checked)}
               />
               <span className="dbq-model-main">
-                <span className="dbq-model-name">
-                  <span>{model.name}</span>
-                  {model.badge !== null && <span className="dbq-badge">{model.badge}</span>}
-                  {/* The client's own multiplier, unchanged. A campaign tag
-                      ("限时优惠 0.01x") is styled apart so a temporary promo
-                      cannot be read as the standing price. */}
-                  {model.rate !== null && (
-                    <span className={model.rate.kind === 'promo' ? 'dbq-rate dbq-rate-promo' : 'dbq-rate'}>
-                      {model.rate.text}
-                    </span>
-                  )}
-                </span>
-                {/* The thinking levels this model actually offers, weakest first.
-                    Selecting one is the session's job (the model picker), so this
-                    is a statement of capability, not a control. */}
-                {model.reasoningLevels.length > 0 && (
-                  <span className="dbq-levels">
-                    {model.reasoningLevels.map(level => (
-                      <span
-                        key={level.id}
-                        className={level.verified ? 'dbq-level' : 'dbq-level dbq-level-unverified'}
-                        title={level.verified ? t('models.levelVerified') : t('models.levelUnverified')}
-                      >
-                        {level.name}
-                      </span>
-                    ))}
-                  </span>
-                )}
+                <span className="dbq-model-name"><span>{t('cap.showNonDoubao')}</span></span>
+                <span className="dbq-model-desc">{t('cap.showNonDoubaoNote')}</span>
               </span>
             </label>
-          ))}
-        </div>
 
-        <div className="dbq-actions">
-          <button type="button" className="dbq-btn" onClick={() => void loadCatalog(true)} disabled={catalogBusy}>
-            {catalogBusy ? t('models.refreshing') : t('models.refresh')}
-          </button>
-          <button type="button" className="dbq-btn" onClick={selectAll} disabled={!canWrite}>{t('models.selectAll')}</button>
-          <button type="button" className="dbq-btn" onClick={selectNone} disabled={!canWrite}>{t('models.selectNone')}</button>
-          <button
-            type="button"
-            className={`dbq-btn dbq-primary${dirty ? ' dbq-dirty' : ''}`}
-            onClick={() => void onSave()}
-            disabled={!canWrite || !dirty || busy}
-          >
-            {busy ? t('models.saving') : t('models.save')}
-          </button>
-          {dirty && <span className="dbq-dirty-flag">{t('models.dirty')}</span>}
-          {!dirty && saved && <span className="dbq-saved">{t('models.saved')}</span>}
-          {saveError !== null && <span className="dbq-error">{saveError}</span>}
-        </div>
-      </div>
+            <div className="dbq-pref-row">
+              <div className="dbq-pref-info">
+                <span className="dbq-label">{t('cap.lowThreshold')}</span>
+                <span className="dbq-model-desc">{t('cap.lowThresholdNote')}</span>
+              </div>
+              <div className="dbq-seg-group" role="group" aria-label={t('cap.lowThreshold')}>
+                {LOW_THRESHOLD_OPTIONS.map((pct) => (
+                  <button
+                    key={pct}
+                    type="button"
+                    className={`dbq-seg-btn${lowPointsThreshold === pct ? ' dbq-seg-btn-active' : ''}`}
+                    disabled={!canWrite}
+                    onClick={() => void onChangeThreshold(pct)}
+                  >
+                    {`${pct}%`}
+                  </button>
+                ))}
+              </div>
+            </div>
 
-      {/* ---- experimental: tool emulation ------------------------------ */}
-      <div className="dbq-section">
-        <div className="dbq-section-title">
-          <span>{t('tools.title')}</span>
-          <span className="dbq-count">{toolsOn ? t('tools.enabled') : t('tools.disabled')}</span>
-        </div>
-        <div className="dbq-note">{t('tools.note')}</div>
-        <label className="dbq-model">
-          <input
-            type="checkbox"
-            checked={toolsOn}
-            disabled={!canWrite}
-            onChange={event => void onToggleTools(event.currentTarget.checked)}
-          />
-          <span className="dbq-model-main">
-            <span className="dbq-model-name"><span>{t('tools.toggle')}</span></span>
-          </span>
-        </label>
-        {toolsOn && <div className="dbq-note dbq-warn">{t('tools.warning')}</div>}
-        {toolsError !== null && <span className="dbq-error">{toolsError}</span>}
-      </div>
+            <div className="dbq-pref-row">
+              <div className="dbq-pref-info">
+                <span className="dbq-label">{t('cap.acpMode')}</span>
+                <span className="dbq-model-desc">{t('cap.acpModeNote')}</span>
+              </div>
+              <div className="dbq-seg-group" role="group" aria-label={t('cap.acpMode')}>
+                <button
+                  type="button"
+                  className={`dbq-seg-btn${acpDefaultMode === 'default' ? ' dbq-seg-btn-active' : ''}`}
+                  disabled={!canWrite}
+                  onClick={() => void onChangeAcpMode('default')}
+                >
+                  {t('cap.acpModeDefault')}
+                </button>
+                <button
+                  type="button"
+                  className={`dbq-seg-btn${acpDefaultMode === 'plan' ? ' dbq-seg-btn-active' : ''}`}
+                  disabled={!canWrite}
+                  onClick={() => void onChangeAcpMode('plan')}
+                >
+                  {t('cap.acpModePlan')}
+                </button>
+              </div>
+            </div>
+            {prefError !== null && <span className="dbq-error">{prefError}</span>}
+          </div>
+
+          <div className="dbq-section">
+            <div className="dbq-section-title">
+              <span>{t('tools.title')}</span>
+              <span className="dbq-count">{toolsOn ? t('tools.enabled') : t('tools.disabled')}</span>
+            </div>
+            <div className="dbq-note">{t('tools.note')}</div>
+            <label className="dbq-model">
+              <input
+                type="checkbox"
+                checked={toolsOn}
+                disabled={!canWrite}
+                onChange={event => void onToggleTools(event.currentTarget.checked)}
+              />
+              <span className="dbq-model-main">
+                <span className="dbq-model-name"><span>{t('tools.toggle')}</span></span>
+              </span>
+            </label>
+            {toolsOn && <div className="dbq-note dbq-warn">{t('tools.warning')}</div>}
+            {toolsError !== null && <span className="dbq-error">{toolsError}</span>}
+          </div>
+        </>
+      )}
+
+      {/* ================================================================
+       * TAB 4: Auth & System Ops (CLI QR login + Cookie + ACP warm pool)
+       * ================================================================ */}
+      {activeTab === 'system' && (
+        <>
+          <DoubaoCliSection t={t} canWrite={canWrite} onStatusChange={setCliSummary} />
+
+          <div className="dbq-section">
+            <div className="dbq-section-title">
+              <span>{t('auth.title')}</span>
+              <span className="dbq-count">
+                {auth === undefined
+                  ? '—'
+                  : auth.signedIn ? t('auth.signedIn') : t('auth.signedOut')}
+              </span>
+            </div>
+            {auth?.signedIn === true && (
+              <div className="dbq-note">
+                {auth.expiresAt === null
+                  ? t('auth.expiryUnknown')
+                  : t('auth.expires', { days: auth.daysLeft ?? 0 })}
+              </div>
+            )}
+            {auth?.signedIn === false && auth.detail !== null && (
+              <div className="dbq-note dbq-warn">{auth.detail}</div>
+            )}
+            <div className="dbq-actions">
+              <button
+                type="button"
+                className="dbq-btn dbq-primary"
+                onClick={() => void relogin()}
+                disabled={!canWrite || authBusy || authLoading}
+              >
+                {authBusy ? t('auth.relogining') : t('auth.relogin')}
+              </button>
+            </div>
+            <div className="dbq-note">{t('auth.note')}</div>
+            {authError !== null && <span className="dbq-error">{authError}</span>}
+          </div>
+
+          <div className="dbq-section">
+            <div className="dbq-section-title">
+              <span className="dbq-section-title-left">
+                <ZapBoltIcon size={14} />
+                <span>{t('system.poolTitle')}</span>
+              </span>
+              <span className="dbq-count">
+                {acpPool !== undefined
+                  ? t('hero.acpPool', { active: acpPool.activeCount, max: acpPool.maxSessions })
+                  : '—'}
+              </span>
+            </div>
+            {acpPool === undefined || acpPool.sessions.length === 0 ? (
+              <div className="dbq-note">{t('system.poolEmpty')}</div>
+            ) : (
+              <div className="dbq-models">
+                {acpPool.sessions.map((s) => (
+                  <div key={s.key} className="dbq-row">
+                    <div className="dbq-row-head">
+                      <span className="dbq-label">{s.modelId ?? 'Auto'}</span>
+                      <span className="dbq-count">
+                        {s.busy ? t('system.poolBusy') : t('system.poolIdle', { time: formatIdleShort(s.idleMs) })}
+                      </span>
+                    </div>
+                    <div className="dbq-row-foot">
+                      <span className="dbq-meta">{s.effort ?? 'default'}</span>
+                      {s.hasCloudId && <span className="dbq-meta">{t('system.poolCloudLinked')}</span>}
+                    </div>
+                  </div>
+                ))}
+              </div>
+            )}
+            <div className="dbq-actions">
+              <button
+                type="button"
+                className="dbq-btn"
+                onClick={() => void onResetAcpPool(false)}
+                disabled={!canWrite || poolBusy || (acpPool?.activeCount ?? 0) === 0}
+              >
+                {poolBusy ? t('system.poolResetting') : t('system.poolResetIdle')}
+              </button>
+              <button
+                type="button"
+                className="dbq-btn"
+                onClick={() => void onResetAcpPool(true)}
+                disabled={!canWrite || poolBusy || (acpPool?.activeCount ?? 0) === 0}
+              >
+                {t('system.poolResetAll')}
+              </button>
+            </div>
+          </div>
+
+          {/* ---- Cross-device cloud sessions ---- */}
+          <div className="dbq-section">
+            <div className="dbq-section-title">
+              <span>{t('sessions.title')}</span>
+              <span className="dbq-count">{String(cloudSessions.length)}</span>
+            </div>
+            <div className="dbq-note">{t('sessions.subtitle')}</div>
+            <div className="dbq-dir-input-row">
+              <input
+                type="search"
+                className="dbq-banner-input"
+                value={cloudQuery}
+                placeholder={t('sessions.searchPlaceholder')}
+                onChange={(e) => setCloudQuery(e.currentTarget.value)}
+              />
+              <button
+                type="button"
+                className="dbq-btn dbq-btn-sm"
+                disabled={cloudBusy}
+                onClick={() => void loadCloudSessions(false)}
+              >
+                {cloudBusy ? t('sessions.loading') : t('sessions.refresh')}
+              </button>
+            </div>
+            {cloudNotice !== null && <div className="dbq-saved">{cloudNotice}</div>}
+            {filteredCloudSessions.length === 0 ? (
+              <div className="dbq-note">{cloudBusy ? t('sessions.loading') : t('sessions.empty')}</div>
+            ) : (
+              <div className="dbq-session-list">
+                {filteredCloudSessions.map((cs) => (
+                  <div key={cs.sessionId} className="dbq-session-row">
+                    {renamingId === cs.sessionId ? (
+                      <div className="dbq-banner-revise" style={{ width: '100%' }}>
+                        <input
+                          type="text"
+                          className="dbq-banner-input"
+                          value={renameDraft}
+                          onChange={(e) => setRenameDraft(e.currentTarget.value)}
+                          onKeyDown={(e) => {
+                            if (e.key === 'Enter') void onCommitRenameSession(cs.sessionId)
+                          }}
+                        />
+                        <button
+                          type="button"
+                          className="dbq-btn dbq-btn-sm dbq-primary"
+                          disabled={cloudBusy || renameDraft.trim() === ''}
+                          onClick={() => void onCommitRenameSession(cs.sessionId)}
+                        >
+                          {t('sessions.renameSave')}
+                        </button>
+                        <button
+                          type="button"
+                          className="dbq-btn dbq-btn-sm"
+                          onClick={() => { setRenamingId(null); setRenameDraft('') }}
+                        >
+                          {t('sessions.renameCancel')}
+                        </button>
+                      </div>
+                    ) : (
+                      <>
+                        <div className="dbq-session-info">
+                          <span className="dbq-session-title" title={cs.title}>{cs.title}</span>
+                          <span className="dbq-session-meta">
+                            {`${cs.sessionId}${cs.updatedAt ? ` · ${cs.updatedAt}` : ''}`}
+                          </span>
+                        </div>
+                        <div className="dbq-session-actions">
+                          <button
+                            type="button"
+                            className="dbq-btn dbq-btn-sm"
+                            disabled={cloudBusy}
+                            onClick={() => void onExportCloudSession(cs.sessionId)}
+                          >
+                            {t('sessions.importDigest')}
+                          </button>
+                          <button
+                            type="button"
+                            className="dbq-btn dbq-btn-sm"
+                            disabled={!canWrite || cloudBusy}
+                            onClick={() => { setRenamingId(cs.sessionId); setRenameDraft(cs.title) }}
+                          >
+                            {t('sessions.rename')}
+                          </button>
+                          {confirmDeleteId === cs.sessionId ? (
+                            <button
+                              type="button"
+                              className="dbq-btn dbq-btn-sm dbq-primary"
+                              disabled={!canWrite || cloudBusy}
+                              onClick={() => void onDeleteCloudSession(cs.sessionId)}
+                            >
+                              {t('sessions.confirmDelete')}
+                            </button>
+                          ) : (
+                            <button
+                              type="button"
+                              className="dbq-btn dbq-btn-sm"
+                              disabled={!canWrite || cloudBusy}
+                              onClick={() => setConfirmDeleteId(cs.sessionId)}
+                            >
+                              {t('sessions.delete')}
+                            </button>
+                          )}
+                        </div>
+                      </>
+                    )}
+                  </div>
+                ))}
+              </div>
+            )}
+            {cloudHasMore && cloudNextCursor !== null && (
+              <div className="dbq-actions">
+                <button
+                  type="button"
+                  className="dbq-btn dbq-btn-sm"
+                  disabled={cloudBusy}
+                  onClick={() => void loadCloudSessions(true, cloudNextCursor)}
+                >
+                  {t('sessions.loadMore')}
+                </button>
+              </div>
+            )}
+          </div>
+
+          {/* ---- CLI background service & one-click diagnostic ---- */}
+          <div className="dbq-section">
+            <div className="dbq-section-title">
+              <span>{t('ops.serviceTitle')}</span>
+              <span className="dbq-count">
+                {serviceStatus === undefined
+                  ? '—'
+                  : serviceStatus.running
+                    ? `${t('ops.serviceRunning')}${serviceStatus.pid ? ` · PID ${serviceStatus.pid}` : ''}`
+                    : t('ops.serviceStopped')}
+              </span>
+            </div>
+            {serviceStatus !== undefined && (
+              <div className="dbq-note">{serviceStatus.summary}</div>
+            )}
+            <div className="dbq-actions">
+              <button
+                type="button"
+                className="dbq-btn dbq-btn-sm"
+                disabled={!canWrite || serviceBusy}
+                onClick={() => void onRunServiceAction('service-start')}
+              >
+                {t('ops.start')}
+              </button>
+              <button
+                type="button"
+                className="dbq-btn dbq-btn-sm"
+                disabled={!canWrite || serviceBusy}
+                onClick={() => void onRunServiceAction('service-stop')}
+              >
+                {t('ops.stop')}
+              </button>
+              <button
+                type="button"
+                className="dbq-btn dbq-btn-sm"
+                disabled={!canWrite || serviceBusy}
+                onClick={() => void onRunServiceAction('service-restart')}
+              >
+                {t('ops.restart')}
+              </button>
+              <button
+                type="button"
+                className="dbq-btn dbq-btn-sm dbq-primary"
+                disabled={diagBusy}
+                onClick={() => void onRunDiagnostic()}
+              >
+                {diagBusy ? t('ops.runningDiag') : t('ops.runDiag')}
+              </button>
+            </div>
+            {diagReport !== undefined && (
+              <div className="dbq-diag-box" role="status">
+                <div className="dbq-row-head">
+                  <span className="dbq-label">{t('ops.diagTitle')}</span>
+                  <span className={diagReport.ok ? 'dbq-saved' : 'dbq-error'}>
+                    {diagReport.ok ? t('ops.diagPass') : t('ops.diagWarn')}
+                  </span>
+                </div>
+                {diagReport.notes.map((line, i) => (
+                  <div key={i} className="dbq-diag-note">{line}</div>
+                ))}
+              </div>
+            )}
+          </div>
+        </>
+      )}
     </div>
   )
 }

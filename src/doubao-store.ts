@@ -34,9 +34,15 @@ import { mkdirSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { dirname, join } from 'node:path'
 import {
+  ACP_DEFAULT_MODE_FIELD,
+  ALL_SKILL_GROUPS,
   AUTO_CHECKIN_FIELD,
   ENABLED_MODEL_IDS_FIELD,
+  ENABLED_SKILL_GROUPS_FIELD,
+  EXTRA_SKILL_DIRS_FIELD,
+  LOW_POINTS_THRESHOLD_FIELD,
   PROFILE_DIR_FIELD,
+  SHOW_NON_DOUBAO_TRIGGER_FIELD,
   TOOL_EMULATION_FIELD,
   enabledIdsOf,
   profileDirOf,
@@ -48,17 +54,33 @@ export function settingsFilePath(): string {
   return join(homedir(), '.dsh', 'dsh-connect-doubao.settings.json')
 }
 
+const VALID_SKILL_GROUPS = new Set<string>(ALL_SKILL_GROUPS)
+
 /** The subset of a config blob this plugin can persist. */
 function normalise(raw: unknown): Partial<DoubaoSettings> {
   const out: Partial<DoubaoSettings> = {}
+  const rec = raw as Record<string, unknown> | undefined
   const ids = enabledIdsOf(raw)
   if (ids !== undefined) out.enabledModelIds = ids
-  const tools = (raw as { toolEmulation?: unknown } | undefined)?.toolEmulation
+  const tools = rec?.toolEmulation
   if (typeof tools === 'boolean') out.toolEmulation = tools
-  const profile = (raw as { profileDir?: unknown } | undefined)?.profileDir
+  const profile = rec?.profileDir
   if (typeof profile === 'string') out.profileDir = profile
-  const auto = (raw as { autoCheckin?: unknown } | undefined)?.autoCheckin
+  const auto = rec?.autoCheckin
   if (typeof auto === 'boolean') out.autoCheckin = auto
+  if (typeof rec?.showNonDoubaoTrigger === 'boolean') out.showNonDoubaoTrigger = rec.showNonDoubaoTrigger
+  if (typeof rec?.lowPointsThresholdPercent === 'number' && Number.isFinite(rec.lowPointsThresholdPercent)) {
+    out.lowPointsThresholdPercent = Math.min(30, Math.max(5, Math.round(rec.lowPointsThresholdPercent)))
+  }
+  if (Array.isArray(rec?.enabledSkillGroups)) {
+    out.enabledSkillGroups = [...new Set(rec.enabledSkillGroups.filter((g): g is string => typeof g === 'string' && VALID_SKILL_GROUPS.has(g)))]
+  }
+  if (Array.isArray(rec?.extraSkillDirs)) {
+    out.extraSkillDirs = [...new Set(rec.extraSkillDirs.filter((d): d is string => typeof d === 'string' && d.trim() !== '').map(d => d.trim()))]
+  }
+  if (rec?.acpDefaultMode === 'default' || rec?.acpDefaultMode === 'plan') {
+    out.acpDefaultMode = rec.acpDefaultMode
+  }
   return out
 }
 
@@ -96,13 +118,25 @@ export function withStoredSettings(config: unknown, path: string = settingsFileP
     profileDir: profileDirOf(config) ?? '',
     autoCheckin: (config as { autoCheckin?: unknown } | undefined)?.autoCheckin === true,
   }
+  const baseExtra = normalise(config)
   const stored = readStoredSettings(path)
-  return {
+  const merged: DoubaoSettings = {
     enabledModelIds: stored.enabledModelIds ?? base.enabledModelIds,
     toolEmulation: stored.toolEmulation ?? base.toolEmulation,
     profileDir: stored.profileDir ?? base.profileDir,
     autoCheckin: stored.autoCheckin ?? base.autoCheckin,
   }
+  const showNonDoubao = stored.showNonDoubaoTrigger ?? baseExtra.showNonDoubaoTrigger
+  if (showNonDoubao !== undefined) merged.showNonDoubaoTrigger = showNonDoubao
+  const threshold = stored.lowPointsThresholdPercent ?? baseExtra.lowPointsThresholdPercent
+  if (threshold !== undefined) merged.lowPointsThresholdPercent = threshold
+  const skillGroups = stored.enabledSkillGroups ?? baseExtra.enabledSkillGroups
+  if (skillGroups !== undefined) merged.enabledSkillGroups = skillGroups
+  const extraDirs = stored.extraSkillDirs ?? baseExtra.extraSkillDirs
+  if (extraDirs !== undefined) merged.extraSkillDirs = extraDirs
+  const acpMode = stored.acpDefaultMode ?? baseExtra.acpDefaultMode
+  if (acpMode !== undefined) merged.acpDefaultMode = acpMode
+  return merged
 }
 
 /**
@@ -118,12 +152,18 @@ export function writeStoredSetting(
   value: unknown,
   path: string = settingsFilePath(),
 ): void {
-  if (
-    field !== ENABLED_MODEL_IDS_FIELD
-    && field !== TOOL_EMULATION_FIELD
-    && field !== PROFILE_DIR_FIELD
-    && field !== AUTO_CHECKIN_FIELD
-  ) {
+  const persistable = new Set<string>([
+    ENABLED_MODEL_IDS_FIELD,
+    TOOL_EMULATION_FIELD,
+    PROFILE_DIR_FIELD,
+    AUTO_CHECKIN_FIELD,
+    SHOW_NON_DOUBAO_TRIGGER_FIELD,
+    LOW_POINTS_THRESHOLD_FIELD,
+    ENABLED_SKILL_GROUPS_FIELD,
+    EXTRA_SKILL_DIRS_FIELD,
+    ACP_DEFAULT_MODE_FIELD,
+  ])
+  if (!persistable.has(field)) {
     throw new Error(`field ${field} is not persistable`)
   }
   const next = { ...readStoredSettings(path) }
@@ -138,6 +178,27 @@ export function writeStoredSetting(
   } else if (field === AUTO_CHECKIN_FIELD) {
     if (typeof value !== 'boolean') throw new Error(`invalid value for ${field}`)
     next.autoCheckin = value
+  } else if (field === SHOW_NON_DOUBAO_TRIGGER_FIELD) {
+    if (typeof value !== 'boolean') throw new Error(`invalid value for ${field}`)
+    next.showNonDoubaoTrigger = value
+  } else if (field === LOW_POINTS_THRESHOLD_FIELD) {
+    if (typeof value !== 'number' || !Number.isFinite(value) || value < 5 || value > 30) {
+      throw new Error(`invalid value for ${field}`)
+    }
+    next.lowPointsThresholdPercent = Math.round(value)
+  } else if (field === ENABLED_SKILL_GROUPS_FIELD) {
+    if (!Array.isArray(value) || !value.every(entry => typeof entry === 'string' && VALID_SKILL_GROUPS.has(entry))) {
+      throw new Error(`invalid value for ${field}`)
+    }
+    next.enabledSkillGroups = [...new Set(value)]
+  } else if (field === EXTRA_SKILL_DIRS_FIELD) {
+    if (!Array.isArray(value) || !value.every(entry => typeof entry === 'string')) {
+      throw new Error(`invalid value for ${field}`)
+    }
+    next.extraSkillDirs = [...new Set(value.map(s => s.trim()).filter(Boolean))]
+  } else if (field === ACP_DEFAULT_MODE_FIELD) {
+    if (value !== 'default' && value !== 'plan') throw new Error(`invalid value for ${field}`)
+    next.acpDefaultMode = value
   } else {
     if (typeof value !== 'string') throw new Error(`invalid value for ${field}`)
     next.profileDir = value

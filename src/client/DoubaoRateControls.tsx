@@ -9,9 +9,10 @@
  */
 import { createElement, useEffect } from 'react'
 import type { ComponentType } from 'react'
-import type { DoubaoRateTag } from './contract.ts'
+import { formatContextWindow, type DoubaoRateTag } from './contract.ts'
 import type { Translate } from './locales.ts'
 import { DOUBAO_CARD_CSS } from './styles.ts'
+import { EyeVisionIcon } from './icons.tsx'
 import {
   findCatalogModelEntry,
   isDoubaoProviderId,
@@ -187,11 +188,19 @@ export function DoubaoModelOptionLabel(props: ModelLabelSlotProps) {
 
   const entry = findCatalogModelEntry(catalog, model.id)
   const rate = entry?.rate ?? null
+  const ctxLabel = formatContextWindow(entry?.contextWindow)
+  const showVision = entry?.supportsImage === true
 
   return (
     <span className="dbq-picker-label" data-placement={placement}>
       <span className="dbq-picker-name">{model.name}</span>
       {model.badge !== undefined && <HostBadge badge={model.badge} resolveText={resolveText} />}
+      {ctxLabel !== null && <span className="dbq-picker-cap">{ctxLabel}</span>}
+      {showVision && (
+        <span className="dbq-vision-icon" title={t('models.visionTag')}>
+          <EyeVisionIcon size={12} />
+        </span>
+      )}
       {rate !== null && <RatePill rate={rate} tooltip={t('picker.rateTooltip')} />}
     </span>
   )

@@ -30,10 +30,10 @@ describe('/checkin route auto status & manual-sync hook', () => {
     let route: { handler: (req: IncomingMessage, res: ServerResponse) => Promise<void> } | undefined
     const webServer = { register: (r: typeof route) => { route = r; return () => {} } }
     registerDoubaoCheckinRoute({ webServer: webServer as never }, deps)
-    const call = async (method: string, body?: unknown) => {
+    const call = async (method: string, body?: unknown, url = '/plugins/dsh-connect-doubao/checkin') => {
       const headers: Record<string, string> = { host: '127.0.0.1:39517', 'x-dsh-doubao-write': '1' }
       const chunks = body === undefined ? [] : [Buffer.from(JSON.stringify(body))]
-      const req = Object.assign({ method, headers }, { async *[Symbol.asyncIterator]() { for (const c of chunks) yield c } }) as unknown as IncomingMessage
+      const req = Object.assign({ method, url, headers }, { async *[Symbol.asyncIterator]() { for (const c of chunks) yield c } }) as unknown as IncomingMessage
       const state = { status: 0, body: '' }
       const res = { writeHead(c: number) { state.status = c }, end(b?: string) { state.body = b ?? '' } } as unknown as ServerResponse
       await route!.handler(req, res)
@@ -66,6 +66,19 @@ describe('/checkin route auto status & manual-sync hook', () => {
     expect(onManualSigned).toHaveBeenCalledWith('signed')
     expect(p.json.view.auto.enabled).toBe(true)
   })
+
+  it('forces fresh detail read on GET ?force=1 and settles auto scheduler when upstream reports signed', async () => {
+    checkinViewMock.mockResolvedValue({
+      ok: true, state: 'signed', date: '2026-12-30', continuousDays: 3, totalDays: 39,
+      rewardAmount: 200, claimableCount: 0, totalEarned: 11600, reason: null, detail: null,
+    })
+    const onManualSigned = vi.fn()
+    const { call } = captureRoute({ onManualSigned })
+    const g = await call('GET', undefined, '/plugins/dsh-connect-doubao/checkin?force=1')
+    expect(g.status).toBe(200)
+    expect(checkinViewMock).toHaveBeenCalledWith({ force: true })
+    expect(onManualSigned).toHaveBeenCalledWith('already')
+  })
 })
 
 describe('autoCheckinStatusText (card auto-checkin status line)', () => {
@@ -85,6 +98,10 @@ describe('autoCheckinStatusText (card auto-checkin status line)', () => {
     const failed = autoCheckinStatusText({ ...baseView, auto: { enabled: true, date: '2026-12-29', attempts: 3, lastAttemptAt: 1, done: true, outcome: 'failed', reason: 'login_expired' } }, t)
     expect(failed?.error).toBe(true)
     expect(failed?.text).toContain('登录态失效')
+
+    const clientReq = autoCheckinStatusText({ ...baseView, auto: { enabled: true, date: '2026-12-30', attempts: 1, lastAttemptAt: 1, done: true, outcome: 'failed', reason: 'client_required' } }, t)
+    expect(clientReq?.error).toBe(true)
+    expect(clientReq?.text).toContain('710010702')
 
     const manualDone = autoCheckinStatusText({ ...baseView, state: 'signed', auto: { enabled: true, date: '2026-12-29', attempts: 0, lastAttemptAt: 0, done: true, outcome: 'already', reason: null } }, t)
     expect(manualDone?.text).toBe('今日已签到')

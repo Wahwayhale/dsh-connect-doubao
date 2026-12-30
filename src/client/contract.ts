@@ -18,6 +18,153 @@ export const DOUBAO_QUOTA_PATH = '/plugins/dsh-connect-doubao/quota'
 /** Per-model-call points consumption ledger route. */
 export const DOUBAO_POINTS_USAGE_PATH = '/plugins/dsh-connect-doubao/points-usage'
 
+/** Live ACP warm session pool status & reset route. */
+export const DOUBAO_ACP_POOL_PATH = '/plugins/dsh-connect-doubao/acp-pool'
+
+/** Official + local CLI skills discovery route. */
+export const DOUBAO_SKILLS_PATH = '/plugins/dsh-connect-doubao/skills'
+
+/** Running upstream tasks, Plan approvals & active Goal route. */
+export const DOUBAO_TASKS_PATH = '/plugins/dsh-connect-doubao/tasks'
+
+/** Cross-device Doubao cloud sessions route. */
+export const DOUBAO_CLOUD_SESSIONS_PATH = '/plugins/dsh-connect-doubao/cloud-sessions'
+
+/** Official CLI background service control & diagnostics route. */
+export const DOUBAO_SYSTEM_PATH = '/plugins/dsh-connect-doubao/system'
+
+export interface AcpPoolSessionView {
+  key: string
+  modelId: string | null
+  effort: string | null
+  mode?: string | null
+  busy: boolean
+  idleMs: number
+  hasCloudId: boolean
+}
+
+export interface AcpAvailableCommandView {
+  name: string
+  description: string
+}
+
+export interface AcpPoolStatusView {
+  ok: boolean
+  activeCount: number
+  busyCount: number
+  maxSessions: number
+  idleTtlMs: number
+  sessions: AcpPoolSessionView[]
+  availableCommands?: AcpAvailableCommandView[]
+}
+
+export interface DoubaoCliSkillEntry {
+  id: string
+  name: string
+  source: string
+  category: string
+  group: DoubaoSkillGroupId | 'local' | 'other'
+  available: boolean
+  description: string
+  localPath?: string
+}
+
+export interface DoubaoSkillsView {
+  ok: boolean
+  count: number
+  officialCount: number
+  localCount: number
+  skills: DoubaoCliSkillEntry[]
+  fetchedAt: number
+  error: string | null
+}
+
+export interface DoubaoTaskView {
+  id: string
+  kind: string
+  label: string
+  startedAt: number
+  endedAt: number | null
+  elapsedMs: number
+  status: 'running' | 'completed' | 'failed' | 'cancelled'
+  detail: string | null
+}
+
+export interface DoubaoPendingPlanView {
+  sessionId: string
+  summary: string
+  updatedAt: number
+}
+
+export interface DoubaoActiveGoalView {
+  sessionId: string
+  objective: string
+  startedAt: number
+}
+
+export interface DoubaoTasksSnapshotView {
+  ok: boolean
+  activeTasks: DoubaoTaskView[]
+  recentTasks: DoubaoTaskView[]
+  pendingPlan: DoubaoPendingPlanView | null
+  activeGoal: DoubaoActiveGoalView | null
+  updatedAt: number
+}
+
+export interface CloudSessionEntry {
+  sessionId: string
+  title: string
+  updatedAt: string
+  cwd: string | null
+}
+
+export interface CloudSessionsListView {
+  ok: boolean
+  count: number
+  sessions: CloudSessionEntry[]
+  nextCursor: string | null
+  hasMore: boolean
+  error: string | null
+}
+
+export interface CloudSessionExportView {
+  ok: boolean
+  sessionId: string
+  turns: Array<{ query: string; response: string }>
+  markdown: string
+  error: string | null
+}
+
+export interface CliServiceStatusView {
+  ok: boolean
+  running: boolean
+  pid: number | null
+  uptimeText: string | null
+  summary: string
+  checkedAt: number
+}
+
+export interface CliDiagnosticReportView {
+  ok: boolean
+  generatedAt: number
+  cliInstalled: boolean
+  cliLoggedIn: boolean
+  cliVersion: string | null
+  authProbeMs: number
+  service: CliServiceStatusView
+  acpPoolActive: number
+  acpPoolMax: number
+  notes: string[]
+}
+
+export interface QuotaBalanceUsageView {
+  category?: number
+  title: string
+  usedAmount?: number
+  totalAmount?: number
+  usedPercent?: number
+}
+
 export interface PointsUsageEntryView {
   id: string
   at: number
@@ -42,6 +189,8 @@ export interface PointsUsageView {
   totalCalls: number
   measuredCount: number
   totalMeasuredPoints: number
+  todayCalls?: number
+  todayMeasuredPoints?: number
   byModel: PointsUsageModelSummaryView[]
   entries: PointsUsageEntryView[]
 }
@@ -91,6 +240,8 @@ export interface DoubaoQuotaView {
   available: number | null
   /** Official `quota_remaining_amount` remaining points when reported, else `available`. */
   remainingPoints?: number | null
+  /** Official category breakdown (`quota_blance_usage`: package / bonus etc.), when reported. */
+  balanceUsage?: QuotaBalanceUsageView[]
   /** Epoch ms when this reading was taken. */
   fetchedAt: number
   /** Host-side failure text, or null. */
@@ -225,6 +376,12 @@ export interface DoubaoModelEntry {
   badge: string | null
   /** Billing-multiplier / campaign tag from the client menu, else null. */
   rate: DoubaoRateTag | null
+  /** Context window size in tokens, when reported (e.g. 256000 / 300000). */
+  contextWindow?: number
+  /** True when the model accepts inbound images. */
+  supportsImage?: boolean
+  /** True when CLI reports this model as default. */
+  isDefault?: boolean
   reasoningLevels: DoubaoReasoningLevelEntry[]
 }
 
@@ -276,6 +433,74 @@ export function enabledModelIdsOf(configured: unknown): string[] | undefined {
 
 /** Settings field holding the tool-emulation switch. */
 export const DOUBAO_TOOL_EMULATION_FIELD = 'toolEmulation'
+
+/** Settings field: whether to show a compact Doubao skill trigger on non-Doubao models (default false). */
+export const DOUBAO_SHOW_NON_DOUBAO_TRIGGER_FIELD = 'showNonDoubaoTrigger'
+
+/** Settings field: low balance alert threshold percentage (5..30, default 10). */
+export const DOUBAO_LOW_POINTS_THRESHOLD_FIELD = 'lowPointsThresholdPercent'
+
+/** Settings field: enabled upstream skill group ids. */
+export const DOUBAO_ENABLED_SKILL_GROUPS_FIELD = 'enabledSkillGroups'
+
+/** Settings field: extra local `--skill-dir` paths. */
+export const DOUBAO_EXTRA_SKILL_DIRS_FIELD = 'extraSkillDirs'
+
+/** Settings field: default ACP execution mode (`default` | `plan`). */
+export const DOUBAO_ACP_DEFAULT_MODE_FIELD = 'acpDefaultMode'
+
+export const ALL_SKILL_GROUPS = [
+  'creative',
+  'mediakit',
+  'office',
+  'lark',
+  'browser',
+  'cron',
+  'giftcard',
+] as const
+
+export type DoubaoSkillGroupId = (typeof ALL_SKILL_GROUPS)[number]
+
+export const DEFAULT_ENABLED_SKILL_GROUPS: readonly DoubaoSkillGroupId[] = [
+  'creative',
+  'mediakit',
+  'office',
+]
+
+export function showNonDoubaoTriggerOf(configured: unknown): boolean {
+  return (configured as { showNonDoubaoTrigger?: unknown } | undefined)?.showNonDoubaoTrigger === true
+}
+
+export function lowPointsThresholdOf(configured: unknown): number {
+  const raw = (configured as { lowPointsThresholdPercent?: unknown } | undefined)?.lowPointsThresholdPercent
+  if (typeof raw !== 'number' || !Number.isFinite(raw)) return 10
+  return Math.min(30, Math.max(5, Math.round(raw)))
+}
+
+export function enabledSkillGroupsOf(configured: unknown): DoubaoSkillGroupId[] {
+  const raw = (configured as { enabledSkillGroups?: unknown } | undefined)?.enabledSkillGroups
+  if (!Array.isArray(raw)) return [...DEFAULT_ENABLED_SKILL_GROUPS]
+  const allowed = new Set<string>(ALL_SKILL_GROUPS)
+  return [...new Set(raw.filter((x): x is DoubaoSkillGroupId => typeof x === 'string' && allowed.has(x)))]
+}
+
+export function extraSkillDirsOf(configured: unknown): string[] {
+  const raw = (configured as { extraSkillDirs?: unknown } | undefined)?.extraSkillDirs
+  if (!Array.isArray(raw)) return []
+  return [...new Set(raw.filter((x): x is string => typeof x === 'string' && x.trim() !== '').map((x) => x.trim()))]
+}
+
+export function acpDefaultModeOf(configured: unknown): 'default' | 'plan' {
+  const raw = (configured as { acpDefaultMode?: unknown } | undefined)?.acpDefaultMode
+  return raw === 'plan' ? 'plan' : 'default'
+}
+
+/** Format context window size cleanly (e.g. 256000 -> "256K", 300000 -> "300K"). */
+export function formatContextWindow(tokens: number | undefined): string | null {
+  if (typeof tokens !== 'number' || !Number.isFinite(tokens) || tokens <= 0) return null
+  if (tokens >= 1_000_000) return `${(tokens / 1_000_000).toFixed(tokens % 1_000_000 === 0 ? 0 : 1)}M`
+  return `${Math.round(tokens / 1000)}K`
+}
 
 /**
  * Read the tool-emulation switch out of a settings snapshot.

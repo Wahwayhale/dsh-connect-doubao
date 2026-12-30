@@ -111,6 +111,31 @@
 - **MCP 联动**：根目录 `doubao_mcp.py` 也已重写为纯 CLI（工具 `doubao_generate_image` 与 `doubao_chat`），已在会话内热重载并实测生图（37.7s 无水印出图）与多轮对话续聊（准确回答上一轮暗号）。
 - **宿主热载**：当前 `desktop` profile 通过软链挂载本仓库；修改后 `npm run check` + `plugin_manager` `set_plugin`（`target: "include:dsh-connect-doubao"`, `enabled: true`）触发 `hmr.reconcileProfile()` 热载，无需重启 DSH 主进程；条目保持 `active`，`/cli`、`/quota`、`/checkin` 路由在线。浏览器端若仍是旧卡片，重开设置卡片或 `Ctrl+R` 刷新加载新 `lib/client.js`。
 
+## Phase 1–4 全面能力与交互升级（2026-12-30）
+
+在纯官方 CLI 架构之上，插件补齐了上游 `doubao` CLI（v2.42.1）全量能力、原生 DSH Agent 工具矩阵、DSH 0.4 安全准入、双主题高精度 UI 与对话框三层渐进交互体系：
+
+- **安全准入与持久化账本（Phase 1）**：
+  - 所有插件 HTTP 路由声明 DSH 0.4 `auth: 'required'`，并在 `guard()` 软接 `ctx.connection.admit` 准入校验；回环 Host/Origin 与写请求 `x-dsh-doubao-write` 守卫保持不变。
+  - `PointsUsageLedger` 支持跨重启原子落盘（`~/.dsh/dsh-connect-doubao-points-ledger.json`，7 天保留、最多 300 条），新增当日调用次数与积分汇总（`todayCalls` / `todayMeasuredPoints`）。
+  - 新增 `GET/POST /plugins/dsh-connect-doubao/acp-pool` 实时查看与释放 ACP 热会话池。
+- **上游 31 项官方在线技能、原生 DSH 工具与通用多模态产物（Phase 2）**：
+  - `src/doubao-skills.ts`：封装 `doubao skill list [--skill-dir ...] --json`，映射全部 31 项官方在线技能至 7 个能力分组（默认安全开放：`creative` / `mediakit` / `office`；高权限按需开启：`lark` / `browser` / `cron` / `giftcard`）并分离本地用户技能。
+  - `src/doubao-artifacts.ts`：通用多模态产物落盘引擎（图片 PNG/JPG/WebP/GIF、视频 MP4/WebM/MOV、音频 MP3/WAV/M4A/OGG、办公文档 PPTX/DOCX/PDF/XLSX、网页 HTML/SVG），支持魔数校验、SHA-256 去重、`targetDir` 复制与 14 天自动清理。
+  - `src/doubao-dsh-tools.ts`：通过软注入 `ctx.inject(['tools'], ...)` 向 DSH Agent 动态注册最多 10 个豆包原生工具（`doubao_generate_image` / `doubao_generate_video` / `doubao_generate_music` / `doubao_visualize` / `doubao_mediakit` / `doubao_office_doc` 以及按需开启的 `doubao_lark_action` / `doubao_browser_agent` / `doubao_cron` / `doubao_redeem_gift_card`），让任意模型（DeepSeek / Claude / GPT 等）在 DSH 内直接调用豆包云端能力；礼品卡工具强制两步确认（默认仅查询，必须显式 `confirm: true` 才兑换）。
+  - `src/doubao-tasks.ts` + `/tasks`：追踪长耗时上游任务进度（支持 `AbortController` 一键中止）以及 Plan 审批 / Goal 状态。
+- **ACP 进阶能力、跨设备云端会话与运维控制（Phase 3–4）**：
+  - `src/doubao-acp-pool.ts`：支持 `--skill-dir` 自动透传、`session/set_mode`（`default` / `plan`）、并捕获上游 `available_commands_update` 动态指令清单。
+  - `src/doubao-cloud-sessions.ts` + `/cloud-sessions`：封装 `--list --json`、`--export`（Markdown 摘要直插对话框）、`rename`、`delete --yes` 以及 `--approve-plan` / `--revise-plan` / `--delete-goal`。
+  - `src/doubao-service.ts` + `/system`：封装 `--service-status` / `--service-start` / `--service-stop` / `--service-restart --yes` 与一键健康诊断（版本、鉴权探测耗时、后台服务与 ACP 热池报告）。
+- **UI 美学与对话框三层小卡片（UI Redesign）**：
+  - **品牌图标与双主题精密仪器风格**：通过 `settings.section.icon` 注入纯内联 SVG 豆包导航图标（`DoubaoNavIcon`），全量使用 `--dsw-*` + 安全 fallback，自动适配 DSH 亮/暗双主题，零裸十六进制色值与外部图标依赖。
+  - **4-Tab 设置控制台（`DoubaoQuotaCard`）**：顶部 Bento 摘要头 + 4 个分段页签（`概览与额度` / `模型与倍率` / `能力与偏好` / `登录与运维`），维持挂载只读零轮询契约，Tab 3/4 的技能清单、云端会话与服务诊断均为按需懒加载。
+  - **对话框三层渐进交互**：
+    - **L1 胶囊（`conversation.input.right`）**：豆包模型下显示热池绿点 + 金色积分数字 + 未签到小红点；非豆包模型**默认完全隐藏**，设置项开启 `showNonDoubaoTrigger` 后显示 `28×28` 极简豆包图标直达能力页。
+    - **L2 3-Tab 悬浮小卡片**：支持 Pin 钉住、卡片内一键签到、双段额度条、额度消耗滚动明细、2×3 快捷能力模板（点击自动填入输入框，零误扣积分）、动态 ACP 快捷指令，以及热池监控与最近云端会话一键导入摘要。
+    - **L3 条件上下文条（`conversation.input.above`，`DoubaoContextBanner`）**：空闲时返回 `null`（零占位），仅在有长耗时任务、Plan 待审批、Goal 进行中或余额 ≤ 5% 告急时渲染 32px 单行精简条。
+
 ## 备份与恢复老方案
 
 老方案已从工作区删除，删除前完整打包并验证可读：

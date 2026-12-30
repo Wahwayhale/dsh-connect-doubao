@@ -20,12 +20,13 @@
  */
 import type { Api, AuthContext, CredentialStore, Model, Provider } from '@earendil-works/pi-ai'
 import { openAICompletionsApi } from '@earendil-works/pi-ai/api/openai-completions.lazy'
-import { resolveRetryPolicy } from '@deepseek-ai/dsh-llm'
-import { PiAiAdapter } from '@deepseek-ai/dsh-llm-pi-ai'
+import { resolveImageAttachmentAccess, resolveRetryPolicy } from '@deepseek-ai/dsh-llm'
+import { PiAiAdapter, type PiAiAdapterOptions } from '@deepseek-ai/dsh-llm-pi-ai'
 import type { ResolvedPiAiProviderProfile } from '@deepseek-ai/dsh-llm-pi-ai'
 import type { DoubaoShim } from './doubao-shim.ts'
 import {
   DOUBAO_CONTEXT_WINDOW,
+  DOUBAO_IMAGE_MODEL_ID,
   DOUBAO_MAX_TOKENS,
   DOUBAO_MODELS,
   DOUBAO_PROVIDER,
@@ -65,7 +66,7 @@ const INERT_AUTH: { credentials: CredentialStore; authContext: AuthContext } = {
 /** No per-token pricing is knowable for a subscription quota; report zero. */
 const NO_COST = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 } as const
 
-/** Valid resolved image budgets, required even for this text-only route. */
+/** Valid resolved image budgets for multimodal image input on this route. */
 const REQUEST_IMAGE_BUDGETS = {
   maxRequestImageBytes: 20_971_520,
   maxRequestImages: 50,
@@ -151,7 +152,9 @@ function toPiModel(info: DoubaoModelInfo, baseUrl: string, providerId: string): 
     api: 'openai-completions',
     provider: providerId,
     baseUrl,
-    input: ['text'],
+    // Doubao CLI reads staged image files via its own multimodal Read tool; only
+    // the text-to-image alias (`image-gen`) is text-only on the input side.
+    input: info.id === DOUBAO_IMAGE_MODEL_ID ? (['text'] as Array<'text' | 'image'>) : (['text', 'image'] as Array<'text' | 'image'>),
     cost: NO_COST,
     contextWindow: info.contextWindow ?? DOUBAO_CONTEXT_WINDOW,
     maxTokens: DOUBAO_MAX_TOKENS,
@@ -194,6 +197,10 @@ export interface DoubaoAdapterOptions {
    * so callers can re-emit adapter availability (`adapterRelease.replace`).
    */
   onBaseUrlReady?: () => void
+  /** Host durable attachment service (`ctx.get('attachments')`), required by PiAiAdapter for image input. */
+  resolveAttachments?: () => unknown
+  /** Bridge host paths (`ctx.get('fs')?.processPathFromHostPath`) for image handle metadata. */
+  resolveHostPath?: (hostPath: string) => string | undefined
 }
 
 /**
@@ -282,14 +289,34 @@ export function createDoubaoAdapter(options: DoubaoAdapterOptions): DoubaoAdapte
   // Replacing (not mutating) the map forces the next profiles read to rebuild.
   let profiles = new Map<string, ResolvedPiAiProviderProfile>([[providerId, profile]])
 
-  const adapter = new PiAiAdapter({
-    profiles: () => profiles,
-    auth: INERT_AUTH,
-    // The shim's per-process shared secret becomes the OpenAI apiKey, which
-    // pi-ai sends as `Authorization: Bearer`. The shim validates it and never
-    // forwards it upstream.
-    resolveApiKey: async () => shim.token(),
-  })
+    const adapter = new PiAiAdapter({
+      profiles: () => profiles,
+      auth: INERT_AUTH,
+      // The shim's per-process shared secret becomes the OpenAI apiKey, which
+      // pi-ai sends as `Authorization: Bearer`. The shim validates it and never
+      // forwards it upstream.
+      resolveApiKey: async () => shim.token(),
+      // Without resolveAttachments PiAiAdapter throws
+      // `pi-ai image input requires the durable attachment service` on any image
+      // turn, even when model.input advertises 'image'. ReadImageRequest returns
+      // resized request bytes which pi-ai then serialises as base64 image_url.
+      ...(options.resolveAttachments !== undefined
+        ? {
+            resolveAttachments: options.resolveAttachments as NonNullable<PiAiAdapterOptions['resolveAttachments']>,
+            resolveImageAccess: (attachments, ref) => {
+              try {
+                return resolveImageAttachmentAccess(
+                  attachments,
+                  (hostPath) => options.resolveHostPath?.(hostPath),
+                  ref,
+                )
+              } catch {
+                return undefined
+              }
+            },
+          }
+        : {}),
+    })
 
   return {
     adapter,

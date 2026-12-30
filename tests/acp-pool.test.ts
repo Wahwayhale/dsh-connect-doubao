@@ -1,4 +1,5 @@
 import { EventEmitter } from 'node:events'
+import { join } from 'node:path'
 import { PassThrough, Writable } from 'node:stream'
 import type { ChildProcess, spawn as SpawnType } from 'node:child_process'
 import { afterEach, describe, expect, it, vi } from 'vitest'
@@ -364,6 +365,39 @@ describe('DoubaoAcpPool — warm ACP session reuse & isolation', () => {
     const fsResp = servers[0]!.received.find((m) => m['id'] === 778)
     expect((permResp?.['result'] as { outcome: { outcome: string } }).outcome.outcome).toBe('cancelled')
     expect((fsResp?.['error'] as { code: number }).code).toBe(-32601)
+  })
+
+  it('auto-allows read-only Read permission inside workspace (including localized title) and declines outside', async () => {
+    const { pool, servers } = makePool({
+      onPrompt: (srv, _p, reply) => {
+        srv.requestFromServer('session/request_permission', {
+          sessionId: srv.acpSessionId,
+          toolCall: { title: '读取文件内容', kind: 'read', rawInput: { file_path: join(process.cwd(), 'uploads', 'cat.png') } },
+          options: [{ optionId: 'allow_once', kind: 'allow_once' }, { optionId: 'reject_once', kind: 'reject_once' }],
+        }, 801)
+        srv.requestFromServer('session/request_permission', {
+          sessionId: srv.acpSessionId,
+          toolCall: { title: '读取文件内容', kind: 'read', rawInput: { file_path: join(process.cwd(), '..', 'outside-secret.png') } },
+          options: [{ optionId: 'allow_once', kind: 'allow_once' }, { optionId: 'reject_once', kind: 'reject_once' }],
+        }, 802)
+        srv.requestFromServer('session/request_permission', {
+          sessionId: srv.acpSessionId,
+          toolCall: { title: 'Edit', kind: 'edit', rawInput: { file_path: join(process.cwd(), 'a.txt') } },
+          options: [{ optionId: 'allow_once', kind: 'allow_once' }],
+        }, 803)
+        setTimeout(() => {
+          srv.notify({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'ok' } })
+          reply({ stopReason: 'end_turn' })
+        }, 15)
+      },
+    })
+    await pool.chat('看图', { sessionKey: 'read-perm' })
+    const r801 = servers[0]!.received.find((m) => m['id'] === 801)
+    const r802 = servers[0]!.received.find((m) => m['id'] === 802)
+    const r803 = servers[0]!.received.find((m) => m['id'] === 803)
+    expect(r801?.['result']).toEqual({ outcome: { outcome: 'selected', optionId: 'allow_once' } })
+    expect((r802?.['result'] as { outcome: { outcome: string } }).outcome.outcome).toBe('cancelled')
+    expect((r803?.['result'] as { outcome: { outcome: string } }).outcome.outcome).toBe('cancelled')
   })
 
   it('sends session/cancel on abort and rejects with AbortError', async () => {

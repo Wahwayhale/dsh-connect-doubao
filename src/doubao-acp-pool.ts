@@ -27,7 +27,7 @@
  */
 import { spawn, type ChildProcess } from 'node:child_process'
 import { existsSync, readFileSync, readdirSync } from 'node:fs'
-import { join } from 'node:path'
+import { isAbsolute, join, resolve, sep } from 'node:path'
 import type { ChatRequestOptions, DoubaoChatResult, StreamCallbacks } from './doubao-types.ts'
 import { DoubaoUpstreamError } from './doubao-types.ts'
 
@@ -48,6 +48,8 @@ export interface AcpPoolDependencies {
   bin: string
   cwd: string
   env: () => NodeJS.ProcessEnv
+  /** Optional extra `--skill-dir` paths forwarded to `doubao acp serve`. */
+  extraSkillDirs?: () => readonly string[]
   /** Serialized execution runner (same queue as `-p` turns). */
   enqueue: <T>(fn: () => Promise<T>, signal?: AbortSignal) => Promise<T>
   killProcessTree: (child: ChildProcess) => void
@@ -59,9 +61,35 @@ export interface AcpChatCallOptions extends ChatRequestOptions {
   callbacks?: StreamCallbacks
   modelId?: string
   effort?: string
+  /** Optional ACP execution mode (`default` isolated or `plan` plan-first). */
+  mode?: 'default' | 'plan'
   fallbackPrompt?: string
 }
 
+export interface AcpPoolSessionView {
+  key: string
+  modelId: string | null
+  effort: string | null
+  mode: string | null
+  busy: boolean
+  idleMs: number
+  hasCloudId: boolean
+}
+
+export interface AcpAvailableCommandView {
+  name: string
+  description: string
+}
+
+export interface AcpPoolStatusView {
+  ok: true
+  activeCount: number
+  busyCount: number
+  maxSessions: number
+  idleTtlMs: number
+  availableCommands: AcpAvailableCommandView[]
+  sessions: AcpPoolSessionView[]
+}
 interface PendingRpc {
   resolve: (value: unknown) => void
   reject: (error: Error) => void
@@ -82,6 +110,7 @@ interface PoolSession {
   conversationId: string | undefined
   modelId: string | undefined
   effort: string | undefined
+  mode: string | undefined
   lastUsedAt: number
   busy: boolean
   closed: boolean
@@ -108,6 +137,7 @@ interface SessionNewResult {
   sessionId?: string
   configOptions?: SessionConfigOption[]
   models?: { currentModelId?: string }
+  modes?: { currentModeId?: string }
 }
 
 interface PromptResult {
@@ -179,6 +209,7 @@ export class DoubaoAcpPool {
   private readonly idleTtlMs: number
   private readonly spawnImpl: SpawnFn
   private readonly readDbValues: () => Record<string, unknown> | undefined
+  private availableCommands: AcpAvailableCommandView[] = []
   private disposed = false
   private readonly onProcessExit = (): void => {
     for (const s of this.sessions.values()) {
@@ -202,6 +233,47 @@ export class DoubaoAcpPool {
   /** Active pool size (for diagnostics & tests). */
   get size(): number {
     return this.sessions.size
+  }
+
+  /** Live snapshot of warm ACP sessions for the UI status monitor (secret-free). */
+  snapshot(now = Date.now()): AcpPoolStatusView {
+    this.sweepIdle()
+    const sessions: AcpPoolSessionView[] = []
+    let busyCount = 0
+    for (const s of this.sessions.values()) {
+      if (s.closed) continue
+      if (s.busy) busyCount += 1
+      sessions.push({
+        key: s.key.slice(0, 32),
+        modelId: s.modelId ?? null,
+        effort: s.effort ?? null,
+        mode: s.mode ?? null,
+        busy: s.busy,
+        idleMs: Math.max(0, now - s.lastUsedAt),
+        hasCloudId: s.conversationId !== undefined,
+      })
+    }
+    return {
+      ok: true,
+      activeCount: sessions.length,
+      busyCount,
+      maxSessions: this.maxSessions,
+      idleTtlMs: this.idleTtlMs,
+      availableCommands: [...this.availableCommands],
+      sessions,
+    }
+  }
+
+  /** Retire all idle (or all when `forceAll=true`) warm sessions. */
+  reset(forceAll = false): number {
+    let retired = 0
+    for (const s of [...this.sessions.values()]) {
+      if (!forceAll && s.busy) continue
+      s.closingForReplace = true
+      this.retireSession(s)
+      retired += 1
+    }
+    return retired
   }
 
   private writeLine(session: PoolSession, payload: Record<string, unknown>): boolean {
@@ -284,12 +356,23 @@ export class DoubaoAcpPool {
     if (hasId && method !== '') {
       const id = msg['id']
       if (method === 'session/request_permission') {
-        // Consistently decline local tool execution on ACP, matching `-p` isolation intent.
-        this.writeLine(session, {
-          jsonrpc: '2.0',
-          id,
-          result: { outcome: { outcome: 'cancelled' } },
-        })
+        // Keep declining local mutations / shell commands. Exception: allow
+        // read-only `Read` calls inside this workspace so staged user images can
+        // be loaded by Doubao CLI's multimodal Read pipeline.
+        const optionId = this.workspaceReadAllowOption(msg['params'])
+        if (optionId !== undefined) {
+          this.writeLine(session, {
+            jsonrpc: '2.0',
+            id,
+            result: { outcome: { outcome: 'selected', optionId } },
+          })
+        } else {
+          this.writeLine(session, {
+            jsonrpc: '2.0',
+            id,
+            result: { outcome: { outcome: 'cancelled' } },
+          })
+        }
       } else {
         this.writeLine(session, {
           jsonrpc: '2.0',
@@ -325,13 +408,26 @@ export class DoubaoAcpPool {
     if (method === 'session/update') {
       const params = msg['params']
       if (!isRecord(params)) return
+      const update = params['update']
+      if (!isRecord(update)) return
+      const kind = update['sessionUpdate']
+      if (kind === 'available_commands_update' && Array.isArray(update['availableCommands'])) {
+        const cmds: AcpAvailableCommandView[] = []
+        for (const raw of update['availableCommands']) {
+          if (!isRecord(raw) || typeof raw['name'] !== 'string') continue
+          cmds.push({
+            name: raw['name'],
+            description: typeof raw['description'] === 'string' ? raw['description'].slice(0, 140) : '',
+          })
+          if (cmds.length >= 64) break
+        }
+        if (cmds.length > 0) this.availableCommands = cmds
+        return
+      }
       const sid = params['sessionId']
       if (sid !== session.acpSessionId) return
       const turn = session.activeTurn
       if (!turn) return
-      const update = params['update']
-      if (!isRecord(update)) return
-      const kind = update['sessionUpdate']
       const content = update['content']
       if (!isRecord(content) || content['type'] !== 'text' || typeof content['text'] !== 'string') return
       const piece = content['text']
@@ -344,6 +440,44 @@ export class DoubaoAcpPool {
         turn.onThinking?.(piece)
       }
     }
+  }
+
+  /**
+   * Return the `allow_once` option id when this permission request is a read-only
+   * tool confined to the pool workspace, else `undefined` (caller declines).
+   */
+  private workspaceReadAllowOption(rawParams: unknown): string | undefined {
+    if (!isRecord(rawParams)) return undefined
+    const toolCall = rawParams['toolCall']
+    if (!isRecord(toolCall)) return undefined
+    const kind = toolCall['kind']
+    const title = toolCall['title']
+    const name = toolCall['name']
+    if (kind !== 'read' && title !== 'Read' && name !== 'Read') return undefined
+
+    const rawInput = isRecord(toolCall['rawInput']) ? toolCall['rawInput'] : undefined
+    const filePath = rawInput !== undefined
+      ? (typeof rawInput['file_path'] === 'string' ? rawInput['file_path'] : typeof rawInput['path'] === 'string' ? rawInput['path'] : undefined)
+      : undefined
+    if (filePath !== undefined && filePath !== '') {
+      const root = resolve(this.deps.cwd)
+      const target = resolve(isAbsolute(filePath) ? filePath : join(root, filePath))
+      const norm = (s: string): string => (process.platform === 'win32' ? s.toLowerCase() : s)
+      const r = norm(root)
+      const t = norm(target)
+      if (t !== r && !t.startsWith(r.endsWith(sep) ? r : r + sep)) return undefined
+    }
+
+    const options = rawParams['options']
+    if (Array.isArray(options)) {
+      for (const opt of options) {
+        if (!isRecord(opt)) continue
+        if ((opt['optionId'] === 'allow_once' || opt['kind'] === 'allow_once') && typeof opt['optionId'] === 'string' && opt['optionId'] !== '') {
+          return opt['optionId']
+        }
+      }
+    }
+    return 'allow_once'
   }
 
   private attachProcessHandlers(session: PoolSession): void {
@@ -417,7 +551,12 @@ export class DoubaoAcpPool {
     this.evictLruIfFull()
     const workdir = this.deps.cwd
     const env = this.deps.env()
-    const child = this.spawnImpl(this.deps.bin, ['acp', 'serve', '-C', workdir], {
+    const spawnArgs = ['acp', 'serve', '-C', workdir]
+    for (const dir of this.deps.extraSkillDirs?.() ?? []) {
+      const trimmed = dir.trim()
+      if (trimmed !== '' && existsSync(trimmed)) spawnArgs.push('--skill-dir', resolve(trimmed))
+    }
+    const child = this.spawnImpl(this.deps.bin, spawnArgs, {
       cwd: workdir,
       env,
       stdio: ['pipe', 'pipe', 'pipe'],
@@ -431,6 +570,7 @@ export class DoubaoAcpPool {
       conversationId: undefined,
       modelId: undefined,
       effort: undefined,
+      mode: undefined,
       lastUsedAt: Date.now(),
       busy: false,
       closed: false,
@@ -465,6 +605,7 @@ export class DoubaoAcpPool {
         ? modelOpt.currentValue
         : (typeof sn.models?.currentModelId === 'string' ? sn.models.currentModelId : undefined)
       placeholder.effort = typeof effortOpt?.currentValue === 'string' ? effortOpt.currentValue : undefined
+      placeholder.mode = typeof sn.modes?.currentModeId === 'string' ? sn.modes.currentModeId : 'default'
 
       this.sessions.set(key, placeholder)
       return placeholder
@@ -474,7 +615,23 @@ export class DoubaoAcpPool {
     }
   }
 
-  private async applyModelAndEffort(session: PoolSession, modelId: string | undefined, effort: string | undefined): Promise<void> {
+  private async applySessionOptions(
+    session: PoolSession,
+    modelId: string | undefined,
+    effort: string | undefined,
+    mode: 'default' | 'plan' | undefined,
+  ): Promise<void> {
+    if (mode !== undefined && session.mode !== mode) {
+      try {
+        await this.sendRequest(session, 'session/set_mode', {
+          sessionId: session.acpSessionId,
+          modeId: mode,
+        }, 20_000)
+        session.mode = mode
+      } catch {
+        // Older CLI builds without session/set_mode still work cleanly in default mode.
+      }
+    }
     if (modelId !== undefined && modelId !== '' && session.modelId !== modelId) {
       const res = await this.sendRequest<{ configOptions?: SessionConfigOption[] }>(session, 'session/set_config_option', {
         sessionId: session.acpSessionId,
@@ -565,7 +722,7 @@ export class DoubaoAcpPool {
 
       try {
         if (options.signal?.aborted) throw abortError()
-        await this.applyModelAndEffort(s, options.modelId, options.effort)
+        await this.applySessionOptions(s, options.modelId, options.effort, options.mode)
 
         const onAbort = (): void => {
           // Best-effort graceful cancel; if CLI ignores it, force-kill after grace period

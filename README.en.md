@@ -4,7 +4,7 @@
 [![license](https://img.shields.io/npm/l/dsh-connect-doubao.svg)](./LICENSE)
 [![dshfind](https://img.shields.io/badge/dshmarket-dshfind-blueviolet)](https://dshfind.dev)
 
-> **Version 1.0.1 (stable)**: Connects **official Doubao CLI** (`@bytedance/doubao-cli`) to DeepSeek Harness. Multi-model chat, prompt-emulated tool calling, reasoning effort levels, model catalog and Seedream image generation all run through the official CLI; the Cookie session is used **only** for the quota panel and daily check-in over plain Cookie HTTP. The composer shows **model rate tags**, a **points-balance pill** with expandable **per-model points consumption** details. 1.0.1 fixes in-card CLI QR login where QR images sometimes never appeared and failures had no error text, and adds live phase guidance plus CLI re-login. Windows x64 only.
+> **Version 2.0.0 (stable)**: Connects **official Doubao CLI** (`@bytedance/doubao-cli`) to DeepSeek Harness on Windows x64. Includes multi-model chat with inbound image reading via workspace `Read` staging, prompt-emulated tool calling, reasoning effort ladders, and a warm ACP session pool with safe `-p` fallback; maps all **31 official online skills** into up to **10 native DSH tools** (with two-step gift-card confirmation), multi-format artifact storage, cross-device cloud session management, CLI service controls and health diagnostics, DSH 0.4 `auth: 'required'` + `ctx.connection.admit` guards, a 7-day persisted points ledger, a redesigned **4-Tab settings console**, and **three-layer composer mini-cards** (points pill, Plan A prompt-template popover with deduplicated insertion, and conditional context banner).
 
 ![Doubao card: quota panel and model checklist](docs/assets/dsh-connect-doubao-quota-card.png)
 
@@ -34,7 +34,13 @@ Starting with 1.0.0, the legacy `/chat/completion` Cookie transport, CDP page re
 
 ---
 
-## 2. Features (1.0.0)
+## 2. Features (2.0.0)
+
+### What's new in 2.0.0
+- **Inbound multimodal image bridge**: all models except `image-gen` advertise `input: ['text', 'image']` via DSH `attachments`; `src/doubao-image-input.ts` stages decoded base64 images (SHA-256 deduplicated, 20 MB cap, 7-day TTL) into `cliWorkdir()/uploads` for the CLI's native `Read` tool, and ACP `session/request_permission` allows only read-only `Read` calls inside that workspace.
+- **31 official online skills & up to 10 native DSH tools**: 3 safe groups on by default (`creative`, `mediakit`, `office` -> `doubao_generate_image`, `doubao_generate_video`, `doubao_generate_music`, `doubao_visualize`, `doubao_mediakit`, `doubao_office_doc`) and 4 opt-in groups (`lark`, `browser`, `cron`, `giftcard` -> `doubao_lark_action`, `doubao_browser_agent`, `doubao_cron`, `doubao_redeem_gift_card` with mandatory two-step `confirm: true`), paired with `src/doubao-artifacts.ts`.
+- **4-Tab settings console & three-layer composer mini-cards**: Bento header + 4 tabs (Overview & Quota / Models & Rates / Capabilities & Preferences / Auth & Ops) with custom `settings.section.icon`; L1 points pill (hidden on non-Doubao models by default, optional mini icon), L1b model context-window/image badges, L2 3-Tab popover (Pin, in-card check-in, 2×3 Plan A template cards with deduplicated async-editor insertion, ACP commands, cloud session import), and L3 conditional context banner (`conversation.input.above`).
+- **Cloud sessions, daemon ops & DSH 0.4 hardening**: browse/export/rename/delete cross-device cloud sessions and approve/revise Plans or delete Goals; control CLI background service and run diagnostics; enforce `auth: 'required'` + `ctx.connection.admit` across routes (adding `/acp-pool`, `/skills`, `/tasks`, `/cloud-sessions`, `/system`); persist the points ledger for 7 days / 300 entries; handle check-in `710010702` (`client_required`) with `msToken` and `web_tab_id` query parameters.
 
 ### Chat, tools and speed
 - **CLI model catalog with per-model effort ladders**: reads `doubao model list --json` and declares each model's supported `efforts` (`low/medium/high/xhigh/max`), including Doubao models and `person-*` third-party models (DeepSeek, Kimi, Qwen, GLM, MiniMax, etc., depending on account menu).
@@ -108,6 +114,11 @@ After installing, open **Settings → 豆包**:
 | `toolEmulation` | `true` | Prompt-emulated tool calling (`doubao-tool` fence → `tool_calls`) |
 | `autoCheckin` | `false` | Automatic daily check-in (after 09:00 Beijing time, ≤3 attempts/day) |
 | `profileDir` | `""` | Override Doubao `User Data` dir (used for local menu window/rate tags) |
+| `showNonDoubaoTrigger` | `false` | Show a tiny Doubao skill icon on non-Doubao models (hidden by default) |
+| `lowPointsThresholdPercent` | `10` | Low-balance highlight threshold percentage (`5–30`) |
+| `enabledSkillGroups` | `["creative","mediakit","office"]` | Enabled upstream skill groups (`creative`, `mediakit`, `office`, `lark`, `browser`, `cron`, `giftcard`) |
+| `extraSkillDirs` | `[]` | Extra local `--skill-dir` paths forwarded to Doubao CLI |
+| `acpDefaultMode` | `"default"` | Default ACP execution mode (`default` or `plan`) |
 
 Environment variables: `DSH_DOUBAO_CLI_BIN` (CLI binary path), `DSH_DOUBAO_CLI_CWD` (isolated workspace dir), `DSH_DOUBAO_PROFILE` (profile dir override), `DSH_DOUBAO_DEBUG_PROMPT=1` / `DSH_DOUBAO_DEBUG_PLAN=1` (local prompt-length diagnostics).
 
@@ -137,7 +148,7 @@ node scripts/validate-submission.mjs
 node scripts/publish-checklist.mjs
 ```
 
-Baseline: **28 test files, 281 tests passing**, plus 162 zh/en locale keys. See **[CHANGELOG.md](./CHANGELOG.md)** (Chinese release notes) and **[docs/CLI-UPSTREAM.md](./docs/CLI-UPSTREAM.md)** for detailed architecture notes.
+Baseline: **32 test files, 320 tests passing**, plus **318 zh/en locale keys**. See **[CHANGELOG.md](./CHANGELOG.md)** (Chinese release notes) and **[docs/CLI-UPSTREAM.md](./docs/CLI-UPSTREAM.md)** for detailed architecture notes.
 
 ---
 

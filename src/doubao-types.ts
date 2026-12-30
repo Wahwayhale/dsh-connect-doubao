@@ -104,6 +104,8 @@ export interface ChatRequestOptions {
   fallbackPrompt?: string
   /** Optional workspace override for the CLI child (defaults to isolated workspace). */
   workspace?: string
+  /** True when this turn carries user image attachments staged for CLI `Read`. */
+  hasImages?: boolean
 }
 
 export interface StreamCallbacks {
