@@ -8,7 +8,7 @@
  *   registerDoubaoQuotaRoute   read-only quota view for the settings card
  *
  * Model inference, image generation and the model catalog run on official
- * Doubao CLI (`doubao-cli-upstream.ts`, injected via `chatImpl: cliChat` and
+ * Doubao CLI (`doubao-cli-upstream.ts`, injected via a per-mount CLI runtime and
  * `modelsProvider: liveCliModels`) — no /chat/completion HTTP calls and no CDP
  * page relay. The quota card and daily check-in keep using the sealed browser
  * cookie session over plain HTTP (`doubao-quota.ts`, `doubao-checkin.ts`).
@@ -18,9 +18,13 @@
  *
  * @module dsh-connect-doubao
  */
+import { ResourceScope } from './doubao-lifetime.ts'
+import { CloudSessionSync } from './doubao-cloud-sync.ts'
 import { createDoubaoAdapter } from './doubao-adapter.ts'
 import { createDoubaoShim } from './doubao-shim.ts'
 import {
+  invalidateWebAccountCaches,
+  watchWebAccount,
   registerDoubaoQuotaRoute,
   registerDoubaoCatalogRoute,
   registerDoubaoSaveRoute,
@@ -37,21 +41,19 @@ import {
 } from './doubao-status.ts'
 import { getPointsUsageLedger } from './doubao-points-ledger.ts'
 import {
-  cancelCliLogin,
-  cliChat,
-  configureCliRuntimeOptions,
-  disposeCliAcpPool,
+  createCliRuntime,
+  watchCliLogin,
+  isCliLoginPending,
   liveCliModels,
   refreshCliModels,
 } from './doubao-cli-upstream.ts'
+import { refreshCliCatalogForSettings, settledCliModels } from './doubao-cli-models.ts'
 import { DoubaoStatsTracker } from './doubao-stats.ts'
-import { setProfileOverride } from './doubao-profile.ts'
-import { invalidateQuotaCache } from './doubao-quota.ts'
-import { invalidateCheckinCache } from './doubao-checkin.ts'
+import { mountProfileOverride } from './doubao-profile.ts'
 import { invalidateCliSkillsCache } from './doubao-skills.ts'
-import { getDoubaoTaskTracker } from './doubao-tasks.ts'
-import { attachDoubaoDshTools } from './doubao-dsh-tools.ts'
-import type { WebServerLike } from './doubao-status.ts'
+import { DoubaoTaskTracker } from './doubao-tasks.ts'
+import { attachDoubaoDshTools, runUpstreamSkillTurn } from './doubao-dsh-tools.ts'
+import type { RouteContextLike } from './doubao-status.ts'
 import {
   DOUBAO_CONTEXT_WINDOW,
   DOUBAO_IMAGE_MODEL_ID,
@@ -67,12 +69,16 @@ import {
   effectiveIds,
   enabledSkillGroupsOf,
   extraSkillDirsOf,
+  imageTextModelIdOf,
   loaderSettings,
   profileDirOf,
+  syncDeleteCloudSessionsOf,
   toolEmulationOf,
 } from './doubao-config.ts'
 import { registerAutoCheckin } from './doubao-auto-checkin.ts'
-import { writeStoredSetting, readStoredSettings, withStoredSettings } from './doubao-store.ts'
+import { loadDoubaoCredentials } from './doubao-auth.ts'
+import { writeStoredSetting, readVerifiedSettings, withStoredSettings } from './doubao-store.ts'
+import { DoubaoUpstreamError } from './doubao-types.ts'
 import type { DoubaoLoaderSettings, DoubaoSettings } from './doubao-config.ts'
 
 export const PLUGIN_ID = 'dsh-connect-doubao'
@@ -230,6 +236,7 @@ export interface DoubaoPluginContext {
     ): () => void
   }
   inject(names: string[], apply: (webCtx: never) => void): void
+  on(name: 'workspace/session-deleted', listener: (request: { readonly sessionIds: readonly string[] }) => Promise<void>): unknown
   on(name: 'loader/volatile-update', listener: (paths: readonly (readonly string[])[]) => void): unknown
   effect(fn: () => () => void): void
   logger: { error(message: string, error?: unknown): void; warn?(message: string, error?: unknown): void }
@@ -249,7 +256,7 @@ export interface DoubaoPluginContext {
  * never appear, so listing it would hold the entire plugin back forever. The
  * quota route waits on a NESTED `ctx.inject(['webServer'], ...)` instead.
  *
- * `settings` is a soft probe (`ctx.get`), not an inject entry: the settings
+ * `settings` is a nested injection, not a hard dependency: the settings
  * surface differs by host line, and Cordis' gate is hard enough that naming a
  * service this host does not provide stops `apply` from ever running.
  */
@@ -270,19 +277,11 @@ export function settingsNamespaceOf(ctx: unknown): string {
   return entry?.options?.id ?? PLUGIN_ID
 }
 
-/**
- * Wire the provider and the read-only routes.
- *
- * `apply` wires every disposer into one `ctx.effect`, so unloading the plugin
- * releases the shim's port, the adapter, the directory entry, the discovery
- * callback and the HTTP routes — nothing outlives the plugin.
- */
+/** Mount the provider once, with shorter-lived scopes for replaceable services. */
 export function apply(ctx: DoubaoPluginContext, config: DoubaoLoaderSettings | DoubaoSettings = Config()): void {
-  let shim: ReturnType<typeof createDoubaoShim> | undefined
-  let adapterRelease: DoubaoAdapterRelease | undefined
-  let directoryRelease: (() => void) | undefined
-  let discoveryRelease: (() => void) | undefined
-  let disposed = false
+  const lifetime = new ResourceScope(error => ctx.logger.error('dsh-connect-doubao: resource release failed', error))
+  const tasks = new DoubaoTaskTracker()
+  let webAccountVersion = 0
 
   // The namespace the host serves, resolved once from the Loader entry.
   const settingsNs = settingsNamespaceOf(ctx)
@@ -291,33 +290,74 @@ export function apply(ctx: DoubaoPluginContext, config: DoubaoLoaderSettings | D
   const readSettings = (): DoubaoSettings => withStoredSettings(loaderSettings(config))
   let current = readSettings()
 
-  // Point credential discovery at the user's choice before ANY caller runs.
-  // `apply` is the only place that sees the stored settings this early, and the
-  // shim/quota/adapter all reach for credentials through the module-level
-  // resolver — so the override has to be installed here, not lazily.
-  setProfileOverride(profileDirOf(current))
-  configureCliRuntimeOptions({
+  // A direct caller may supply a default pin. An explicit disk reset ('') wins.
+  // Recheck before image turns as another host may have updated or repaired the file.
+  const readPreferences = () => {
+    const stored = readVerifiedSettings()
+    const fallback = imageTextModelIdOf(config)
+    if (stored.imageTextModelId === undefined && fallback) stored.imageTextModelId = fallback
+    return stored
+  }
+  const imageTextModelId = (): string => {
+    try {
+      return imageTextModelIdOf(readPreferences())
+    } catch {
+      throw new DoubaoUpstreamError(
+        '无法读取豆包设置，未发送生图请求。请检查 dsh-connect-doubao.settings.json 后重试。',
+        undefined, false, { local: true },
+      )
+    }
+  }
+
+  const cli = createCliRuntime({
     extraSkillDirs: () => extraSkillDirsOf(current),
     acpDefaultMode: () => acpDefaultModeOf(current),
+    imageTextModelId,
   })
-
-  let notifyAdapters = (): void => {}
-
-  const stats = new DoubaoStatsTracker()
-
   try {
-    shim = createDoubaoShim({
+    ctx.effect(() => lifetime.dispose)
+    const profile = mountProfileOverride(profileDirOf(current), invalidateWebAccountCaches)
+    lifetime.own(profile.dispose)
+    lifetime.own(() => { ++webAccountVersion })
+    lifetime.own(cli.dispose)
+    lifetime.own(() => tasks.dispose())
+
+    // Disposal also happens on runtime release/rollback. Only the workspace's
+    // permanent-deletion announcement authorizes a destructive cloud operation.
+    let deletionListener = false
+    const cloudSync = new CloudSessionSync({
+      tracker: tasks, signal: lifetime.signal,
+      enabled: () => {
+        if (!deletionListener || !syncDeleteCloudSessionsOf(current)) return false
+        try {
+          // Another host may have disabled sync while this turn was queued.
+          return readVerifiedSettings().syncDeleteCloudSessions ?? syncDeleteCloudSessionsOf(loaderSettings(config))
+        } catch { return false }
+      },
+      warn: message => ctx.logger.warn?.(`dsh-connect-doubao: ${message}`),
+    })
+    try {
+      const off = ctx.on('workspace/session-deleted', request => cloudSync.deleted(request))
+      deletionListener = true
+      if (typeof off === 'function') lifetime.own(() => off())
+    } catch { /* Older hosts may not support permanent deletion events. */ }
+
+    const stats = new DoubaoStatsTracker()
+    const shim = createDoubaoShim({
+      beginCloudSession: (host, signal) => cloudSync.begin(host, signal),
       // Read live so a settings change takes effect without a host restart.
       toolEmulation: () => toolEmulationOf(current),
       stats,
-      // All model turns run on official Doubao CLI — never /chat/completion.
-      chatImpl: cliChat,
+      tasks,
+      cliRuntime: cli,
       // Chat authenticates via Doubao CLI login; cookie session is only for quota/check-in.
       modelsProvider: liveCliModels,
     })
+    lifetime.own(() => { void shim.close().catch(error => ctx.logger.error('dsh-connect-doubao: shim close failed', error)) })
+    let adapterRelease: DoubaoAdapterRelease | undefined
     let invalidateAdapter: (() => void) | undefined
-    notifyAdapters = (): void => {
-      if (disposed) return
+    const notifyAdapters = (): void => {
+      if (lifetime.disposed) return
       invalidateAdapter?.()
       try {
         adapterRelease?.replace?.([DOUBAO_PROVIDER])
@@ -343,7 +383,8 @@ export function apply(ctx: DoubaoPluginContext, config: DoubaoLoaderSettings | D
     // Register the adapter first: an empty INITIAL registration is invalid
     // (`INVALID_ADAPTER`), whereas releasing a landed one is always legal.
     adapterRelease = ctx.llm.registerAdapter([DOUBAO_PROVIDER], adapter)
-    directoryRelease = ctx.llm.registerConfigurableProviders([
+    lifetime.own(adapterRelease)
+    lifetime.own(ctx.llm.registerConfigurableProviders([
       {
         provider: DOUBAO_PROVIDER,
         displayName: DOUBAO_PROVIDER_DISPLAY_NAME,
@@ -351,13 +392,17 @@ export function apply(ctx: DoubaoPluginContext, config: DoubaoLoaderSettings | D
         settingsPath: [],
         declared: false,
       },
-    ])
+    ]))
 
     // Automatic sign-in runs in the HOST, not the card: a closed settings tab
     // must not stop a schedule the user turned on. The switch is read live, so
     // flipping it in the card takes effect on the next tick without a restart.
     const autoCheckin = registerAutoCheckin({
       enabled: () => autoCheckinOf(current),
+      accountId: () => {
+        const credentials = loadDoubaoCredentials()
+        return credentials.errorKind === 'dpapi_timeout' ? null : credentials.pairs.get('uid_tt')
+      },
       onSettled: (state) => {
         ctx.logger.warn?.(
           `dsh-connect-doubao: 自动签到 ${state.date} 结果=${state.outcome ?? 'none'} 尝试=${state.attempts}`
@@ -366,50 +411,37 @@ export function apply(ctx: DoubaoPluginContext, config: DoubaoLoaderSettings | D
       },
     })
 
+    lifetime.own(autoCheckin.dispose)
+
     // Softly register native DSH agent tools (`ctx.tools.register`) for the
     // user's enabled Doubao upstream skill groups so ANY model in DSH can
     // call Seedream, Seedance 2.5, SeedMusic, MediaKit, Office, etc.
     const dshTools = attachDoubaoDshTools(ctx, {
       getEnabledGroups: () => enabledSkillGroupsOf(current),
+      runSkill: input => runUpstreamSkillTurn(
+        input.kind === 'seedream' ? { ...input, imageTextModelId: imageTextModelId() } : input, tasks,
+      ),
       getExtraSkillDirs: () => extraSkillDirsOf(current),
     })
 
-    ctx.effect(() => () => {
-      disposed = true
-      dshTools.dispose()
-      getDoubaoTaskTracker().dispose()
-      autoCheckin.dispose()
-      disposeCliAcpPool()
-      cancelCliLogin()
-      adapterRelease?.()
-      directoryRelease?.()
-      discoveryRelease?.()
-      void shim?.close()
-      shim = undefined
-    })
+    lifetime.own(dshTools.dispose)
 
     // The shim's port is ephemeral and resolved per model read, so the first
     // snapshot after startup already points at the live port.
     invalidate()
 
-    // Populate the live HTTP model catalog asynchronously so pure browser-login
-    // installs (with no desktop Preferences file) still see the full model list.
+    // A stale disk snapshot can populate the picker immediately while the CLI refreshes.
     void refreshCliModels().then(() => {
       notifyAdapters()
     }).catch(() => {})
 
-    // Model discovery publishes the catalog, filtered by the user's ticked
-    // entries. The list itself comes from live HTTP + the CLIENT'S OWN CACHE
-    // (see doubao-discovery.ts), so a model Doubao ships appears here without
-    // a plugin release; the static catalog is only the fallback.
-    //
-    // The checklist decides which entries exist in DSH's model picker. Routing
-    // is a separate axis: the picked entry travels as `model_item_key`, and
-    // `input_skill` (生图) is a third axis on top of that.
+    // Only discovery is filtered. Existing chats can still route to unticked CLI ids.
     try {
-      discoveryRelease = ctx.llm.registerModelDiscovery(settingsNs, async (request) => {
+      lifetime.own(ctx.llm.registerModelDiscovery(settingsNs, async (request) => {
+        if (lifetime.disposed) return []
         if (request.provider !== undefined && request.provider !== DOUBAO_PROVIDER) return []
         const catalog = await refreshCliModels()
+        if (lifetime.disposed) return []
         return enabledModelsOf(effectiveIds(current), catalog).map(model => ({
           id: model.id,
           name: model.name,
@@ -417,42 +449,18 @@ export function apply(ctx: DoubaoPluginContext, config: DoubaoLoaderSettings | D
           maxTokens: DOUBAO_MAX_TOKENS,
           inputModalities: ['text' as const, 'image' as const],
         }))
-      })
+      }))
     } catch (error: unknown) {
       // Discovery is optional: the provider still streams without it.
       ctx.logger.error('dsh-connect-doubao: model discovery registration failed', error)
     }
 
-    /**
-     * Settings presentation, via a NESTED `ctx.inject(['settings'], ...)`.
-     *
-     * This used to be a soft `ctx.get('settings')` probe at apply time, and that
-     * is why this plugin's settings row never existed: `apply` can run BEFORE
-     * the settings service is mounted, so the probe returned `undefined` and
-     * `configure()` was simply never called — no error, no retry, and the
-     * namespace stayed absent from `settings.describe()` while
-     * `dsh-connect-trae` and `dsh-connect-workbuddy` were both listed.
-     *
-     * Both working siblings use an inject child for exactly this reason: the
-     * child is held back until the service exists, and re-runs if it is replaced.
-     * The soft probe stays only as the fallback for hosts that never provide
-     * `settings` at all (that is also why `settings` is not in the top-level
-     * `inject`, which would stop `apply` from running entirely).
-     */
+    // Both optional services can mount well after apply(), or be replaced.
     const presentationOwner = (ctx as unknown as { fiber?: unknown }).fiber
     try {
       if (typeof ctx.inject === 'function') {
-        // `configEditor` is injected alongside `settings` on purpose. Without it
-        // Cordis refuses even to READ `settingsCtx.configEditor`
-        // ("cannot get property \"configEditor\" without inject"), which is why the
-        // first version of this probe could not tell "entry absent" apart from
-        // "entry present but schemaless".
-        // `configEditor` is deliberately NOT in this array. It brings its own
-        // dependency on `profileContext`, and a child that demands a service the
-        // host does not provide never activates — which would take the card with
-        // it. The probe below asks for it separately, so a failure there costs
-        // only the diagnostic.
         ctx.inject(['settings'], (settingsCtx: never) => {
+          if (lifetime.disposed) return
           const child = settingsCtx as unknown as {
             settings?: { configure(presentation: { auto?: boolean }, owner?: unknown): () => void }
             effect?: (fn: () => unknown) => unknown
@@ -474,10 +482,11 @@ export function apply(ctx: DoubaoPluginContext, config: DoubaoLoaderSettings | D
           // outer one — `auto: true` asks the host to synthesise a form from the
           // schema, which is not what a plugin that ships its own card wants.
           const claim = (): unknown => {
+            if (lifetime.disposed) return
             presentationDiag.effectRan = true
             const dispose = settings.configure({ auto: false }, presentationOwner)
             presentationDiag.configureRan = true
-            return dispose
+            return lifetime.own(dispose)
           }
           if (typeof child.effect === 'function') child.effect.call(settingsCtx, claim)
           else claim()
@@ -488,6 +497,7 @@ export function apply(ctx: DoubaoPluginContext, config: DoubaoLoaderSettings | D
         // are the same symptom. Asking here costs one extra service and cannot
         // stop the card from working if it is unavailable.
         ctx.inject(['configEditor'], (editorCtx: never) => {
+          if (lifetime.disposed) return
           try {
             const editor = editorCtx as unknown as {
               configEditor?: {
@@ -519,106 +529,104 @@ export function apply(ctx: DoubaoPluginContext, config: DoubaoLoaderSettings | D
       ctx.logger.error('dsh-connect-doubao: settings presentation registration failed', error)
     }
 
-    // The event carries changed paths. The values live on the original refs.
-    const onSettingsChanged = (): void => {
-      const previousProfile = profileDirOf(current)
-      current = readSettings()
-      if (profileDirOf(current) !== previousProfile) {
-        setProfileOverride(profileDirOf(current))
-        invalidateQuotaCache()
-        invalidateCheckinCache()
-      }
+    // CLI identity owns remote threads and warm workers. The separate web
+    // account owns check-in state and quota. Never erase the user's ledger.
+    lifetime.own(watchWebAccount(() => {
+      if (lifetime.disposed) return
+      ++webAccountVersion
+      autoCheckin.resetAccount()
+    }))
+    const resetCliAccount = () => {
+      if (lifetime.disposed) return
+      shim.resetSessions()
+      tasks.dispose()
+      cli.dispose()
+      stats.reset()
       invalidateCliSkillsCache()
+      dshTools.sync()
+      notifyAdapters()
+    }
+    lifetime.own(watchCliLogin({
+      onLoginStart: () => { cloudSync.invalidate(); cli.dispose() },
+      onRelogin: resetCliAccount,
+      onSignedIn: () => {
+        resetCliAccount()
+        void refreshCliModels({ force: true }).then(notifyAdapters).catch(() => {})
+      },
+    }))
+    const onSettingsChanged = (): void => {
+      if (lifetime.disposed) return
+      const previous = profileDirOf(current)
+      current = readSettings()
+      if (!syncDeleteCloudSessionsOf(current)) cloudSync.invalidate()
+      if (profileDirOf(current) !== previous) profile.update(profileDirOf(current))
+      // Directory order is part of the skill cache key. Unrelated settings
+      // changes must not detach an in-flight list from its tool subscriber.
       dshTools.sync()
       setEnabledModelIds(effectiveIds(current))
       notifyAdapters()
     }
-    ctx.on('loader/volatile-update', onSettingsChanged)
+    const off = ctx.on('loader/volatile-update', onSettingsChanged)
+    if (typeof off === 'function') lifetime.own(() => off())
 
-    // Read-only routes. `webServer` can mount after this row (and on Desktop may
-    // never mount), so wait reactively instead of sampling ctx.get() once.
-    ctx.inject(['webServer'], (webCtx) => {
+    // A failed mount is local to this webServer, not a provider failure.
+    ctx.inject(['webServer'], child => {
+      const web = child as RouteContextLike & { effect?: (init: () => () => void) => void }
       try {
-        const disposeQuota = registerDoubaoQuotaRoute(webCtx)
-        const disposeCatalog = registerDoubaoCatalogRoute(webCtx, {
-          modelsProvider: liveCliModels,
-          refreshModels: async () => { await refreshCliModels({ force: true }) },
-          onRefreshed: notifyAdapters,
-        })
-        const disposeSave = registerDoubaoSaveRoute(
-          webCtx as unknown as { webServer: WebServerLike; get?: (name: string) => unknown },
-          {
-            // Keep the card's existing persistence format across the migration.
-            write: (field: string, value: unknown) => { writeStoredSetting(field, value) },
-            // The card distinguishes an absent selection (first run) from [].
-            // Keep the on-disk readback contract, including explicit empty lists.
-            read: () => readStoredSettings(),
+        lifetime.mount(web, routes => {
+          routes.own(registerDoubaoQuotaRoute(web))
+          routes.own(registerDoubaoCatalogRoute(web, {
+            modelsProvider: liveCliModels,
+            refreshModels: () => !isCliLoginPending() && refreshCliCatalogForSettings(),
+            onRefreshed: notifyAdapters,
+          }))
+          routes.own(registerDoubaoSaveRoute(web, {
+            modelsProvider: () => isCliLoginPending() ? [] : settledCliModels(),
+            write: (field, value) => { writeStoredSetting(field, value) },
+            // Keep enabledModelIds itself a disk-only readback for save verification.
+            read: () => {
+              const stored = readPreferences()
+              // Some hosts render the card without a settings scope. Never show
+              // deletion as off there while the Loader has explicitly enabled it.
+              if (stored.syncDeleteCloudSessions === undefined && syncDeleteCloudSessionsOf(loaderSettings(config))) {
+                stored.syncDeleteCloudSessions = true
+              }
+              return stored.enabledModelIds === undefined && current.enabledModelIds.length > 0
+                ? { ...stored, effectiveEnabledModelIds: current.enabledModelIds }
+                : stored
+            },
             diagnostics: () => ({ ...presentationDiag, pluginName: name }),
             onApplied: onSettingsChanged,
-          },
-        )
-        const disposeAuth = registerDoubaoAuthRoute(webCtx, {
-          onSignedIn: () => {
-            void refreshCliModels({ force: true }).then(() => {
-              notifyAdapters()
-            }).catch(() => {})
-          },
-        })
-        const disposeCli = registerDoubaoCliRoute(webCtx, {
-          onSignedIn: () => {
-            void refreshCliModels({ force: true }).then(() => {
-              notifyAdapters()
-            }).catch(() => {})
-          },
-        })
-        const disposeStats = registerDoubaoStatsRoute(webCtx, {
-          read: () => shim?.stats() ?? stats.snapshot(0),
-          reset: () => { shim?.resetStats(); if (shim === undefined) stats.reset() },
-        })
-        const disposeCheckin = registerDoubaoCheckinRoute(webCtx, {
-          autoStatus: () => ({ enabled: autoCheckinOf(current), ...autoCheckin.state() }),
-          onManualSigned: (outcome) => { autoCheckin.markSigned(outcome) },
-        })
-        const disposePointsUsage = registerDoubaoPointsUsageRoute(webCtx, {
-          read: () => getPointsUsageLedger().view(),
-          reset: () => { getPointsUsageLedger().clear() },
-        })
-        const disposeAcpPool = registerDoubaoAcpPoolRoute(webCtx)
-        const disposeSkills = registerDoubaoSkillsRoute(webCtx, {
-          extraSkillDirs: () => extraSkillDirsOf(current),
-        })
-        const disposeTasks = registerDoubaoTasksRoute(webCtx)
-        const disposeCloudSessions = registerDoubaoCloudSessionsRoute(webCtx)
-        const disposeSystem = registerDoubaoSystemRoute(webCtx)
-        ctx.effect(() => () => {
-          disposeQuota()
-          disposeCatalog()
-          disposeSave()
-          disposeAuth()
-          disposeStats()
-          disposeCheckin()
-          disposeCli()
-          disposePointsUsage()
-          disposeAcpPool()
-          disposeSkills()
-          disposeTasks()
-          disposeCloudSessions()
-          disposeSystem()
+          }))
+          routes.own(registerDoubaoAuthRoute(web, { signal: lifetime.signal }))
+          routes.own(registerDoubaoCliRoute(web, { signal: lifetime.signal }))
+          routes.own(registerDoubaoStatsRoute(web, { read: shim.stats, reset: shim.resetStats }))
+          routes.own(registerDoubaoCheckinRoute(web, {
+            accountVersion: () => webAccountVersion,
+            autoStatus: () => ({ enabled: autoCheckinOf(current), ...autoCheckin.state() }),
+            onManualSigned: autoCheckin.markSigned,
+            onManualClientRequired: autoCheckin.markClientRequired,
+          }))
+          routes.own(registerDoubaoPointsUsageRoute(web, {
+            read: () => getPointsUsageLedger().view(),
+            reset: () => { getPointsUsageLedger().clear() },
+          }))
+          routes.own(registerDoubaoAcpPoolRoute(web, cli))
+          const extraSkillDirs = () => extraSkillDirsOf(current)
+          routes.own(registerDoubaoSkillsRoute(web, { extraSkillDirs }))
+          routes.own(registerDoubaoTasksRoute(web, { tracker: tasks, extraSkillDirs }))
+          routes.own(registerDoubaoCloudSessionsRoute(web, {
+            tracker: tasks, remove: id => cloudSync.removeManually(id),
+          }))
+          routes.own(registerDoubaoSystemRoute(web, { readPool: cli.read, signal: routes.signal }))
         })
       } catch (error: unknown) {
         ctx.logger.error('dsh-connect-doubao: web route registration failed', error)
       }
     })
   } catch (error: unknown) {
-    disposed = true
+    lifetime.dispose()
     ctx.logger.error('dsh-connect-doubao: provider registration failed', error)
-    // Release whatever landed before the throw; a half-registered provider
-    // would be visible in the model picker and unroutable.
-    adapterRelease?.()
-    directoryRelease?.()
-    discoveryRelease?.()
-    void shim?.close()
-    shim = undefined
   }
 }
 

@@ -15,7 +15,7 @@ import {
   SESSION_TTL_MS,
   continuationDelta,
   isContinuation,
-  messageTailHash,
+  transcriptHash,
   sessionKeyOf,
   type SessionState,
 } from '../src/doubao-session.ts'
@@ -103,8 +103,8 @@ describe('710020202 — a continuation the server rejects', () => {
       { role: 'user', content: 'u2' },
     ]
     const store = new ConversationStore()
-    // Shim remembers msgs.length + 1 (=4) and tailHash of msgs[2] ('u2')
-    store.remember('k', 'conv-1', 4, Date.now(), undefined, messageTailHash(msgs[2]))
+    const prefix = [...msgs, { role: 'assistant', content: 'a2' }]
+    store.remember('k', 'conv-1', 4, Date.now(), undefined, transcriptHash(prefix))
     const st = store.get('k')
     // Normal growth: [u1, a1, u2, a2, u3] -> index messageCount - 2 = 2 is still u2
     expect(isContinuation([...msgs, { role: 'assistant', content: 'a2' }, { role: 'user', content: 'u3' }], st)).toBe(true)
@@ -173,7 +173,18 @@ describe('sessionKeyOf', () => {
 describe('isContinuation', () => {
   it('continues when the transcript grew', () => {
     const messages = [first, { role: 'assistant', content: '回答' }, { role: 'user', content: '追问' }]
-    expect(isContinuation(messages, state(2))).toBe(true)
+    expect(isContinuation(messages, { ...state(2), prefixHash: transcriptHash(messages.slice(0, 2)) })).toBe(true)
+  })
+
+  it('rejects edits anywhere in the prefix, including tool arguments and the assistant response', () => {
+    const call = (args: unknown) => ({ role: 'assistant', content: null, tool_calls: [{ id: 't', function: { name: 'read', arguments: args } }] })
+    const history = [first, call('{"path":"a"}'), { role: 'tool', tool_call_id: 't', content: 'data' }, { role: 'assistant', content: 'done' }]
+    const saved = { ...state(4), prefixHash: transcriptHash(history) }
+    const follow = { role: 'user', content: 'continue' }
+    expect(isContinuation([first, call({ path: 'a' }), ...history.slice(2), follow], saved)).toBe(true)
+    expect(isContinuation([first, call({ path: 'b' }), ...history.slice(2), follow], saved)).toBe(false)
+    expect(isContinuation([...history.slice(0, 3), { role: 'assistant', content: 'edited' }, follow], saved)).toBe(false)
+    expect(isContinuation([...history, follow], state(4))).toBe(false)
   })
 
   it('does NOT continue a re-run of the same turn (retry / regenerate)', () => {

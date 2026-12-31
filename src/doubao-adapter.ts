@@ -24,6 +24,8 @@ import { resolveImageAttachmentAccess, resolveRetryPolicy } from '@deepseek-ai/d
 import { PiAiAdapter, type PiAiAdapterOptions } from '@deepseek-ai/dsh-llm-pi-ai'
 import type { ResolvedPiAiProviderProfile } from '@deepseek-ai/dsh-llm-pi-ai'
 import type { DoubaoShim } from './doubao-shim.ts'
+import { REQUEST_IMAGE_BUDGETS } from './doubao-image-budget.ts'
+import { hostSessionKey, SESSION_HEADER } from './doubao-session.ts'
 import {
   DOUBAO_CONTEXT_WINDOW,
   DOUBAO_IMAGE_MODEL_ID,
@@ -34,11 +36,16 @@ import {
   DOUBAO_REASONING_LEVELS,
   enabledModelsOf,
   levelIdOf,
+  reasoningOptionsOf,
   type DoubaoModelInfo,
 } from './doubao-catalog.ts'
 
-/** Provider idle ceiling while one stream read is outstanding (10 min with SSE heartbeats). */
-export const DOUBAO_STREAM_IDLE_TIMEOUT_MS = 600_000
+/**
+ * DSH times the next decoded model event: SSE comments do not reset it. Its
+ * profile requires a positive timer, so use the largest supported delay and
+ * let the transport enforce real idle, including tool suspension and idle=0.
+ */
+export const DOUBAO_STREAM_IDLE_TIMEOUT_MS = 2_147_483_647
 
 /**
  * Inert pi-ai auth plane.
@@ -66,86 +73,35 @@ const INERT_AUTH: { credentials: CredentialStore; authContext: AuthContext } = {
 /** No per-token pricing is knowable for a subscription quota; report zero. */
 const NO_COST = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 } as const
 
-/** Valid resolved image budgets for multimodal image input on this route. */
-const REQUEST_IMAGE_BUDGETS = {
-  maxRequestImageBytes: 20_971_520,
-  maxRequestImages: 50,
-  imageOffloadCountQuantum: 10,
-  requestImageBudgetCount: 20,
-  requestImagePixelBudget: 4_194_304,
-  maxImageBytes: 1_048_576,
-} as const
-
 /**
- * Thinking level map for an entry.
- *
- * The map is a TRANSLATION, not a passthrough: pi-ai spells levels OpenAI's way
- * (`minimal`, `low`, `medium`, `high`) while Doubao publishes only 低 / 中 / 高.
- * Doubao's own ids are sent as the values so the shim can hand them straight to
- * `streamChat` without a second lookup — see `toDoubaoLevel` in the shim.
- *
- * Doubao has no "off": the weakest published level is 低, so `off` maps to it
- * rather than to nothing. A model that declares no reasoning pins every level,
- * so the picker cannot request thinking from a route that will not honour it.
+ * Match each pi-ai effort by identity, never by its position in a model menu.
+ * In particular, 3/5/7 means low/high/max, not low/medium/high. Explicit nulls
+ * keep pi-ai from offering unsupported levels with its default wire spelling.
  */
-function thinkingLevelMap(info: DoubaoModelInfo): Record<string, string | null> {
-  const levels = ['minimal', 'low', 'medium', 'high', 'xhigh', 'max'] as const
-  if (!info.reasoning) {
-    return Object.fromEntries([...levels, 'off'].map((level) => [level, null]))
+export function thinkingLevelMap(info: DoubaoModelInfo): Record<string, string | null> {
+  const supported = new Set<string>()
+  for (const { level, name } of reasoningOptionsOf(info)) {
+    // The legacy Auto menu spells 中 as ordinal 8. The CLI shim takes `mid`.
+    supported.add(level === 8 && name === '中' ? 'mid' : levelIdOf(level))
   }
-  // pi-ai only offers a level whose map entry is a string, and `xhigh`/`max` are
-  // offered ONLY when mapped — that pair is how an unsupported rung disappears
-  // from the picker instead of being silently clamped.
-  //
-  // The rungs are the MODEL's own, from the client menu: GLM publishes 低/高/最高
-  // (3/5/7) and would answer 中 with whatever it likes, so a shared ladder either
-  // offers levels a model cannot honour or hides ones it can. `minimal` and `off`
-  // collapse onto the model's weakest rung, because Doubao has no "off".
-  const rungs = ladderOf(info)
-  const weakest = levelIdOf(rungs[0]!)
-  const pick = (index: number): string | null => {
-    const rung = rungs[Math.min(index, rungs.length - 1)]
-    return rung === undefined ? weakest : levelIdOf(rung)
-  }
+  const pick = (id: string) => supported.has(id) ? id : null
+  // Preserve the existing off/minimal aliases, even if the menu is shuffled.
+  const weakest = DOUBAO_REASONING_LEVELS.find(level => supported.has(level.id))?.id ?? null
   return {
     minimal: weakest,
-    low: pick(0),
-    medium: rungs.length >= 2 ? pick(1) : null,
-    high: pick(rungs.length - 1),
-    // Only declared when the model actually has the top rungs; pi-ai reads a
-    // `null` as "not offered" and an absent key as "not offered" too, so
-    // omitting them is what keeps a 3-rung model a 3-rung model.
-    ...(rungs.length >= 4 ? { xhigh: pick(3) } : { xhigh: null }),
-    ...(rungs.length >= 5 ? { max: pick(4) } : { max: null }),
-    off: weakest,
+    low: pick('low'),
+    medium: pick('mid'),
+    high: pick('high'),
+    xhigh: pick('xhigh'),
+    max: pick('max'),
+    off: weakest && info.supportsEffortNone ? 'none' : weakest,
   }
-}
-
-/**
- * The wire ordinals a model offers, weakest first.
- *
- * Falls back to the catalog-wide ladder for models whose source does not state
- * one (the IndexedDB cache, and the static catalog itself).
- */
-function ladderOf(info: DoubaoModelInfo): number[] {
-  const declared = (info.reasoningOptions ?? [])
-    .map((option) => option.level)
-    .filter((level) => Number.isFinite(level))
-  // The fallback is the VERIFIED rungs, not the whole catalog: a model whose source
-  // states no ladder (static catalog, IndexedDB cache) must not be offered 极高/最高
-  // on the strength of another model's menu entry.
-  const rungs = declared.length > 0
-    ? declared
-    : DOUBAO_REASONING_LEVELS.filter((level) => level.verified).map((level) => level.level)
-  // MENU ORDER, not numeric order: 自动 declares 低(3) / 中(8) / 高(5), so sorting
-  // would advertise 高 as the middle rung and 8 as the strongest — exactly
-  // backwards. De-duplicating keeps a repeated ordinal from drawing twice.
-  return [...new Set(rungs)]
 }
 
 /** Build one pi-ai model descriptor pointing at the loopback shim. */
 function toPiModel(info: DoubaoModelInfo, baseUrl: string, providerId: string): Model<Api> {
   const levels = thinkingLevelMap(info)
+  const reasoning = Object.values(levels).some(level => level !== null)
   return {
     id: info.id,
     name: info.name,
@@ -159,9 +115,9 @@ function toPiModel(info: DoubaoModelInfo, baseUrl: string, providerId: string): 
     cost: NO_COST,
     contextWindow: info.contextWindow ?? DOUBAO_CONTEXT_WINDOW,
     maxTokens: DOUBAO_MAX_TOKENS,
-    reasoning: info.reasoning,
+    reasoning,
     thinkingLevelMap: levels,
-    compat: { supportsReasoningEffort: info.reasoning },
+    compat: { supportsReasoningEffort: reasoning },
   }
 }
 
@@ -176,8 +132,7 @@ export interface DoubaoAdapter {
    * exist in DSH's model picker. Which one is actually used is the session's
    * choice, sent per request as `model_item_key`.
    *
-   * `undefined` means "never configured" and serves the whole catalog; `[]`
-   * serves nothing, which is a legitimate user choice.
+   * `undefined` and legacy `[]` both serve the whole current catalog.
    */
   setEnabledModelIds(ids: string[] | undefined): void
 }
@@ -227,13 +182,14 @@ export function createDoubaoAdapter(options: DoubaoAdapterOptions): DoubaoAdapte
   // `invalidate()` re-reads it; a failed bind leaves the catalog empty rather
   // than publishing a model pointed at `undefined`.
   let syncBaseUrl: string | undefined = shim.baseUrlSync()
-  if (syncBaseUrl === undefined) {
-    void shim.baseUrl().then((resolved) => {
-      syncBaseUrl = resolved
-      profiles = new Map<string, ResolvedPiAiProviderProfile>([[providerId, profile]])
-      options.onBaseUrlReady?.()
-    }).catch(() => {})
-  }
+  const binding = syncBaseUrl === undefined ? shim.baseUrl().then(resolved => {
+    syncBaseUrl = resolved
+    profiles = new Map<string, ResolvedPiAiProviderProfile>([[providerId, profile]])
+    options.onBaseUrlReady?.()
+  }) : undefined
+  // Discovery tolerates an unavailable provider, whereas an explicit call
+  // must report the original listening error. Observe it even when idle.
+  const discoveryReady = binding?.catch(() => {})
 
   const buildModels = (): Model<Api>[] => {
     // The OpenAI SDK pi-ai drives appends `/chat/completions` to baseURL, so
@@ -243,16 +199,12 @@ export function createDoubaoAdapter(options: DoubaoAdapterOptions): DoubaoAdapte
     const address = syncBaseUrl
     if (address === undefined) return []
     const baseUrl = `${address}/v1`
-    // Filtered by the checklist selection, drawn from the CURRENT catalog (the
-    // discovered one when the client cache yields it). A model Doubao adds shows
-    // up here on the next rebuild rather than after a plugin release.
-    return enabledModelsOf(enabledIds, (options.modelsProvider ?? (() => DOUBAO_MODELS))())
+    // The pi-ai resolver must still find the model of a previously opened session.
+    return (options.modelsProvider?.() ?? DOUBAO_MODELS)
       .map(info => toPiModel(info, baseUrl, providerId))
   }
 
-  // pi-ai 1.9's createProvider() also captures a getAllModels() snapshot.
-  // Implement the chat-only interface so both catalog views use buildModels(),
-  // including after the port binds or the enabled model selection changes.
+  // Use a live catalog rather than a snapshot taken before the port binds.
   const api = openAICompletionsApi()
   const provider: Provider = {
     id: providerId,
@@ -290,34 +242,72 @@ export function createDoubaoAdapter(options: DoubaoAdapterOptions): DoubaoAdapte
   // Replacing (not mutating) the map forces the next profiles read to rebuild.
   let profiles = new Map<string, ResolvedPiAiProviderProfile>([[providerId, profile]])
 
-    const adapter = new PiAiAdapter({
-      profiles: () => profiles,
-      auth: INERT_AUTH,
-      // The shim's per-process shared secret becomes the OpenAI apiKey, which
-      // pi-ai sends as `Authorization: Bearer`. The shim validates it and never
-      // forwards it upstream.
-      resolveApiKey: async () => shim.token(),
-      // Without resolveAttachments PiAiAdapter throws
-      // `pi-ai image input requires the durable attachment service` on any image
-      // turn, even when model.input advertises 'image'. ReadImageRequest returns
-      // resized request bytes which pi-ai then serialises as base64 image_url.
-      ...(options.resolveAttachments !== undefined
-        ? {
-            resolveAttachments: options.resolveAttachments as NonNullable<PiAiAdapterOptions['resolveAttachments']>,
-            resolveImageAccess: (attachments, ref) => {
-              try {
-                return resolveImageAttachmentAccess(
-                  attachments,
-                  (hostPath) => options.resolveHostPath?.(hostPath),
-                  ref,
-                )
-              } catch {
-                return undefined
-              }
-            },
-          }
-        : {}),
-    })
+  // The checklist filters discovery, not execution. PiAiAdapter uses the same
+  // provider registry for listModels, resolveModel, prepareCall and stream.
+  class PickerAdapter extends PiAiAdapter {
+    // Discovery can resolve from cache before listen() fires. Pi-ai freezes
+    // its current model map on entry, so wait *before* asking for a snapshot.
+    override async listModels(provider: string) {
+      if (syncBaseUrl === undefined) await discoveryReady
+      if (syncBaseUrl === undefined) return []
+      return enabledModelsOf(enabledIds, await super.listModels(provider))
+    }
+
+    override async resolveModel(...args: Parameters<PiAiAdapter['resolveModel']>) {
+      if (syncBaseUrl === undefined) await binding
+      return super.resolveModel(...args)
+    }
+
+    override async prepareCall(...args: Parameters<PiAiAdapter['prepareCall']>) {
+      if (syncBaseUrl === undefined) await binding
+      return super.prepareCall(...args)
+    }
+
+    override stream(options: Parameters<PiAiAdapter['stream']>[0]) {
+      // Preserve synchronous snapshot capture for calls made after startup.
+      return syncBaseUrl === undefined ? this.streamAfterBind(options) : super.stream(options)
+    }
+
+    private async *streamAfterBind(options: Parameters<PiAiAdapter['stream']>[0]) {
+      await binding
+      yield* super.stream(options)
+    }
+  }
+
+  const adapter = new PickerAdapter({
+    profiles: () => profiles,
+    auth: INERT_AUTH,
+    // The shim's per-process shared secret becomes the OpenAI apiKey, which
+    // pi-ai sends as `Authorization: Bearer`. The shim validates it and never
+    // forwards it upstream.
+    resolveApiKey: async () => shim.token(),
+    prepareHeaders: ({ sessionId }, headers) => {
+      if (sessionId !== undefined && String(sessionId) !== '') {
+        headers.set(SESSION_HEADER, hostSessionKey(String(sessionId)))
+      }
+      return headers
+    },
+    // Without resolveAttachments PiAiAdapter throws
+    // `pi-ai image input requires the durable attachment service` on any image
+    // turn, even when model.input advertises 'image'. ReadImageRequest returns
+    // resized request bytes which pi-ai then serialises as base64 image_url.
+    ...(options.resolveAttachments !== undefined
+      ? {
+          resolveAttachments: options.resolveAttachments as NonNullable<PiAiAdapterOptions['resolveAttachments']>,
+          resolveImageAccess: (attachments, ref) => {
+            try {
+              return resolveImageAttachmentAccess(
+                attachments,
+                (hostPath) => options.resolveHostPath?.(hostPath),
+                ref,
+              )
+            } catch {
+              return undefined
+            }
+          },
+        }
+      : {}),
+  })
 
   return {
     adapter,

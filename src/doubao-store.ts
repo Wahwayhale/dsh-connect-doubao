@@ -29,77 +29,46 @@
  *
  * @module dsh-connect-doubao/store
  */
-import { readFileSync, renameSync, writeFileSync, unlinkSync } from 'node:fs'
-import { mkdirSync } from 'node:fs'
-import { homedir } from 'node:os'
-import { dirname, join } from 'node:path'
+import { mkdirSync, readFileSync, renameSync, writeFileSync, unlinkSync } from 'node:fs'
+import { dirname } from 'node:path'
+import { dshHomePath } from './dsh-home.ts'
 import {
-  ACP_DEFAULT_MODE_FIELD,
-  ALL_SKILL_GROUPS,
-  AUTO_CHECKIN_FIELD,
-  ENABLED_MODEL_IDS_FIELD,
-  ENABLED_SKILL_GROUPS_FIELD,
-  EXTRA_SKILL_DIRS_FIELD,
-  LOW_POINTS_THRESHOLD_FIELD,
-  PROFILE_DIR_FIELD,
-  SHOW_NON_DOUBAO_TRIGGER_FIELD,
-  TOOL_EMULATION_FIELD,
-  enabledIdsOf,
-  profileDirOf,
-  type DoubaoSettings,
-} from './doubao-config.ts'
+  CARD_FIELDS, LOADER_DEFAULTS, PROFILE_DIR_FIELD, normalizeSettings, profileDirOf, validSetting, type DoubaoSettings,
+} from './shared/settings.ts'
 
 /** Absolute path of the settings file. Mirrors where the credential cache lives. */
 export function settingsFilePath(): string {
-  return join(homedir(), '.dsh', 'dsh-connect-doubao.settings.json')
+  return dshHomePath('dsh-connect-doubao.settings.json')
 }
 
-const VALID_SKILL_GROUPS = new Set<string>(ALL_SKILL_GROUPS)
+const PERSISTABLE_FIELDS = new Set<string>([...CARD_FIELDS, PROFILE_DIR_FIELD])
 
-/** The subset of a config blob this plugin can persist. */
-function normalise(raw: unknown): Partial<DoubaoSettings> {
-  const out: Partial<DoubaoSettings> = {}
-  const rec = raw as Record<string, unknown> | undefined
-  const ids = enabledIdsOf(raw)
-  if (ids !== undefined) out.enabledModelIds = ids
-  const tools = rec?.toolEmulation
-  if (typeof tools === 'boolean') out.toolEmulation = tools
-  const profile = rec?.profileDir
-  if (typeof profile === 'string') out.profileDir = profile
-  const auto = rec?.autoCheckin
-  if (typeof auto === 'boolean') out.autoCheckin = auto
-  if (typeof rec?.showNonDoubaoTrigger === 'boolean') out.showNonDoubaoTrigger = rec.showNonDoubaoTrigger
-  if (typeof rec?.lowPointsThresholdPercent === 'number' && Number.isFinite(rec.lowPointsThresholdPercent)) {
-    out.lowPointsThresholdPercent = Math.min(30, Math.max(5, Math.round(rec.lowPointsThresholdPercent)))
+/** Only ENOENT is a valid empty baseline. Never expose a path or JSON excerpt to the card. */
+function readSettingsObject(path: string): Record<string, unknown> {
+  let raw: unknown
+  try {
+    raw = JSON.parse(readFileSync(path, 'utf8'))
+  } catch (error: unknown) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return {}
+    throw new Error('Cannot read Doubao settings file')
   }
-  if (Array.isArray(rec?.enabledSkillGroups)) {
-    out.enabledSkillGroups = [...new Set(rec.enabledSkillGroups.filter((g): g is string => typeof g === 'string' && VALID_SKILL_GROUPS.has(g)))]
-  }
-  if (Array.isArray(rec?.extraSkillDirs)) {
-    out.extraSkillDirs = [...new Set(rec.extraSkillDirs.filter((d): d is string => typeof d === 'string' && d.trim() !== '').map(d => d.trim()))]
-  }
-  if (rec?.acpDefaultMode === 'default' || rec?.acpDefaultMode === 'plan') {
-    out.acpDefaultMode = rec.acpDefaultMode
-  }
-  return out
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) throw new Error('Invalid Doubao settings file')
+  return raw as Record<string, unknown>
 }
 
-/**
- * Read the persisted settings, or `{}` when the file is missing or unusable.
- *
- * Never throws: a corrupt file must not stop the provider from registering, and
- * the caller treats "no file" and "bad file" identically — fall back to what
- * the Loader supplied.
- */
+/** Settings readback, writes and image dispatch must not mistake a failed read for a reset. */
+export function readVerifiedSettings(path: string = settingsFilePath()): Partial<DoubaoSettings> {
+  const raw = readSettingsObject(path)
+  if ('imageTextModelId' in raw && typeof raw.imageTextModelId !== 'string') {
+    throw new Error('Invalid imageTextModelId in Doubao settings file')
+  }
+  return normalizeSettings(raw)
+}
+
+/** Registration remains tolerant: a bad file must not take down ordinary chat. */
 export function readStoredSettings(path: string = settingsFilePath()): Partial<DoubaoSettings> {
-  let text: string
   try {
-    text = readFileSync(path, 'utf8')
-  } catch {
-    return {}
-  }
-  try {
-    return normalise(JSON.parse(text) as unknown)
+    return normalizeSettings(readSettingsObject(path))
   } catch {
     return {}
   }
@@ -112,31 +81,14 @@ export function readStoredSettings(path: string = settingsFilePath()): Partial<D
  * unknown field into the live config object.
  */
 export function withStoredSettings(config: unknown, path: string = settingsFilePath()): DoubaoSettings {
-  const base: DoubaoSettings = {
-    enabledModelIds: enabledIdsOf(config) ?? [],
-    toolEmulation: (config as { toolEmulation?: unknown } | undefined)?.toolEmulation !== false,
-    profileDir: profileDirOf(config) ?? '',
-    autoCheckin: (config as { autoCheckin?: unknown } | undefined)?.autoCheckin === true,
+  const base = normalizeSettings(config)
+  return {
+    ...LOADER_DEFAULTS,
+    ...base,
+    enabledModelIds: base.enabledModelIds ?? [],
+    profileDir: profileDirOf(base) ?? '',
+    ...readStoredSettings(path),
   }
-  const baseExtra = normalise(config)
-  const stored = readStoredSettings(path)
-  const merged: DoubaoSettings = {
-    enabledModelIds: stored.enabledModelIds ?? base.enabledModelIds,
-    toolEmulation: stored.toolEmulation ?? base.toolEmulation,
-    profileDir: stored.profileDir ?? base.profileDir,
-    autoCheckin: stored.autoCheckin ?? base.autoCheckin,
-  }
-  const showNonDoubao = stored.showNonDoubaoTrigger ?? baseExtra.showNonDoubaoTrigger
-  if (showNonDoubao !== undefined) merged.showNonDoubaoTrigger = showNonDoubao
-  const threshold = stored.lowPointsThresholdPercent ?? baseExtra.lowPointsThresholdPercent
-  if (threshold !== undefined) merged.lowPointsThresholdPercent = threshold
-  const skillGroups = stored.enabledSkillGroups ?? baseExtra.enabledSkillGroups
-  if (skillGroups !== undefined) merged.enabledSkillGroups = skillGroups
-  const extraDirs = stored.extraSkillDirs ?? baseExtra.extraSkillDirs
-  if (extraDirs !== undefined) merged.extraSkillDirs = extraDirs
-  const acpMode = stored.acpDefaultMode ?? baseExtra.acpDefaultMode
-  if (acpMode !== undefined) merged.acpDefaultMode = acpMode
-  return merged
 }
 
 /**
@@ -152,57 +104,9 @@ export function writeStoredSetting(
   value: unknown,
   path: string = settingsFilePath(),
 ): void {
-  const persistable = new Set<string>([
-    ENABLED_MODEL_IDS_FIELD,
-    TOOL_EMULATION_FIELD,
-    PROFILE_DIR_FIELD,
-    AUTO_CHECKIN_FIELD,
-    SHOW_NON_DOUBAO_TRIGGER_FIELD,
-    LOW_POINTS_THRESHOLD_FIELD,
-    ENABLED_SKILL_GROUPS_FIELD,
-    EXTRA_SKILL_DIRS_FIELD,
-    ACP_DEFAULT_MODE_FIELD,
-  ])
-  if (!persistable.has(field)) {
-    throw new Error(`field ${field} is not persistable`)
-  }
-  const next = { ...readStoredSettings(path) }
-  if (field === ENABLED_MODEL_IDS_FIELD) {
-    if (!Array.isArray(value) || !value.every(entry => typeof entry === 'string')) {
-      throw new Error(`invalid value for ${field}`)
-    }
-    next.enabledModelIds = value.filter((entry): entry is string => typeof entry === 'string')
-  } else if (field === TOOL_EMULATION_FIELD) {
-    if (typeof value !== 'boolean') throw new Error(`invalid value for ${field}`)
-    next.toolEmulation = value
-  } else if (field === AUTO_CHECKIN_FIELD) {
-    if (typeof value !== 'boolean') throw new Error(`invalid value for ${field}`)
-    next.autoCheckin = value
-  } else if (field === SHOW_NON_DOUBAO_TRIGGER_FIELD) {
-    if (typeof value !== 'boolean') throw new Error(`invalid value for ${field}`)
-    next.showNonDoubaoTrigger = value
-  } else if (field === LOW_POINTS_THRESHOLD_FIELD) {
-    if (typeof value !== 'number' || !Number.isFinite(value) || value < 5 || value > 30) {
-      throw new Error(`invalid value for ${field}`)
-    }
-    next.lowPointsThresholdPercent = Math.round(value)
-  } else if (field === ENABLED_SKILL_GROUPS_FIELD) {
-    if (!Array.isArray(value) || !value.every(entry => typeof entry === 'string' && VALID_SKILL_GROUPS.has(entry))) {
-      throw new Error(`invalid value for ${field}`)
-    }
-    next.enabledSkillGroups = [...new Set(value)]
-  } else if (field === EXTRA_SKILL_DIRS_FIELD) {
-    if (!Array.isArray(value) || !value.every(entry => typeof entry === 'string')) {
-      throw new Error(`invalid value for ${field}`)
-    }
-    next.extraSkillDirs = [...new Set(value.map(s => s.trim()).filter(Boolean))]
-  } else if (field === ACP_DEFAULT_MODE_FIELD) {
-    if (value !== 'default' && value !== 'plan') throw new Error(`invalid value for ${field}`)
-    next.acpDefaultMode = value
-  } else {
-    if (typeof value !== 'string') throw new Error(`invalid value for ${field}`)
-    next.profileDir = value
-  }
+  if (!PERSISTABLE_FIELDS.has(field)) throw new Error(`field ${field} is not persistable`)
+  if (!validSetting(field, value)) throw new Error(`invalid value for ${field}`)
+  const next = { ...readVerifiedSettings(path), ...normalizeSettings({ [field]: value }) }
   mkdirSync(dirname(path), { recursive: true })
   const temp = `${path}.${process.pid.toString()}.tmp`
   try {

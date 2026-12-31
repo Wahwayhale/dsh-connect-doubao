@@ -5,10 +5,10 @@
  * never a frozen per-request signature: a stale `msToken`/`a_bogus` would be
  * worse than no fingerprint at all, and a wrong host would poison the query.
  */
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
-import { tmpdir } from 'node:os'
+import { readFileSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
-import { afterEach, beforeEach, describe, expect, it } from 'vitest'
+import { describe, expect, it } from 'vitest'
+import { buildQueryUrl, QUOTA_ENDPOINT } from '../src/doubao-account-http.ts'
 import {
   fingerprintFromRequest,
   readBrowserFingerprint,
@@ -25,6 +25,21 @@ const HEADERS = {
   Referer: 'https://www.doubao.com/chat/123',
   'sec-ch-ua': '"Chromium";v="147", "Not.A/Brand";v="8"',
 }
+
+describe('account request identity', () => {
+  it('does not supply a shared identity without a local installation or browser profile', () => {
+    const query = new URL(buildQueryUrl(QUOTA_ENDPOINT, undefined, null)).searchParams
+    expect(query.get('aid')).toBe('582478')
+    for (const field of ['device_id', 'tea_uuid', 'web_id', 'fp']) expect(query.has(field)).toBe(false)
+  })
+
+  it('uses the signed-in browser query without mixing in desktop identifiers', () => {
+    const profile = { query: { aid: '497858', device_id: 'profile-device', web_id: 'profile-web', fp: 'profile-fp' } }
+    const query = new URL(buildQueryUrl(QUOTA_ENDPOINT, undefined, profile)).searchParams
+    expect(query.has('tea_uuid')).toBe(false)
+    for (const [key, value] of Object.entries(profile.query)) expect(query.get(key)).toBe(value)
+  })
+})
 
 describe('browser fingerprint', () => {
   it('drops per-request signatures and the regenerated tab id', () => {
@@ -54,26 +69,6 @@ describe('browser fingerprint', () => {
   })
 
   describe('writing', () => {
-    let home = ''
-    let savedUserProfile: string | undefined
-    let savedHome: string | undefined
-
-    beforeEach(() => {
-      savedUserProfile = process.env.USERPROFILE
-      savedHome = process.env.HOME
-      home = mkdtempSync(join(tmpdir(), 'dsh-doubao-fingerprint-'))
-      process.env.USERPROFILE = home
-      process.env.HOME = home
-    })
-
-    afterEach(() => {
-      rmSync(home, { recursive: true, force: true })
-      if (savedUserProfile === undefined) delete process.env.USERPROFILE
-      else process.env.USERPROFILE = savedUserProfile
-      if (savedHome === undefined) delete process.env.HOME
-      else process.env.HOME = savedHome
-    })
-
     it('writes the same shape the upstream client reads back', () => {
       const fingerprint = fingerprintFromRequest(APP_URL, HEADERS)!
       const path = writeBrowserFingerprint(fingerprint)
@@ -88,10 +83,10 @@ describe('browser fingerprint', () => {
     })
 
     it('reads back a usable identity and refuses a malformed one', () => {
-      writeBrowserFingerprint(fingerprintFromRequest(APP_URL, HEADERS)!)
+      const path = writeBrowserFingerprint(fingerprintFromRequest(APP_URL, HEADERS)!)
       expect(readBrowserFingerprint()?.query.aid).toBe('497858')
 
-      writeFileSync(join(home, '.dsh', 'doubao-browser-fingerprint.json'), '{"userAgent":"x"}', 'utf8')
+      writeFileSync(path, '{"userAgent":"x"}', 'utf8')
       expect(readBrowserFingerprint()).toBeUndefined()
     })
   })

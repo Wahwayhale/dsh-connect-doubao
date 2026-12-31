@@ -1,0 +1,47 @@
+name: Windows checks
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  verify:
+    runs-on: windows-latest
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        node: ['22.19.0', '24.x']
+    name: Node ${{ matrix.node }} / DSH 0.3 + 0.4
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v7
+        with:
+          node-version: ${{ matrix.node }}
+          cache: npm
+      - run: npm ci --ignore-scripts --no-audit --no-fund
+      - name: Prepare DSH 0.3 dependencies without running install hooks
+        run: npm run check:compat -- --warm-cache
+      - name: Verify build, both host versions, installed tarball and release metadata
+        run: npm run check:release -- --strict-git
+      - name: Reject tracked changes and untracked build or test output
+        if: ${{ !cancelled() }}
+        shell: pwsh
+        run: |
+          $changes = git --no-optional-locks -c core.quotePath=false status --porcelain=v1 --untracked-files=all
+          if ($LASTEXITCODE -ne 0) { throw 'Unable to check Git status.' }
+          if ($changes) {
+            $changes
+            throw 'Release checks left the checkout dirty.'
+          }

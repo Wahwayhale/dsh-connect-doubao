@@ -43,6 +43,23 @@ export interface EmulatedToolCall {
 /** The fence the model is told to use, and that we parse back. */
 export const TOOL_FENCE_LANGUAGE = 'doubao-tool'
 
+/** PTC is a wire shape, not a keyword in a prompt or in a tool description. */
+export function isPtcToolSet(tools: readonly InboundTool[] | undefined): boolean {
+  return tools?.length === 1 && tools[0]?.type === 'function' && tools[0].function?.name === 'run_code'
+}
+
+/** Also sent on warm turns: the SDK and the full schema are already in the thread. */
+export const PTC_TOOL_NOTE = [
+  '', '',
+  '【DSH PTC】唯一的外层工具是 run_code，由外部 DSH 执行，不是豆包 CLI 或 ACP 的原生函数。严禁直接调用原生 run_code 或用本地工具代替。',
+  '需要操作时，只输出一个 ```doubao-tool 围栏，内含一个严格 JSON 对象。arguments 必须包含简短的 description 和字符串 code。格式示例（不要照抄执行）：',
+  '```' + TOOL_FENCE_LANGUAGE,
+  JSON.stringify({ name: 'run_code', arguments: { description: '计算并显示两个数的和', code: 'inspect(1 + 1)' } }),
+  '```',
+  '按系统提示中的 DSH SDK 和运行时声明编写 code。TypeScript 中用 await tools.name(args) 调用已声明的子工具，用 inspect(...) 输出结果；不要把子工具当成外层函数，也不要递归调用 run_code。',
+  '围栏结束后立即停止，等待 [tool result]。根据实际结果继续或回答，不要重复已执行的操作，未收到成功结果不得声称已完成。',
+].join('\n')
+
 interface MatchedFence {
   start: number
   end: number
@@ -133,6 +150,124 @@ function stripFenceSpan(text: string, start: number, end: number): string {
 }
 
 /**
+ * A JSON close can also start a TOOL_FENCE_OPEN_RE match. Track only the
+ * language and optional CR across chunks, skipping horizontal padding.
+ * On a terminator or mismatch, let the full parser decide which it was.
+ */
+function advanceToolTag(suffix: string, matched = 0): number | undefined {
+  for (const ch of suffix) {
+    const complete = matched === TOOL_FENCE_LANGUAGE.length
+    if ((matched === 0 || complete) && (ch === ' ' || ch === '\t')) continue
+    const expected = complete ? '\r' : TOOL_FENCE_LANGUAGE[matched]
+    if (ch.toLowerCase() !== expected) return undefined
+    matched++
+  }
+  return matched
+}
+
+/** A partial opening marker may be split anywhere, including inside its language. */
+function incompleteFenceStart(text: string): number {
+  let start = text.length
+  if (text.endsWith('`') && !text.endsWith('```')) {
+    // One or two trailing ticks could still start a fence.
+    start -= text.endsWith('``') ? 2 : 1
+  } else {
+    const ticks = text.lastIndexOf('```')
+    if (ticks < 0 || text[ticks - 1] === '`') return start
+    const suffix = text.slice(ticks + 3).trimStart().toLowerCase()
+    const tag = suffix.trimEnd()
+    // A removed span can turn a trailing CR + spaces into CRLF.
+    if (![TOOL_FENCE_LANGUAGE, 'json'].some(name => tag === suffix ? name.startsWith(tag) : name === tag)) return start
+    start = ticks
+  }
+  // Stripping a nested fence introduces a newline. Even its very first
+  // backtick must keep any adjacent, otherwise complete language tags pending.
+  while (start >= 3) {
+    const previous = text.lastIndexOf('```', start - 3)
+    if (previous < 0 || text[previous - 1] === '`') break
+    const tag = text.slice(previous + 3, start).trim().toLowerCase()
+    if (tag !== TOOL_FENCE_LANGUAGE && tag !== 'json') break
+    start = previous
+  }
+  return start
+}
+
+/**
+ * Emit only irrevocable prose. Retain a possible opener and the whitespace
+ * a later stripFenceSpan/trim could remove. Never execute or assign IDs here:
+ * parseToolCalls remains the authority on the complete reply, including JSON
+ * fallback precedence, rejection diagnostics and deduplication.
+ */
+export function createToolProseFilter(tools: readonly InboundTool[]): (piece: string) => string {
+  let previous = '' // context for stripFenceSpan and backtick lookbehind; never emitted
+  let pending = ''
+  let inFence = false
+  let jsonCloseTag: number | undefined
+  let deferred = false
+  return piece => {
+    if (!piece || deferred) return ''
+    if (jsonCloseTag !== undefined) jsonCloseTag = advanceToolTag(piece, jsonCloseTag)
+    if (jsonCloseTag !== undefined || (inFence && !piece.includes('`') && !pending.endsWith('```'))) {
+      // Don't rescan the body on every token of a split tag or open fence.
+      pending += piece
+      return ''
+    }
+    let text = previous + pending + piece
+    inFence = false
+    let end: number
+    let cursor = 0
+    for (;;) {
+      if (!previous) text = text.trimStart()
+      const rest = text.slice(cursor)
+      const explicit = TOOL_FENCE_OPEN_RE.exec(rest)
+      const json = JSON_FENCE_OPEN_RE.exec(rest)
+      const open = json && (!explicit || json.index < explicit.index) ? json : explicit
+      if (!open) {
+        end = cursor + incompleteFenceStart(rest)
+        break
+      }
+      const start = cursor + open.index
+      const body = start + open[0].length
+      const close = findClosingFence(text, body)
+      // Keep the whole JSON pending until its apparent close is unambiguous.
+      const after = close < 0 ? undefined : text.slice(close + 3)
+      if (open === json && after !== undefined) jsonCloseTag = advanceToolTag(after)
+      if (jsonCloseTag !== undefined || !after?.trim()) {
+        inFence = close < 0
+        // Removing an inner fence can turn the preceding language marker
+        // into a valid opener. Keep that prefix until the join is known.
+        end = incompleteFenceStart(text.slice(0, start))
+        break
+      }
+      if (open === json) {
+        // A later explicit call changes whether a JSON call is prose. Defer
+        // just this ambiguous suffix, not the prose which preceded it.
+        const raw = text.slice(body, close)
+        // Nested delimiters, or a closing delimiter shared with a tool,
+        // can change meaning when the explicit pass removes another span.
+        const ambiguous = raw.includes('```') || explicit?.index === close - cursor
+        const parsed = ambiguous ? undefined : parseCallJsonList(raw.trim(), true, tools)
+        if (!parsed || parsed.calls.length || parsed.rejected) {
+          deferred = true
+          end = incompleteFenceStart(text.slice(0, start))
+          break
+        }
+        cursor = close // an ordinary JSON example; its closing ticks may start another fence
+        continue
+      }
+      text = stripFenceSpan(text, start, close + 3)
+    }
+    const safe = text.slice(0, end).trimEnd()
+    const delta = safe.slice(previous.length)
+    // A run already released can only contain four or more ticks. A
+    // single tick of lookbehind could join two new ticks into a fake opener.
+    previous = safe.endsWith('`') ? '````' : safe.slice(-1)
+    pending = deferred ? '' : text.slice(safe.length)
+    return delta
+  }
+}
+
+/**
  * Render the tool contract appended to the prompt.
  *
  * MEASURED, and the reason this reads like a rulebook rather than a suggestion
@@ -163,6 +298,7 @@ export function buildToolContract(tools: readonly InboundTool[]): string {
       const desc = fn?.description === undefined ? '' : ` — ${fn.description}`
       return `- ${fn?.name}${desc}${schema}`
     })
+  if (isPtcToolSet(tools)) return `\n\n${lines.join('\n')}${PTC_TOOL_NOTE}`
   return [
     '',
     '',
@@ -207,6 +343,7 @@ export function parseToolCalls(
   text: string,
   declaredTools: readonly InboundTool[],
   makeId: (index: number) => string = (i) => 'call_' + Date.now() + '_' + i,
+  typedCalls: readonly EmulatedToolCall[] = [],
 ): { calls: EmulatedToolCall[]; text: string; rejectedCalls: boolean; rejectionReasons?: string[] } {
   const calls: EmulatedToolCall[] = []
   let rejectedCalls = false
@@ -225,7 +362,9 @@ export function parseToolCalls(
   rest = rest.trim()
   // Fallback only for JSON objects that look like tool calls. Ordinary JSON code
   // fences stay visible and do not get mistaken for a function invocation.
-  if (calls.length === 0 && rest.includes('```')) {
+  // A PTC code example is never executable just because it looks like JSON.
+  const ptc = isPtcToolSet(declaredTools)
+  if (!ptc && calls.length === 0 && rest.includes('```')) {
     let cursor = 0
     for (;;) {
       const match = findNextFence(rest, JSON_FENCE_OPEN_RE, cursor)
@@ -244,6 +383,21 @@ export function parseToolCalls(
     }
     rest = rest.trim()
   }
+  // A typed PTC call is a fallback only. A valid fence takes precedence, and
+  // a rejected one must not be bypassed via the second channel.
+  if (!ptc || (!calls.length && !rejectedCalls)) {
+    for (const call of typedCalls) {
+      if ((ptc || call.name === 'run_code') && !authorizedRunCode(call, declaredTools)) continue
+      calls.push(call)
+    }
+  }
+  const distinct = dedupeCalls(calls)
+  if (ptc && distinct.length > 1) {
+    // Never choose which of several different programs should run on the user's behalf.
+    rejectedCalls = true
+    rejectionReasons.push('PTC 每轮只允许一个 run_code 程序，请分轮调用')
+  }
+  if (ptc && rejectedCalls) distinct.length = 0
   const uniqueReasons = [...new Set(rejectionReasons.filter(Boolean))]
   const detail = uniqueReasons.length > 0
     ? uniqueReasons.slice(0, 4).join('；')
@@ -252,7 +406,7 @@ export function parseToolCalls(
     ? [rest, `工具调用未执行：${detail}。`].filter(Boolean).join('\n\n')
     : rest
   return {
-    calls: dedupeCalls(calls),
+    calls: distinct,
     text: cleanText,
     rejectedCalls,
     ...(uniqueReasons.length > 0 ? { rejectionReasons: uniqueReasons } : {}),
@@ -422,17 +576,37 @@ function resolveDeclaredTool(name: string, declaredTools: readonly InboundTool[]
   const usable = declaredTools.filter((tool) => tool.type === 'function' && typeof tool.function?.name === 'string' && tool.function.name !== '')
   const exact = usable.find((tool) => tool.function!.name === name)
   if (exact !== undefined) return exact
+  // Never turn a typo into a program, or redirect an undeclared program to a similar tool.
   const lower = name.toLowerCase()
+  if (lower === 'run_code') return undefined
   const ciMatches = usable.filter((tool) => tool.function!.name!.toLowerCase() === lower)
   if (ciMatches.length === 1) return ciMatches[0]
   if (lower.length >= 4) {
+    // Keep run_code in ambiguity checks: dropping it can redirect a typo to a different tool.
     const nearMatches = usable.filter((tool) => {
       const target = tool.function!.name!.toLowerCase()
       return target.length >= 4 && isEditDistanceOne(lower, target)
     })
-    if (nearMatches.length === 1) return nearMatches[0]
+    if (nearMatches.length === 1 && nearMatches[0]?.function?.name !== 'run_code') return nearMatches[0]
   }
   return undefined
+}
+
+function hasPtcCode(args: Record<string, unknown>): boolean {
+  return typeof args.code === 'string' && args.code.trim() !== ''
+}
+
+/** Typed upstream calls must not bypass the current request's PTC boundary. */
+function authorizedRunCode(call: EmulatedToolCall, tools: readonly InboundTool[] | undefined): boolean {
+  const declared = tools?.find(tool => tool.type === 'function' && tool.function?.name === 'run_code')
+  if (!declared || call.name !== 'run_code') return false
+  try {
+    const args: unknown = JSON.parse(call.arguments)
+    return isJsonObject(args) && (!isPtcToolSet(tools) || hasPtcCode(args))
+      && !findSchemaTypeError(declared.function?.parameters, args)
+  } catch {
+    return false
+  }
 }
 
 /** Parse one fence body and enforce the current request's tool allow-list. */
@@ -478,6 +652,11 @@ function parseCallJsonList(
     if (!isJsonObject(parsedArgs.value)) {
       rejected = true
       reasons.push(`工具 "${canonicalName}" arguments 必须是 JSON 对象`)
+      continue
+    }
+    if (canonicalName === 'run_code' && isPtcToolSet(declaredTools) && !hasPtcCode(parsedArgs.value)) {
+      rejected = true
+      reasons.push('工具 "run_code" 需要非空字符串 code')
       continue
     }
     const typeError = findSchemaTypeError(declared.function?.parameters, parsedArgs.value)
@@ -609,26 +788,10 @@ function jsonDeepEqual(left: unknown, right: unknown): boolean {
   return false
 }
 
-/**
- * Drop calls repeated within the same reply.
- *
- * The model occasionally emits the same call twice in one turn; executing it
- * twice is at best wasteful and at worst destructive (a second write of the
- * same file with different content).
- */
-/**
- * Build a `run_code` program that performs the task's filesystem operations.
- *
- * Only the operations the mapper already understands reach this function, and
- * every path has passed `normalizePath` (relative, no traversal), so the program
- * it emits cannot touch anything outside the session workspace. Returns
- * `undefined` when the operations cannot be expressed — the caller then falls
- * through to the per-tool branches or refuses the turn.
- */
+/** Legacy task conversion only. The caller must enforce workspace permissions at execution. */
 function buildRunCodeProgram(
   operations: readonly Record<string, unknown>[],
   normalizePath: (value: unknown) => string | undefined,
-  types: readonly unknown[],
 ): string | undefined {
   const lines: string[] = []
   for (const operation of operations) {
@@ -668,6 +831,9 @@ function buildRunCodeProgram(
 /**
  * Convert a conservative subset of task-local filesystem operations into
  * functions declared by this DSH request. This helper never accesses disk.
+ *
+ * @deprecated Compatibility export for the retired HTTP `tool_local` protocol.
+ * CLI/ACP turns use buildToolContract and parseToolCalls, including for PTC.
  */
 export function taskWorkspaceOperationsToDshCalls(input: unknown, declaredTools: readonly InboundTool[]): { calls: EmulatedToolCall[]; reason?: string } {
   if (!isJsonObject(input) || !Array.isArray(input.operations) || input.operations.length === 0) return { calls: [], reason: '任务操作格式无效或为空。' }
@@ -693,16 +859,9 @@ export function taskWorkspaceOperationsToDshCalls(input: unknown, declaredTools:
     return parseToolCalls(fence, declaredTools).calls[0]
   }
   const types = operations.map((operation) => operation.type)
-  /**
-   * PTC turns declare ONE tool: `run_code`. A task turn still dispatches plain
-   * filesystem commands, so without this branch every such turn would have to be
-   * refused — which is exactly what LOCAL_EXECUTION_UNAVAILABLE was reporting.
-   * The program is built from the operations, never from model-supplied text, so
-   * the same allow-list and path normalisation above still govern it.
-   */
-  const runCodeTool = allowed(['run_code'])[0]
+  const runCodeTool = isPtcToolSet(declaredTools) ? declaredTools[0] : undefined
   if (runCodeTool !== undefined) {
-    const code = buildRunCodeProgram(operations, normalizePath, types)
+    const code = buildRunCodeProgram(operations, normalizePath)
     if (code !== undefined) {
       const props = isJsonObject(runCodeTool.function?.parameters?.properties) ? runCodeTool.function.parameters.properties : {}
       const args: Record<string, unknown> = { code }
@@ -774,6 +933,13 @@ export function taskWorkspaceOperationsToDshCalls(input: unknown, declaredTools:
   return { calls: [], reason: '这组工作任务操作不属于已支持的安全映射。' }
 }
 
+/**
+ * Drop calls repeated within the same reply.
+ *
+ * The model occasionally emits the same call twice in one turn; executing it
+ * twice is at best wasteful and at worst destructive (a second write of the
+ * same file with different content).
+ */
 export function dedupeCalls(calls: readonly EmulatedToolCall[]): EmulatedToolCall[] {
   const seen = new Set<string>()
   const out: EmulatedToolCall[] = []

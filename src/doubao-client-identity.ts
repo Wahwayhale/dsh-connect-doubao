@@ -1,25 +1,8 @@
 /**
  * Client identity read from the installed Doubao app at RUNTIME.
  *
- * WHY THIS EXISTS
- * ---------------
- * The version strings and the device id used to be frozen into the bundle:
- *
- *     DOUBAO_VERSION = '2.31.4'
- *     RUNTIME_VERSION = '3.39.0'
- *     device_id: '2697515174213273'
- *
- * All three move whenever the client updates or is reinstalled, and the
- * plugin's own note says why that matters:
- *
- *     "they MOVE with every Doubao release — a newer app sends different
- *      values here and a very old one will eventually stop being accepted.
- *      Re-check them whenever Doubao auto-updates; the risk-control layer
- *      compares them against the session it sees."
- *
- * A frozen constant is a mismatch waiting to happen: the plugin keeps
- * announcing a build that is no longer installed, with a device id that
- * belongs to a machine (or a client install) that is gone.
+ * Installed versions and device identities can change after an update or
+ * reinstall. Never embed a device id from a development machine in the plugin.
  *
  * WHERE THE VALUES COME FROM
  * --------------------------
@@ -30,13 +13,13 @@
  *   runtime_version  the web runtime the client embeds; the browser
  *                    fingerprint already knows it
  *
- * Every read is best-effort: when the client is not installed (a CI box, a
- * colleague's machine), the previous constants stay as the fallback and
- * nothing throws.
+ * Missing values are empty. Account requests can fall back to version strings,
+ * but omit unknown device identifiers.
  */
 import { readFileSync, readdirSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
+import { dshHomePath } from './dsh-home.ts'
 
 export interface InstalledClientIdentity {
   /** The Doubao app build, e.g. 2.39.21. */
@@ -53,7 +36,7 @@ export interface InstalledClientIdentity {
 
 function appCandidates(): string[] {
   const local = process.env.LOCALAPPDATA ?? join(homedir(), 'AppData', 'Local')
-  const programFiles = process.env.PROGRAMFILES ?? 'C:\Program Files'
+  const programFiles = process.env.PROGRAMFILES ?? 'C:\\Program Files'
   return [
     process.env.DOUBAO_CLIENT_APP,
     'E:\\DoubaoWork\\app',
@@ -131,7 +114,7 @@ export function readInstalledClientIdentity(): InstalledClientIdentity {
 
   // The embedded web runtime tracks the web container's own version, which
   // the browser fingerprint already recorded.
-  const fingerprint = readJson(join(homedir(), '.dsh', 'doubao-browser-fingerprint.json')) as
+  const fingerprint = readJson(dshHomePath('doubao-browser-fingerprint.json')) as
     | { query?: Record<string, unknown> }
     | undefined
   const query = fingerprint?.query ?? {}

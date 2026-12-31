@@ -9,7 +9,7 @@
  *   - Client L3 Conditional Context Banner (`DoubaoContextBanner` + `conversation.input.above` slot)
  */
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest'
-import { existsSync, mkdirSync, mkdtempSync, rmSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import type { IncomingMessage, ServerResponse } from 'node:http'
@@ -206,7 +206,7 @@ describe('Phase 2: official & local skills catalog (`doubao-skills.ts`)', () => 
     const missing = join(tempDir, 'does-not-exist')
 
     const args = buildSkillDirArgs([dirA, '', missing, dirA, dirB])
-    expect(args).toEqual(['--skill-dir', dirA, '--skill-dir', dirB])
+    expect(args).toEqual(['--skill-dir', realpathSync.native(dirA), '--skill-dir', realpathSync.native(dirB)])
   })
 })
 
@@ -391,6 +391,9 @@ describe('Phase 3-4: cloud sessions, CLI service parser & secured HTTP routes', 
 
     const stopped = parseServiceStatusText('服务未运行 (stopped)')
     expect(stopped.running).toBe(false)
+    expect(parseServiceStatusText('Service: inactive').running).toBe(false)
+    expect(parseServiceStatusText('Service: not active').running).toBe(false)
+    expect(parseServiceStatusText('Service: active (running)').running).toBe(true)
   })
 
   it('registers /skills, /tasks, /cloud-sessions, and /system with auth:required and write-header checks', async () => {
@@ -417,7 +420,7 @@ describe('Phase 3-4: cloud sessions, CLI service parser & secured HTTP routes', 
     })
     registerDoubaoTasksRoute(webCtx, {
       tracker,
-      approvePlan: async () => { tracker.setPendingPlan(null); return { ok: true, text: 'done', error: null } },
+      approvePlan: async () => ({ ok: true, text: 'done', error: null }),
     })
     registerDoubaoCloudSessionsRoute(webCtx, {
       list: async () => ({ ok: true, count: 1, sessions: [{ sessionId: 's1', title: 'Demo', updatedAt: '', cwd: null }], nextCursor: null, hasMore: false, error: null }),
@@ -451,7 +454,7 @@ describe('Phase 3-4: cloud sessions, CLI service parser & secured HTTP routes', 
     expect(cancelRes.state.body.cancelled).toBe(true)
 
     const approveRes = makeRes()
-    await routes.get(DOUBAO_TASKS_PATH)!.handler(makeReq('POST', { action: 'approve-plan', sessionId: 'p1' }), approveRes.res)
+    await routes.get(DOUBAO_TASKS_PATH)!.handler(makeReq('POST', { action: 'approve-plan', sessionId: 'p1', updatedAt: tracker.snapshot().pendingPlan!.updatedAt }), approveRes.res)
     expect(approveRes.state.status).toBe(200)
     expect(tracker.snapshot().pendingPlan).toBeNull()
 

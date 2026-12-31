@@ -1,21 +1,15 @@
-/**
- * Pre-submission gate: answers one question — "can this be committed and
- * published right now?" — using only local, read-only checks.
- *
- * It NEVER commits, pushes, publishes, or touches the network. The only thing it
- * can do to your repository is read it.
- *
- * Exit codes:  0 = every check passed (print READY TO SUBMIT)
- *              1 = at least one check failed
- *
- * Run it from anywhere:   node scripts/publish-checklist.mjs
- */
+/** Read-only metadata checks, not a release verdict. Use npm run check:release for the full gate. */
 import { execFileSync } from 'node:child_process'
 import { existsSync, readFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { parseArgs } from 'node:util'
+import { checkReleaseGit } from './check-release-git.mjs'
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..')
+const { values: { 'strict-git': strictGit } } = parseArgs({
+  options: { 'strict-git': { type: 'boolean', default: false } },
+})
 const results = []
 
 function check(name, fn) {
@@ -45,88 +39,30 @@ check('仓库至少有一个 commit', () => {
   return out.trim()
 })
 
-// --- 2. screenshots ----------------------------------------------------------
-for (const rel of ['docs/assets/dsh-connect-doubao-quota-card.png', 'docs/assets/dsh-connect-doubao-settings-section.png']) {
-  check(`截图在位：${rel}`, () => {
-    const p = join(ROOT, rel)
-    assert(existsSync(p), `缺少 ${rel}`)
-    const size = readFileSync(p).length
-    assert(size > 1024, `${rel} 只有 ${size} 字节，疑似占位文件`)
-    return `${size} 字节`
-  })
-}
-
-check('screenshots.json 列出的文件都真实存在', () => {
-  const list = JSON.parse(readFileSync(join(ROOT, 'screenshots.json'), 'utf8'))
-  assert(Array.isArray(list) && list.length > 0, 'screenshots.json 不是非空数组')
-  for (const rel of list) {
-    assert(existsSync(join(ROOT, rel)), `screenshots.json 引用了不存在的文件：${rel}`)
+// --- 2. screenshots and Git coverage -----------------------------------------
+const screenshots = []
+check('screenshots.json 的市场截图在位', () => {
+  const images = JSON.parse(readFileSync(join(ROOT, 'screenshots.json'), 'utf8'))
+  assert(Array.isArray(images) && images.length > 0, 'screenshots.json 必须是非空数组')
+  for (const required of ['quota-card', 'settings-section']) {
+    assert(images.includes('docs/assets/dsh-connect-doubao-' + required + '.png'), '缺少主图：' + required)
   }
-  return `${list.length} 条引用全部存在`
+  for (const rel of images) {
+    assert(typeof rel === 'string' && /^docs\/assets\/[^/\\]+\.png$/.test(rel), '无效的截图路径：' + rel)
+    screenshots.push(rel)
+  }
+  for (const rel of screenshots) {
+    const data = readFileSync(join(ROOT, rel))
+    assert(data.length > 1024 && data.subarray(0, 8).toString('hex') === '89504e470d0a1a0a', '无效的 PNG：' + rel)
+  }
+  return screenshots.length + ' 张 PNG'
 })
 
-// These two answer DIFFERENT questions and must stay separate, because they fail
-// for different reasons with different fixes.
-//
-//  (a) "are the screenshots IN the repository?"  — the thing the marketplace page
-//      actually needs. Judge it from HEAD (or the index before the first commit),
-//      NOT from "is there anything staged": once the commit exists the working
-//      tree is clean, and an earlier version of this check read that emptiness as
-//      "blocked by .gitignore" and produced a false FAIL on a healthy repo.
-//
-//  (b) "would a FUTURE image be blocked?" — judge it with `check-ignore`'s exit
-//      code. Note the semantics: exit 0 means "matched SOME rule", which includes
-//      matching a NEGATION rule (`!docs/assets/*.png`). So a 0 here does NOT mean
-//      "ignored"; only `--no-index -v` output that ends in an ignore rule does.
-function gitHasHead() {
-  try {
-    execFileSync('git', ['rev-parse', '--verify', 'HEAD'], { cwd: ROOT, stdio: ['ignore', 'ignore', 'ignore'] })
-    return true
-  } catch {
-    return false
-  }
-}
-
-const SCREENSHOT_FILES = [
-  'docs/assets/dsh-connect-doubao-quota-card.png',
-  'docs/assets/dsh-connect-doubao-settings-section.png',
-]
-
-check('截图已进版本库（市场页要有图）', () => {
-  const listing = gitHasHead()
-    ? execFileSync('git', ['ls-tree', '-r', 'HEAD', '--name-only'], { cwd: ROOT, encoding: 'utf8' })
-    : execFileSync('git', ['ls-files', '--cached', '--'], { cwd: ROOT, encoding: 'utf8' })
-  const tracked = new Set(listing.split('\n').map(l => l.trim()))
-  const missing = SCREENSHOT_FILES.filter(f => !tracked.has(f))
-  assert(missing.length === 0,
-    `未进库：${missing.join(', ')}（${gitHasHead() ? 'HEAD 里找不到' : '暂存区里找不到'}）`)
-  return `${SCREENSHOT_FILES.length} 张均在${gitHasHead() ? ' HEAD' : '暂存区'}中`
-})
-
-check('截图未被 .gitignore 挡住（防未来的宽规则）', () => {
-  // `--no-index` consults the ignore rules alone, without the tracked-file
-  // exemption, which is exactly the "would a new file here be ignored?" question.
-  for (const file of SCREENSHOT_FILES) {
-    let matched = ''
-    try {
-      execFileSync('git', ['check-ignore', '--no-index', '-q', '--', file], { cwd: ROOT, stdio: 'ignore' })
-      matched = 'matched'
-    } catch {
-      matched = 'not-matched'
-    }
-    if (matched === 'matched') {
-      // Distinguish a real ignore from a matched NEGATION rule, so the message
-      // tells the user which of the two happened.
-      let rule = ''
-      try {
-        rule = execFileSync('git', ['check-ignore', '--no-index', '-v', '--', file], { cwd: ROOT, encoding: 'utf8' }).trim()
-      } catch { /* no rule matched */ }
-      if (!/^\S+:\d+:\s*!/.test(rule)) {
-        throw new Error(`${file} 被 ${rule || '某条 .gitignore 规则'} 挡住了`)
-      }
-    }
-  }
-  return '两张图均不会被 ignore 规则吞掉'
+check('核对发布输入的 Git 跟踪状态', () => {
+  const warning = checkReleaseGit(ROOT, strictGit, screenshots)
+  if (!warning) return '必要文件和市场截图已纳入 Git 索引'
+  console.warn(`注意：${warning}`)
+  return '开发模式仅提醒；提交前请用 --strict-git 复核'
 })
 
 // --- 3. build artifacts ------------------------------------------------------
@@ -197,7 +133,7 @@ check('投稿 YAML 通过全部规则校验', () => {
   execFileSync(process.execPath, [join(ROOT, 'scripts', 'validate-submission.mjs')], {
     cwd: ROOT, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'],
   })
-  return 'validate-submission.mjs 20/20'
+  return 'validate-submission.mjs 通过'
 })
 
 // --- report ------------------------------------------------------------------
@@ -213,10 +149,9 @@ console.log('-'.repeat(width + 34))
 console.log(`${results.length - failed.length}/${results.length} 通过`)
 
 if (failed.length === 0) {
-  console.log('\nREADY TO SUBMIT')
-  console.log('下一步见 RELEASE-CHECKLIST.md。')
+  console.log('\n本地元数据检查通过，不代表已完成宿主验收或可以发布。见 RELEASE-CHECKLIST.md。')
 } else {
   console.log(`\nNOT READY —— ${failed.length} 项未通过：`)
   for (const f of failed) console.log(`  - ${f.name}: ${f.detail}`)
 }
-process.exit(failed.length === 0 ? 0 : 1)
+process.exitCode = failed.length === 0 ? 0 : 1

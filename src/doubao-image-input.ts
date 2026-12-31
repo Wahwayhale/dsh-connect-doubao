@@ -22,16 +22,20 @@
  * @module dsh-connect-doubao/image-input
  */
 import { createHash } from 'node:crypto'
-import { existsSync, mkdirSync, readdirSync, statSync, unlinkSync, writeFileSync } from 'node:fs'
+import { mkdirSync, readdirSync, statSync, unlinkSync, utimesSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { cliWorkdir } from './doubao-cli-upstream.ts'
+import {
+  base64Bytes,
+  MAX_IMAGE_INPUT_BYTES,
+  MAX_NON_IMAGE_BODY_BYTES,
+  REQUEST_IMAGE_BUDGETS,
+} from './doubao-image-budget.ts'
 
-/** Per-image decoded byte ceiling (matches adapter's maxRequestImageBytes budget). */
-export const MAX_IMAGE_INPUT_BYTES = 20 * 1024 * 1024
+export { MAX_IMAGE_INPUT_BYTES }
 /** Maximum reference images accepted by upstream Seedream `image_edit`. */
 export const MAX_REFERENCE_IMAGES = 10
-/** Rough base64 length guard before allocating a Buffer (~4/3 expansion + slack). */
-const MAX_BASE64_CHARS = Math.ceil(MAX_IMAGE_INPUT_BYTES / 3) * 4 + 4096
+const MAX_BASE64_CHARS = base64Bytes(MAX_IMAGE_INPUT_BYTES)
 /** Keep staged attachments long enough for 7-day session resume / fallback replays. */
 const IMAGE_FILE_TTL_MS = 7 * 24 * 60 * 60 * 1000
 /** Only sweep our own `<sha256-24>.<ext>` filenames, never anything else. */
@@ -65,81 +69,112 @@ function sniffExt(buf: Buffer): string | undefined {
   return undefined
 }
 
-interface DecodedImage {
-  bytes: Buffer
-  ext: string
+/** Inspect the same payloads for HTTP admission and staging, without decoding twice. */
+interface ImagePayload {
+  data: string
+  encoding: 'base64' | 'utf8'
+  mime: string | undefined
+  bytes: number
 }
 
-function decodeBase64Payload(rawData: string, mimeType: string | undefined): DecodedImage | undefined {
-  const clean = rawData.replace(/\s+/g, '')
-  if (clean === '' || clean.length > MAX_BASE64_CHARS) return undefined
-  // Reject strings that are obviously not base64 (avoids Buffer.from silently dropping everything).
-  if (!/^[A-Za-z0-9+/]+={0,2}$/.test(clean)) return undefined
-  const bytes = Buffer.from(clean, 'base64')
-  if (bytes.length === 0 || bytes.length > MAX_IMAGE_INPUT_BYTES) return undefined
-  const mime = mimeType?.split(';', 1)[0]?.trim().toLowerCase() ?? ''
-  const ext = sniffExt(bytes) ?? MIME_TO_EXT[mime] ?? 'png'
-  return { bytes, ext }
+type ImageInput = ImagePayload | 'oversized' | undefined
+
+function base64Payload(raw: string, mime: string | undefined): ImageInput {
+  // Avoid compacting an arbitrarily large whitespace-filled string. Even if
+  // the payload fits, any excess whitespace must fit the separate JSON cap.
+  if (raw.length > MAX_BASE64_CHARS + MAX_NON_IMAGE_BODY_BYTES) return 'oversized'
+  const data = raw.replace(/\s+/g, '')
+  // Only well-formed Base64 can trigger the single-image limit. Malformed
+  // blocks stay in the JSON budget and must not discard a valid caption.
+  if (data.length % 4 === 1 || (data.endsWith('=') && data.length % 4 !== 0)
+    || !/^[A-Za-z0-9+/]+={0,2}$/.test(data)) return undefined
+  if (data.length > MAX_BASE64_CHARS) return 'oversized'
+  const bytes = Buffer.byteLength(data, 'base64')
+  if (bytes > MAX_IMAGE_INPUT_BYTES) return 'oversized'
+  return { data, encoding: 'base64', mime, bytes }
 }
 
-function parseDataUrl(url: string): DecodedImage | undefined {
-  const match = /^data:([^,]*),([\s\S]*)$/i.exec(url)
-  if (match === null) return undefined
-  const header = match[1] ?? ''
-  const payload = match[2] ?? ''
-  const params = header.split(';').map((p) => p.trim().toLowerCase())
-  const mime = params[0] ?? ''
-  if (params.includes('base64')) return decodeBase64Payload(payload, mime)
+function isImageBase64(image: ImagePayload): boolean {
+  if (image.encoding !== 'base64') return false
+  if (!image.mime) return true
+  const mime = image.mime.trim()
+  if (/^image\//i.test(mime)) return true
+  // The longest signature sniffExt needs is 12 bytes (WebP), or 16 Base64 characters.
+  return /^application\/octet-stream(?:\s*;|$)/i.test(mime)
+    && sniffExt(Buffer.from(image.data.slice(0, 16), 'base64')) !== undefined
+}
+
+function parseDataUrl(url: string): ImageInput {
+  const comma = url.indexOf(',')
+  if (comma < 0) return undefined
+  const header = url.slice(5, comma)
+  const mime = header.split(';', 1)[0]
+  const payload = url.slice(comma + 1)
+  if (/(?:^|;)\s*base64\s*(?:;|$)/i.test(header)) return base64Payload(payload, mime)
+  // Legacy percent-encoded data URLs: at most three characters per byte.
+  if (payload.length > MAX_IMAGE_INPUT_BYTES * 3) return 'oversized'
   try {
-    return decodeBase64Payload(Buffer.from(decodeURIComponent(payload), 'utf8').toString('base64'), mime)
+    const data = decodeURIComponent(payload)
+    if (data === '') return undefined
+    const bytes = Buffer.byteLength(data)
+    if (bytes > MAX_IMAGE_INPUT_BYTES) return 'oversized'
+    return { data, encoding: 'utf8', mime, bytes }
   } catch {
     return undefined
   }
 }
 
-/** Pull all decodable image payloads out of one OpenAI/Anthropic/pi-ai content field. */
-function decodeImagesFromContent(content: unknown): DecodedImage[] {
-  if (!Array.isArray(content)) return []
-  const out: DecodedImage[] = []
+function* imageInputs(content: unknown): Generator<ImageInput> {
+  if (!Array.isArray(content)) return
   for (const block of content) {
     if (block === null || typeof block !== 'object') continue
     const record = block as Record<string, unknown>
-    const type = typeof record['type'] === 'string' ? record['type'] : ''
-    if (type === 'image_url') {
-      const raw = record['image_url']
-      const url = typeof raw === 'string'
-        ? raw
-        : (raw !== null && typeof raw === 'object' && typeof (raw as Record<string, unknown>)['url'] === 'string')
-          ? (raw as Record<string, unknown>)['url'] as string
-          : typeof record['url'] === 'string' ? record['url'] : ''
-      if (url.startsWith('data:')) {
-        const decoded = parseDataUrl(url)
-        if (decoded !== undefined) out.push(decoded)
-      }
-      continue
-    }
-    if (type === 'image') {
-      // Anthropic shape: { type: 'image', source: { type: 'base64', media_type, data } }
-      const source = record['source']
-      if (source !== null && typeof source === 'object') {
-        const src = source as Record<string, unknown>
-        if (typeof src['data'] === 'string') {
-          const mime = typeof src['media_type'] === 'string' ? src['media_type'] : undefined
-          const decoded = decodeBase64Payload(src['data'], mime)
-          if (decoded !== undefined) out.push(decoded)
+    if (record.type === 'image_url') {
+      const raw = record.image_url
+      const nested = raw !== null && typeof raw === 'object' ? (raw as Record<string, unknown>).url : undefined
+      const url = typeof raw === 'string' ? raw : typeof nested === 'string' ? nested : record.url
+      if (typeof url === 'string' && /^data:/i.test(url)) yield parseDataUrl(url)
+    } else if (record.type === 'image') {
+      // Anthropic source and pi-ai data blocks are also accepted directly.
+      if (record.source !== null && typeof record.source === 'object') {
+        const source = record.source as Record<string, unknown>
+        if (typeof source.data === 'string') {
+          yield base64Payload(source.data, typeof source.media_type === 'string' ? source.media_type : undefined)
         }
       }
-      // pi-ai shape: { type: 'image', data, mimeType }
-      if (typeof record['data'] === 'string') {
-        const mime = typeof record['mimeType'] === 'string'
-          ? record['mimeType']
-          : typeof record['mediaType'] === 'string' ? record['mediaType'] : undefined
-        const decoded = decodeBase64Payload(record['data'], mime)
-        if (decoded !== undefined) out.push(decoded)
+      if (typeof record.data === 'string') {
+        const mime = typeof record.mimeType === 'string' ? record.mimeType : record.mediaType
+        yield base64Payload(record.data, typeof mime === 'string' ? mime : undefined)
       }
     }
   }
-  return out
+}
+
+/** Check the entire transcript before deduplication, continuation or any file writes. */
+export function imageRequestBudgetError(messages: unknown, bodyBytes: number): string | undefined {
+  const { maxRequestImages, maxRequestImageBytes } = REQUEST_IMAGE_BUDGETS
+  let count = 0
+  let imageBytes = 0
+  let nonImageBytes = bodyBytes
+  if (Array.isArray(messages)) {
+    for (const message of messages) {
+      for (const image of imageInputs(message?.content)) {
+        if (image === undefined) continue
+        if (image === 'oversized') return `single image exceeds ${MAX_IMAGE_INPUT_BYTES} decoded bytes`
+        count += 1
+        if (count > maxRequestImages) return `request exceeds ${maxRequestImages} images`
+        imageBytes += base64Bytes(image.bytes)
+        if (imageBytes > maxRequestImageBytes) return `request images exceed ${maxRequestImageBytes} Base64 bytes`
+        // Only subtract actual Base64 characters, never synthesized padding,
+        // URL headers, JSON escapes, remote URLs or other block fields.
+        if (isImageBase64(image)) nonImageBytes -= image.data.length
+      }
+    }
+  }
+  if (nonImageBytes > MAX_NON_IMAGE_BODY_BYTES) {
+    return `request body excluding image data exceeds ${MAX_NON_IMAGE_BODY_BYTES} bytes`
+  }
+  return undefined
 }
 
 /** Fast predicate: does this message content carry an inline image block? (no disk I/O) */
@@ -155,13 +190,14 @@ export function hasImageBlocks(content: unknown): boolean {
 
 let lastCleanupAt = 0
 
-function sweepExpiredImages(dir: string, now: number): void {
+function sweepExpiredImages(dir: string, now: number, active: ReadonlySet<string>): void {
   if (now - lastCleanupAt < CLEANUP_INTERVAL_MS) return
   lastCleanupAt = now
   try {
     for (const name of readdirSync(dir)) {
       if (!STAGED_FILE_RE.test(name)) continue
       const full = join(dir, name)
+      if (active.has(full)) continue
       try {
         if (now - statSync(full).mtimeMs > IMAGE_FILE_TTL_MS) unlinkSync(full)
       } catch { /* single unreadable/busy file never blocks the rest */ }
@@ -177,27 +213,37 @@ function sweepExpiredImages(dir: string, now: number): void {
  * so one bad attachment never takes down a text turn that also carried images.
  */
 export function stageImageInputs(content: unknown, dir: string = imageUploadDir()): string[] {
-  const decoded = decodeImagesFromContent(content)
-  if (decoded.length === 0) return []
-  try {
-    mkdirSync(dir, { recursive: true })
-  } catch {
-    return []
-  }
   const paths: string[] = []
   const seen = new Set<string>()
-  for (const item of decoded) {
-    const hash = createHash('sha256').update(item.bytes).digest('hex').slice(0, 24)
-    const file = join(dir, `${hash}.${item.ext}`)
-    try {
-      if (!existsSync(file)) writeFileSync(file, item.bytes)
-      if (!seen.has(file)) {
-        seen.add(file)
-        paths.push(file)
+  const now = Date.now()
+  for (const image of imageInputs(content)) {
+    if (image === undefined || image === 'oversized') continue
+    if (paths.length === 0) {
+      try {
+        mkdirSync(dir, { recursive: true })
+      } catch {
+        return []
       }
+    }
+    const bytes = Buffer.from(image.data, image.encoding)
+    const mime = image.mime?.split(';', 1)[0]?.trim().toLowerCase() ?? ''
+    const ext = sniffExt(bytes) ?? MIME_TO_EXT[mime] ?? 'png'
+    const hash = createHash('sha256').update(bytes).digest('hex').slice(0, 24)
+    const file = join(dir, `${hash}.${ext}`)
+    if (seen.has(file)) continue
+    try {
+      const existing = statSync(file, { throwIfNoEntry: false })
+      if (!existing) {
+        writeFileSync(file, bytes)
+      } else if (now - existing.mtimeMs >= CLEANUP_INTERVAL_MS) {
+        // Renew the TTL on replay, at most once per hour per file.
+        try { utimesSync(file, existing.atime, new Date(now)) } catch { /* protected by seen during this sweep */ }
+      }
+      seen.add(file)
+      paths.push(file)
     } catch { /* skip unwritable file */ }
   }
-  sweepExpiredImages(dir, Date.now())
+  if (paths.length > 0) sweepExpiredImages(dir, now, seen)
   return paths
 }
 

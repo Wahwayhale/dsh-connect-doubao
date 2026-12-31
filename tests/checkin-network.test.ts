@@ -15,8 +15,12 @@ vi.mock('../src/doubao-account-http.ts', async (importOriginal) => {
 })
 
 import { CAMPAIGN_TIMEOUT_MS, doubaoSignin, doubaoCheckinView, invalidateCheckinCache } from '../src/doubao-checkin.ts'
+import { registerAutoCheckin, RETRY_INTERVAL_MS } from '../src/doubao-auto-checkin.ts'
+
+const dpapiTimeout = { ok: false, errorKind: 'dpapi_timeout', reason: 'Local decryption timed out' } as const
 
 afterEach(() => {
+  vi.useRealTimers()
   vi.unstubAllGlobals()
   invalidateCheckinCache()
 })
@@ -26,6 +30,49 @@ function jsonResponse(status: number, body: unknown): Response {
 }
 
 describe('doubaoSignin network resilience & error classification', () => {
+  it('retries auto sign-in the same day after a local DPAPI timeout', async () => {
+    loadCredsMock.mockReturnValueOnce(dpapiTimeout)
+    const request = vi.fn(async () => jsonResponse(200, { code: 0, data: { idempotent: false } }))
+    vi.stubGlobal('fetch', request)
+    let now = Date.parse('2026-12-11T02:00:00Z') // 10:00 Beijing time
+    const handle = registerAutoCheckin({ enabled: () => true, now: () => now, initialDelayMs: 0, stateFile: false })
+    try {
+      expect(await handle.tick()).toMatchObject({ attempts: 1, done: false, outcome: null, reason: 'dpapi_timeout' })
+      expect(request).not.toHaveBeenCalled()
+
+      now += RETRY_INTERVAL_MS
+      expect(await handle.tick()).toMatchObject({ attempts: 2, done: true, outcome: 'signed', reason: null })
+      expect(request).toHaveBeenCalledTimes(1)
+    } finally {
+      handle.dispose()
+    }
+  })
+
+  it('does not send or cache a detail request on DPAPI timeout and can read again after recovery', async () => {
+    loadCredsMock.mockReturnValueOnce(dpapiTimeout)
+    const request = vi.fn(async () => jsonResponse(200, { code: 0, data: { tasks: [
+      { task_kind: 'daily_signin', daily_checkin: { checked_in_today: false } },
+    ] } }))
+    vi.stubGlobal('fetch', request)
+    expect(await doubaoCheckinView()).toMatchObject({ ok: false, state: 'unknown', reason: 'dpapi_timeout', detail: null })
+    expect(request).not.toHaveBeenCalled()
+    expect(await doubaoCheckinView()).toMatchObject({ ok: true, state: 'unsigned' })
+    expect(request).toHaveBeenCalledTimes(1)
+  })
+
+  it.each([
+    { credentials: dpapiTimeout, reason: 'dpapi_timeout' },
+    { credentials: { ok: false }, reason: 'login_expired' },
+  ])('reports $reason for both sign-in and detail without sending a request', async ({ credentials, reason }) => {
+    const request = vi.fn()
+    vi.stubGlobal('fetch', request)
+    for (const read of [doubaoSignin, doubaoCheckinView]) {
+      loadCredsMock.mockReturnValueOnce(credentials)
+      expect(await read()).toMatchObject({ ok: false, reason, detail: null })
+    }
+    expect(request).not.toHaveBeenCalled()
+  })
+
   it('attaches a 15s timeout signal to campaign fetch requests', async () => {
     const fetchMock = vi.fn(async (_url: unknown, init?: RequestInit) => {
       expect(init?.signal).toBeInstanceOf(AbortSignal)
@@ -47,8 +94,11 @@ describe('doubaoSignin network resilience & error classification', () => {
     expect(r.detail).toBeNull()
   })
 
-  it('classifies business code 710012001 (session rejected) as login_expired for both signin and detail', async () => {
-    vi.stubGlobal('fetch', vi.fn(async () => jsonResponse(200, { code: 710012001, message: '登录状态无效' })))
+  it.each([
+    { status: 401, body: {} },
+    { status: 200, body: { code: 710012001, message: '登录状态无效' } },
+  ])('classifies rejected sessions (HTTP $status, $body) as login_expired for both signin and detail', async ({ status, body }) => {
+    vi.stubGlobal('fetch', vi.fn(async () => jsonResponse(status, body)))
     const r = await doubaoSignin()
     expect(r.ok).toBe(false)
     expect(r.reason).toBe('login_expired')
@@ -76,6 +126,50 @@ describe('doubaoSignin network resilience & error classification', () => {
     expect(u.ok).toBe(false)
     expect(u.reason).toBe('upstream_error')
     expect(u.detail).toBe('code 710099999')
+  })
+
+  it('prioritizes the explicit string code over conflicting upstream hints', async () => {
+    vi.stubGlobal('fetch', vi.fn(async () => jsonResponse(200, { code: ' 710010702 ', message: '请重新登录，活动验证' })))
+    expect(await doubaoSignin()).toMatchObject({ ok: false, reason: 'client_required', detail: 'code 710010702' })
+  })
+
+  it.each(['account', 'day'])('does not share an in-flight detail read or restore stale cache after a %s change', async change => {
+    vi.useFakeTimers({ now: Date.parse('2026-12-11T15:59:59Z') })
+    const detail = (signed: boolean) => jsonResponse(200, { code: 0, data: { tasks: [{
+      task_kind: 'daily_signin', daily_checkin: { checked_in_today: signed, last_checkin_date: '2026-12-10' },
+    }] } })
+    const pending = Promise.withResolvers<Response>()
+    const request = vi.fn().mockReturnValueOnce(pending.promise).mockResolvedValueOnce(detail(false))
+    vi.stubGlobal('fetch', request)
+    const old = doubaoCheckinView()
+    if (change === 'account') invalidateCheckinCache()
+    else vi.setSystemTime(Date.parse('2026-12-11T16:00:00Z'))
+    const current = doubaoCheckinView()
+    expect(request).toHaveBeenCalledTimes(2)
+    expect(await current).toMatchObject({ state: 'unsigned', date: change === 'day' ? '2026-12-12' : '2026-12-11' })
+    pending.resolve(detail(true))
+    await old
+    expect((await doubaoCheckinView()).state).toBe('unsigned')
+    expect(request).toHaveBeenCalledTimes(2)
+  })
+
+  it('supersedes a background detail read after official-client check-in and merges concurrent refreshes', async () => {
+    const old = Promise.withResolvers<Response>()
+    const fresh = Promise.withResolvers<Response>()
+    const request = vi.fn().mockReturnValueOnce(old.promise).mockReturnValueOnce(fresh.promise)
+    vi.stubGlobal('fetch', request)
+    const background = doubaoCheckinView()
+    const refresh = doubaoCheckinView({ force: true })
+    const duplicate = doubaoCheckinView({ force: true })
+    expect(request).toHaveBeenCalledTimes(2)
+    fresh.resolve(jsonResponse(200, { code: 0, data: { tasks: [{
+      task_kind: 'daily_signin', daily_checkin: { checked_in_today: true },
+    }] } }))
+    for (const view of await Promise.all([refresh, duplicate])) expect(view.state).toBe('signed')
+    old.resolve(jsonResponse(200, { code: 0, data: { tasks: [] } }))
+    await background
+    expect((await doubaoCheckinView()).state).toBe('signed')
+    expect(request).toHaveBeenCalledTimes(2)
   })
 
   it('forwards msToken and web_tab_id query params when credentials carry cookie pairs', async () => {

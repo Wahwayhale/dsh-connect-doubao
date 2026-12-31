@@ -20,6 +20,8 @@
 export type ComposerInsertResult = 'inserted' | 'copied' | 'failed'
 
 export interface InsertComposerOptions {
+  /** Stop trying other editors or clipboard fallbacks when the originating view is gone. */
+  signal?: AbortSignal
   /** DOM element inside the composer toolbar (e.g. `conversation.input.right` wrapper) to scope discovery first. */
   anchorEl?: HTMLElement | null | undefined
 }
@@ -30,7 +32,7 @@ const EDITABLE_SELECTOR = [
   '[role="textbox"]:not([aria-readonly="true"]):not([aria-disabled="true"])',
 ].join(', ')
 
-function isVisibleEditable(el: HTMLElement): boolean {
+function isVisibleEditable(el: HTMLElement, minWidth = 24): boolean {
   if (typeof el.closest === 'function') {
     if (el.closest('.dbq-rate-popover, .dbq-card, [aria-hidden="true"], [inert]') !== null) return false
   }
@@ -52,9 +54,22 @@ function isVisibleEditable(el: HTMLElement): boolean {
   if (typeof el.getBoundingClientRect === 'function') {
     const rect = el.getBoundingClientRect()
     // Reject 0px / 1px measurement, clipboard, or terminal helper textareas.
-    if (rect.width < 24 || rect.height < 12) return false
+    if (rect.width < minWidth || rect.height < 12) return false
   }
   return true
+}
+
+/** The slot itself can be display:contents or just the toolbar. Only measure a
+ * local layout box shared with the editor, never a global search result. */
+export function findComposerContainer(anchor: HTMLElement): HTMLElement | null {
+  let parent = anchor.parentElement
+  for (let depth = 0; parent && parent !== document.body && depth < 10; depth++, parent = parent.parentElement) {
+    if (!parent.clientWidth) continue
+    for (const editor of parent.querySelectorAll<HTMLElement>('textarea, [contenteditable]:not([contenteditable="false"]), [role="textbox"]')) {
+      if (isVisibleEditable(editor, 120)) return parent
+    }
+  }
+  return null
 }
 
 function queryEditablesInRoot(root: ParentNode): HTMLElement[] {
@@ -228,7 +243,7 @@ function waitEditorCommit(): Promise<void> {
   })
 }
 
-async function insertIntoRichEditable(editable: HTMLElement, text: string): Promise<boolean> {
+async function insertIntoRichEditable(editable: HTMLElement, text: string, signal?: AbortSignal): Promise<boolean> {
   const existing = editable.textContent ?? ''
   const chunk = existing.trim() === '' ? text : `\n${text}`
   const probe = text.slice(0, Math.min(text.length, 24))
@@ -290,6 +305,7 @@ async function insertIntoRichEditable(editable: HTMLElement, text: string): Prom
     }
   }
 
+  if (signal?.aborted) return false
   // Strategy 3: Synthetic `ClipboardEvent('paste')` with DataTransfer — handled cleanly by Lexical, Slate, ProseMirror, TipTap.
   // `dispatchEvent()` returns `false` when the editor called `preventDefault()` to consume the paste asynchronously.
   if (typeof ClipboardEvent === 'function' && typeof DataTransfer === 'function') {
@@ -313,6 +329,7 @@ async function insertIntoRichEditable(editable: HTMLElement, text: string): Prom
     }
   }
 
+  if (signal?.aborted) return false
   // Strategy 4: `InputEvent('beforeinput')` for modern editors.
   if (typeof InputEvent === 'function') {
     try {
@@ -334,6 +351,7 @@ async function insertIntoRichEditable(editable: HTMLElement, text: string): Prom
     }
   }
 
+  if (signal?.aborted) return false
   // Strategy 5: Plain DOM fallback ONLY if no editor handled Strategies 2-4.
   editable.textContent = existing.trim() === '' ? text : `${existing.replace(/\s+$/, '')}\n${text}`
   const inputEvent = typeof InputEvent === 'function'
@@ -349,7 +367,7 @@ async function insertIntoRichEditable(editable: HTMLElement, text: string): Prom
   return hasInserted()
 }
 
-async function copyTextToClipboard(text: string): Promise<boolean> {
+async function copyTextToClipboard(text: string, signal?: AbortSignal): Promise<boolean> {
   // Attempt 1: Async Clipboard API
   try {
     if (typeof navigator !== 'undefined' && navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
@@ -360,6 +378,7 @@ async function copyTextToClipboard(text: string): Promise<boolean> {
     /* Fall back to execCommand('copy') for non-secure HTTP loopback or Electron webviews. */
   }
 
+  if (signal?.aborted) return false
   // Attempt 2: Hidden temporary textarea + `document.execCommand('copy')`
   if (typeof document !== 'undefined' && document.body && typeof document.createElement === 'function' && typeof document.execCommand === 'function') {
     let helper: HTMLTextAreaElement | null = null
@@ -401,15 +420,16 @@ export async function insertPromptIntoComposer(
   try {
     const candidates = findComposerCandidates(options.anchorEl)
     for (const candidate of candidates) {
+      if (options.signal?.aborted) return 'failed'
       const ok = isTextareaElement(candidate)
         ? insertIntoTextarea(candidate, text)
-        : await insertIntoRichEditable(candidate, text)
+        : await insertIntoRichEditable(candidate, text, options.signal)
       if (ok) return 'inserted'
     }
   } catch {
     /* Fall through to clipboard fallback. */
   }
 
-  if (await copyTextToClipboard(text)) return 'copied'
+  if (!options.signal?.aborted && await copyTextToClipboard(text, options.signal)) return 'copied'
   return 'failed'
 }

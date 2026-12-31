@@ -35,7 +35,8 @@ vi.mock('react-dom', () => ({
   createPortal: (children: unknown) => children,
 }))
 
-import { DOUBAO_CATALOG_PATH, DOUBAO_POINTS_USAGE_PATH, DOUBAO_QUOTA_PATH, type DoubaoCatalogView, type DoubaoQuotaView } from '../src/client/contract.ts'
+import { getCheckinSnapshot, resetCheckin } from '../src/client/DoubaoCheckinStore.ts'
+import { DOUBAO_CATALOG_PATH, DOUBAO_CHECKIN_PATH, DOUBAO_POINTS_USAGE_PATH, DOUBAO_QUOTA_PATH, type DoubaoCatalogView, type DoubaoQuotaView } from '../src/client/contract.ts'
 import {
   findCatalogModelEntry,
   isDoubaoProviderId,
@@ -45,6 +46,7 @@ import {
   resetCatalogStoreForTests,
   resolveClientText,
   setDoubaoCatalogSnapshot,
+  useDoubaoCatalog,
 } from '../src/client/DoubaoCatalogStore.ts'
 import {
   DoubaoModelOptionLabel,
@@ -166,6 +168,7 @@ beforeEach(() => {
 })
 
 afterEach(() => {
+  resetCheckin()
   vi.unstubAllGlobals()
   resetCatalogStoreForTests()
   setDoubaoPointsSnapshotForTests(undefined)
@@ -186,6 +189,20 @@ describe('DoubaoCatalogStore helpers', () => {
     expect(resolveClientText('Free')).toBe('Free')
     expect(resolveClientText({ en: 'Fast', zh: '极速' })).toMatch(/Fast|极速/)
     expect(resolveClientText({ en: 'Fast', zh: '极速' }, () => '极速')).toBe('极速')
+  })
+
+  it('keeps a newer settings catalog when a late or unsuccessful composer read resolves', async () => {
+    let finish!: (response: Response) => void
+    const pending = new Promise<Response>(resolve => { finish = resolve })
+    vi.stubGlobal('fetch', vi.fn().mockReturnValueOnce(pending)
+      .mockResolvedValueOnce(Response.json({ ok: false, models: [] })))
+    const read = refreshDoubaoCatalog(true)
+    setDoubaoCatalogSnapshot(SAMPLE_CATALOG)
+    finish(Response.json({ ok: true, models: [] }))
+    await read
+    expect(useDoubaoCatalog()).toBe(SAMPLE_CATALOG)
+    await refreshDoubaoCatalog(true)
+    expect(useDoubaoCatalog()).toBe(SAMPLE_CATALOG)
   })
 
   it('fetches catalog snapshot from DOUBAO_CATALOG_PATH and deduplicates inflight requests', async () => {
@@ -401,8 +418,9 @@ describe('DoubaoComposerPointsControl (conversation.input.right — replaces mul
     expect(joined).toContain('剩 490 / 6,500')
     expect(joined).toContain('已用 6,010 / 6,500')
 
-    const fetchMock = vi.fn(async (url: string) => {
-      if (String(url).includes('points-usage')) {
+    const fetchMock = vi.fn(async (url: string, _init?: RequestInit) => {
+      if (url === `${DOUBAO_CHECKIN_PATH}?force=1`) return Response.json({ ok: true, state: 'signed' })
+      if (url === DOUBAO_POINTS_USAGE_PATH) {
         return new Response(JSON.stringify({
           ok: true, updatedAt: 1, totalCalls: 0, measuredCount: 0, totalMeasuredPoints: 0, byModel: [], entries: [],
         }), { status: 200 })
@@ -413,12 +431,139 @@ describe('DoubaoComposerPointsControl (conversation.input.right — replaces mul
     const refreshBtn = opened.elements.find((el) => el.type === 'button' && el.props.children === '刷新')
     expect(refreshBtn).toBeDefined()
     ;(refreshBtn!.props.onClick as () => void)()
-    await new Promise((r) => setTimeout(r, 10))
-    expect(fetchMock).toHaveBeenCalledTimes(2) // refreshes quota + consumption ledger
-    const quotaCall = fetchMock.mock.calls.find(([u]) => String(u) === DOUBAO_QUOTA_PATH) as [string, RequestInit] | undefined
-    expect(quotaCall).toBeDefined()
-    expect(quotaCall![1].method).toBe('POST')
-    expect((quotaCall![1].headers as Record<string, string>)['x-dsh-doubao-write']).toBe('1')
+    // A user may have checked in through the client. Refresh status without posting a sign-in.
+    await vi.waitFor(() => expect(getCheckinSnapshot()?.state).toBe('signed'))
+    expect(fetchMock).toHaveBeenCalledTimes(3)
+    expect(fetchMock).toHaveBeenCalledWith(`${DOUBAO_CHECKIN_PATH}?force=1`, expect.objectContaining({ method: 'GET' }))
+    expect(fetchMock).toHaveBeenCalledWith(DOUBAO_POINTS_USAGE_PATH, expect.objectContaining({ method: 'GET' }))
+    expect(fetchMock).toHaveBeenCalledWith(DOUBAO_QUOTA_PATH, expect.objectContaining({
+      method: 'POST', headers: expect.objectContaining({ 'x-dsh-doubao-write': '1' }),
+    }))
+  })
+
+  it('distinguishes unknown, partial and zero costs across today, all calls and model chips', () => {
+    setDoubaoPointsSnapshotForTests(SAMPLE_QUOTA)
+    const today = new Date(2026, 11, 31, 12).getTime()
+    const image = { id: 'i', at: today, model: 'image-gen', modelName: 'Seedream', points: null,
+      inputTokens: 20, outputTokens: 1, durationMs: 500 }
+    const one = {
+      ok: true as const, updatedAt: today, totalCalls: 1, measuredCount: 0, totalMeasuredPoints: 0,
+      todayCalls: 1, todayMeasuredPoints: 0, entries: [image],
+      byModel: [{ model: 'image-gen', modelName: 'Seedream', calls: 1, points: 0 }],
+    }
+    setPointsUsageForTests(one)
+    const render = (t = tZh) => {
+      stateCursor = 0
+      return inspectTree(DoubaoComposerPointsControl({
+        sessionId: 's-cost', useProjection: () => ({ next: { provider: 'doubao', model: 'image-gen' } }), t,
+      }))
+    }
+    const trigger = render().elements.find(el => String(el.props.className).includes('dbq-points-trigger'))!
+    ;(trigger.props.onClick as () => void)()
+    expect(render().texts).toEqual(expect.arrayContaining(['今日 1 次 · 消耗未测', '1 次 · 消耗未测', 'Seedream：消耗未测', '--']))
+    expect(render(tEn).texts).toContain('Seedream: Not measured')
+    expect(render().texts.join(' ')).not.toMatch(/共耗 0|已测 0|-0 积分/)
+
+    const yesterday = new Date(2026, 11, 30, 12).getTime()
+    setPointsUsageForTests({
+      ...one, totalCalls: 4, measuredCount: 2, totalMeasuredPoints: 6, todayCalls: 2,
+      entries: [image, { ...image, id: 'zero', model: 'flash', modelName: 'Flash', points: 0 },
+        { ...image, id: 'old', at: yesterday, points: 6 },
+        { ...image, id: 'other', at: yesterday, model: 'pro', modelName: 'Pro' }],
+      byModel: [
+        { model: 'image-gen', modelName: 'Seedream', calls: 2, points: 6 },
+        { model: 'flash', modelName: 'Flash', calls: 1, points: 0 },
+        { model: 'pro', modelName: 'Pro', calls: 1, points: 0 },
+      ],
+    })
+    expect(render().texts).toEqual(expect.arrayContaining([
+      '4 次 · 已测 6 积分 · 2 次未测', '今日 2 次 · 已测 0 积分 · 1 次未测',
+      'Seedream ×2：已测 6 积分 · 1 次未测', 'Flash：0 积分', 'Pro：消耗未测',
+    ]))
+    expect(render(tEn).texts).toEqual(expect.arrayContaining([
+      'Calls: 4 · 6 pts measured · 2 unknown', 'Seedream ×2: 6 pts measured · 1 unknown', 'Flash: 0 pts',
+    ]))
+    setPointsUsageForTests({ ...one, measuredCount: 1, entries: [{ ...image, points: 0 }] })
+    expect(render().texts).toEqual(expect.arrayContaining(['1 次 · 共耗 0 积分', 'Seedream：0 积分']))
+  })
+
+  it('uses the server measured count when only the client has crossed midnight', () => {
+    setDoubaoPointsSnapshotForTests(SAMPLE_QUOTA)
+    const midnight = new Date(2026, 11, 31).getTime()
+    const image = { id: 'image', at: midnight - 1, model: 'image-gen', modelName: 'Seedream', points: null,
+      inputTokens: 20, outputTokens: 1, durationMs: 500 }
+    const older = { ...image, id: 'older', at: new Date(2026, 11, 30, 12).getTime() }
+    const snapshot = {
+      ok: true, updatedAt: midnight + 1, totalCalls: 2, measuredCount: 0, totalMeasuredPoints: 0,
+      todayCalls: 1, todayMeasuredCount: 0, todayMeasuredPoints: 0, entries: [image, older],
+      byModel: [{ model: image.model, modelName: image.modelName, calls: 2, points: 0 }],
+    }
+    setPointsUsageForTests(snapshot)
+    const render = () => {
+      stateCursor = 0
+      return inspectTree(DoubaoComposerPointsControl({
+        sessionId: 's-midnight', useProjection: () => ({ next: { provider: 'doubao', model: image.model } }), t: tZh,
+      }))
+    }
+    const trigger = render().elements.find(el => String(el.props.className).includes('dbq-points-trigger'))!
+    ;(trigger.props.onClick as () => void)()
+    expect(render().texts).toContain('今日 1 次 · 消耗未测')
+
+    const zero = { ...image, id: 'zero', at: midnight, model: 'flash', modelName: 'Flash', points: 0 }
+    setPointsUsageForTests({
+      ...snapshot, totalCalls: 3, measuredCount: 1, todayCalls: 2, todayMeasuredCount: 1,
+      entries: [zero, ...snapshot.entries],
+      byModel: [...snapshot.byModel, { model: 'flash', modelName: 'Flash', calls: 1, points: 0 }],
+    })
+    expect(render().texts).toEqual(expect.arrayContaining([
+      '今日 2 次 · 已测 0 积分 · 1 次未测', '3 次 · 已测 0 积分 · 2 次未测',
+      'Seedream ×2：消耗未测', 'Flash：0 积分',
+    ]))
+  })
+
+  it('never invents an empty ledger on a failed read or clear, or restores stale data after a clear', async () => {
+    setDoubaoPointsSnapshotForTests(SAMPLE_QUOTA)
+    const render = () => {
+      stateCursor = 0
+      return inspectTree(DoubaoComposerPointsControl({
+        sessionId: 's-clear', useProjection: () => ({ next: { provider: 'doubao', model: 'm' } }), t: tZh,
+      }))
+    }
+    const trigger = render().elements.find(el => String(el.props.className).includes('dbq-points-trigger'))!
+    ;(trigger.props.onClick as () => void)()
+    const get = Promise.withResolvers<Response>()
+    const empty = { ok: true as const, updatedAt: 1, totalCalls: 0, measuredCount: 0, totalMeasuredPoints: 0, entries: [], byModel: [] }
+    const full = { ...empty, totalCalls: 1, measuredCount: 1, totalMeasuredPoints: 6,
+      entries: [{ id: 'x', model: 'm', modelName: 'M', at: 1, points: 6, durationMs: 1, inputTokens: 1, outputTokens: 1 }] }
+    vi.stubGlobal('fetch', vi.fn().mockResolvedValueOnce(new Response(null, { status: 503 }))
+      .mockResolvedValueOnce(new Response(null, { status: 500 })).mockReturnValueOnce(get.promise)
+      .mockResolvedValueOnce(Response.json(empty))
+      .mockResolvedValueOnce(Response.json({ ...full, updatedAt: 2 }))
+      .mockRejectedValueOnce(new Error('lost POST reply'))
+      .mockResolvedValueOnce(Response.json({ ...empty, updatedAt: 3 }))
+      .mockResolvedValueOnce(Response.json({ ...full, updatedAt: 4 })))
+    await refreshPointsUsage()
+    expect(render().texts).not.toContain('0 次 · 共耗 0 积分')
+    setPointsUsageForTests(full)
+    const clear = render().elements.find(el => el.props.className === 'dbq-points-usage-clear')!
+    ;(clear.props.onClick as () => void)()
+    await vi.waitFor(() => expect(render().texts).toContain('未能确认清空结果，请刷新后重试。'))
+    expect(render().texts).toContain('1 次 · 共耗 6 积分')
+    const pending = refreshPointsUsage()
+    expect(await clearPointsUsage()).toBe(true)
+    get.resolve(Response.json(full))
+    await pending
+    expect(render().texts).toContain('0 次 · 共耗 0 积分')
+    await refreshPointsUsage()
+    expect(render().texts).toContain('1 次 · 共耗 6 积分')
+    expect(render().texts).not.toContain('未能确认清空结果，请刷新后重试。')
+    ;(clear.props.onClick as () => void)()
+    expect(await clearPointsUsage()).toBe(false)
+    expect(render().texts).toContain('未能确认清空结果，请刷新后重试。')
+    await refreshPointsUsage() // Empty confirmation and new usage arrive between renders.
+    await refreshPointsUsage()
+    expect(render().texts).toContain('1 次 · 共耗 6 积分')
+    expect(render().texts).not.toContain('未能确认清空结果，请刷新后重试。')
   })
 
   it('renders collapsible and scrollable per-model consumption section with summary chips and clear action', async () => {
@@ -457,7 +602,7 @@ describe('DoubaoComposerPointsControl (conversation.input.right — replaces mul
     ;(trigger!.props.onClick as () => void)()
     const opened = renderControl()
     const joined = opened.texts.join(' ')
-    expect(joined).toContain('对话模型调用消耗')
+    expect(joined).toContain('积分消耗明细')
     expect(joined).toContain('3 次 · 共耗 14 积分')
     expect(joined).toContain('DeepSeek V4.1 Flash ×2：11 积分')
     expect(joined).toContain('豆包 2.2 Turbo：3 积分')
@@ -496,6 +641,7 @@ describe('DoubaoComposerPointsControl (conversation.input.right — replaces mul
     expect(String(url)).toContain('points-usage')
     expect(init.method).toBe('POST')
     expect(init.body).toBe(JSON.stringify({ action: 'reset' }))
+    expect(renderControl().texts).toContain('0 次 · 共耗 0 积分')
 
     expect(DOUBAO_POINTS_USAGE_PATH).toContain('points-usage')
     // Direct store helpers work too.

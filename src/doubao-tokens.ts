@@ -93,9 +93,9 @@ const TOOLS_OVERHEAD_TOKENS = 4
 
 function isCjkOrFullwidth(code: number): boolean {
   return (
+    (code >= 0x4E00 && code <= 0x9FFF) ||
     (code >= 0x2E80 && code <= 0x30FF) ||
     (code >= 0x3400 && code <= 0x4DBF) ||
-    (code >= 0x4E00 && code <= 0x9FFF) ||
     (code >= 0xAC00 && code <= 0xD7AF) ||
     (code >= 0xF900 && code <= 0xFAFF) ||
     (code >= 0xFF00 && code <= 0xFFEF)
@@ -111,6 +111,13 @@ function isAsciiWordChar(code: number): boolean {
   )
 }
 
+// Avoid reclassifying ASCII in long prompts and tool JSON. Keep double precision
+// and add in input order: grouping weights can change the final Math.ceil.
+const ASCII_WEIGHTS = Float64Array.from({ length: 0x80 }, (_, code) => {
+  if (code <= 0x20) return 0.25
+  return isAsciiWordChar(code) ? 0.27 : 0.35
+})
+
 /**
  * Single-pass O(n) token count estimator tuned for mixed Chinese/English/code.
  *
@@ -122,6 +129,10 @@ export function estimateTextTokens(text: string): number {
   let score = 0
   for (let i = 0; i < text.length; i += 1) {
     const code = text.charCodeAt(i)
+    if (code < ASCII_WEIGHTS.length) {
+      score += ASCII_WEIGHTS[code]!
+      continue
+    }
     // Astral / emoji surrogate pairs (~2 tokens per glyph).
     if (code >= 0xD800 && code <= 0xDBFF && i + 1 < text.length) {
       const next = text.charCodeAt(i + 1)
@@ -131,19 +142,7 @@ export function estimateTextTokens(text: string): number {
         continue
       }
     }
-    if (code <= 0x20) {
-      score += 0.25
-    } else if (isAsciiWordChar(code)) {
-      score += 0.27
-    } else if (isCjkOrFullwidth(code)) {
-      score += 1
-    } else if (code < 0x80) {
-      // Code/JSON punctuation (`{}":,\/`) averages ~0.32–0.38 tok/char in modern
-      // BPE tokenizers (still strictly >= the 0.25 floor).
-      score += 0.35
-    } else {
-      score += 0.75
-    }
+    score += isCjkOrFullwidth(code) ? 1 : 0.75
   }
   return Math.max(1, Math.ceil(score))
 }

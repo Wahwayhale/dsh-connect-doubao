@@ -1,7 +1,7 @@
 import { EventEmitter } from 'node:events'
 import { PassThrough, Writable } from 'node:stream'
 import type { ChildProcess } from 'node:child_process'
-import { mkdtempSync, readFileSync, readdirSync, rmSync } from 'node:fs'
+import { existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, utimesSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
@@ -99,6 +99,27 @@ describe('image input staging & prompt bridge', () => {
     expect(prompt).toContain(paths1[0]!)
     expect(prompt).toContain('Read')
     expect(prompt).not.toContain(PNG_B64)
+  })
+
+  it('keeps a reused expired reference through cleanup without touching it on every replay', () => {
+    const dir = makeTempDir()
+    const image = { type: 'image_url', image_url: { url: PNG_DATA_URL } }
+    const [reused, unused] = stageImageInputs([image, { type: 'image', data: '/9j/', mimeType: 'image/jpeg' }], dir)
+    const expired = new Date(Date.now() - 8 * 24 * 60 * 60 * 1000)
+    for (const file of [reused!, unused!]) utimesSync(file, expired, expired)
+
+    // Advance past the hourly sweep throttle, including any earlier test's sweep.
+    const now = Date.now() + 2 * 60 * 60 * 1000
+    const clock = vi.spyOn(Date, 'now').mockReturnValue(now)
+    expect(collectImageReferences([image], dir)).toEqual([reused])
+    expect(readFileSync(reused!)).toEqual(PNG_BYTES)
+    expect(existsSync(unused!)).toBe(false)
+    const renewed = statSync(reused!).mtimeMs
+    expect(renewed).toBeGreaterThan(expired.getTime())
+
+    clock.mockReturnValue(now + 60_000)
+    expect(collectImageReferences([image], dir)).toEqual([reused])
+    expect(statSync(reused!).mtimeMs).toBe(renewed)
   })
 
   it('supports pi-ai {type:"image",data,mimeType} and Anthropic source shapes, and keeps image-only prompts non-empty', () => {

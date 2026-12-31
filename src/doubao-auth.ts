@@ -31,9 +31,10 @@
  * @module dsh-connect-doubao/auth
  */
 import { readFileSync, writeFileSync, mkdirSync, existsSync, unlinkSync, rmSync, mkdtempSync } from 'node:fs'
-import { tmpdir, homedir } from 'node:os'
+import { tmpdir } from 'node:os'
 import { join, dirname } from 'node:path'
 import { spawnSync } from 'node:child_process'
+import { dshHomePath } from './dsh-home.ts'
 
 export interface DoubaoCredentials {
   /** Cookie pairs ready for a `Cookie:` header. */
@@ -44,6 +45,8 @@ export interface DoubaoCredentials {
   ok: boolean
   /** Human-readable reason when `ok` is false. Never contains a secret. */
   reason?: string
+  /** Transient local failure, not a rejected session. */
+  errorKind?: 'dpapi_timeout'
 }
 
 /**
@@ -143,6 +146,18 @@ function dpapiChildEnv(): NodeJS.ProcessEnv {
   return env
 }
 
+/** One budget for a credential operation, including the optional native retry. */
+export const DPAPI_TIMEOUT_MS = 15_000
+
+// Resolve Add-Type and New-Object only in Windows PowerShell's own modules.
+// Set this inside the child: at startup PowerShell can prepend other module
+// roots, and scanning a large third-party catalog eats the DPAPI deadline.
+const DPAPI_POWERSHELL_INIT = [
+  "$ErrorActionPreference = 'Stop'",
+  "$ProgressPreference = 'SilentlyContinue'",
+  '$env:PSModulePath = "$PSHOME\\Modules"',
+]
+
 const DPAPI_OK_PREFIX = 'DSH_DPAPI_OK:'
 const BASE64_OUTPUT = /^[A-Za-z0-9+/]+={0,2}$/
 
@@ -152,25 +167,39 @@ class DpapiBlobRejectedError extends Error {
   }
 }
 
-function parseDpapiStdout(result: { status: number | null; stdout: string | null; stderr: string | null; error?: Error }): Buffer {
-  if (result.error !== undefined) {
-    throw new Error(`Windows DPAPI helper failed to start: ${result.error.message}`)
+export class DpapiTimeoutError extends Error {
+  readonly code = 'ETIMEDOUT'
+  constructor() {
+    super(`Windows DPAPI helper timed out (${DPAPI_TIMEOUT_MS}ms)`)
+    this.name = 'DpapiTimeoutError'
   }
-  const stdout = result.stdout ?? ''
-  if (stdout.trim() === '') {
-    const stderr = result.stderr ?? ''
-    throw new Error(
-      `Windows DPAPI helper produced no output (status=${result.status}, ` +
-      `stdout=${JSON.stringify(stdout.slice(0, 120))}, ` +
-      `stderr=${JSON.stringify(stderr.slice(-400))})`,
-    )
+}
+
+function runDpapiHelper(args: string[], blob: Buffer, deadline: number): Buffer {
+  const timeout = Math.ceil(deadline - performance.now())
+  // A timeout of zero would mean "wait forever" to spawnSync.
+  if (timeout <= 0) throw new DpapiTimeoutError()
+  const result = spawnSync(powershellPath(), ['-NoProfile', '-NonInteractive', ...args], {
+    encoding: 'utf8',
+    maxBuffer: 1 << 24,
+    windowsHide: true,
+    timeout,
+    input: blob.toString('base64'),
+    env: dpapiChildEnv(),
+  })
+  if (result.error) {
+    const code = (result.error as NodeJS.ErrnoException).code
+    if (code === 'ETIMEDOUT') throw new DpapiTimeoutError()
+    throw new Error(`Windows DPAPI helper failed to start (${code ?? 'unknown'})`)
   }
-  for (const line of stdout.split(/\r?\n/).reverse()) {
+  // Never trust partial stdout or expose raw helper diagnostics to the card.
+  if (result.signal) throw new Error(`Windows DPAPI helper terminated by signal ${result.signal}`)
+  const lines = (result.stdout ?? '').split(/\r?\n/).reverse()
+  if (lines.some(line => line.trim() === 'DPAPI_CALL_FAILED')) throw new DpapiBlobRejectedError()
+  if (result.status !== 0) throw new Error(`Windows DPAPI helper exited with status ${result.status}`)
+  for (const line of lines) {
     const candidate = line.trim()
     if (!candidate || candidate.startsWith('#') || candidate.startsWith('<')) continue
-    if (candidate === 'DPAPI_CALL_FAILED') {
-      throw new DpapiBlobRejectedError()
-    }
     const payload = candidate.startsWith(DPAPI_OK_PREFIX)
       ? candidate.slice(DPAPI_OK_PREFIX.length)
       : candidate
@@ -178,10 +207,7 @@ function parseDpapiStdout(result: { status: number | null; stdout: string | null
     const decoded = Buffer.from(payload, 'base64')
     if (decoded.length > 0) return decoded
   }
-  const stderr = result.stderr ?? ''
-  throw new Error(
-    `DPAPI helper returned no usable output (status=${result.status}, stderr=${JSON.stringify(stderr.slice(-300))})`,
-  )
+  throw new Error('Windows DPAPI helper returned no usable output')
 }
 
 /**
@@ -189,12 +215,11 @@ function parseDpapiStdout(result: { status: number | null; stdout: string | null
  * via `-EncodedCommand`: avoids `csc.exe` runtime compilation and temp `.ps1`
  * files, which antivirus / ConstrainedLanguage / AllSigned GPOs often block.
  */
-function dpapiCallProtectedData(mode: 'protect' | 'unprotect', blob: Buffer): Buffer {
+function dpapiCallProtectedData(mode: 'protect' | 'unprotect', blob: Buffer, deadline: number): Buffer {
   const op = mode === 'protect' ? 'Protect' : 'Unprotect'
   const ps = [
-    "$ErrorActionPreference = 'Stop'",
-    "$ProgressPreference = 'SilentlyContinue'",
-    'Add-Type -AssemblyName System.Security',
+    ...DPAPI_POWERSHELL_INIT,
+    'Microsoft.PowerShell.Utility\\Add-Type -AssemblyName System.Security',
     '$in = [Console]::In.ReadToEnd()',
     '$bytes = [System.Convert]::FromBase64String($in.Trim())',
     '$scope = [System.Security.Cryptography.DataProtectionScope]::CurrentUser',
@@ -207,33 +232,21 @@ function dpapiCallProtectedData(mode: 'protect' | 'unprotect', blob: Buffer): Bu
     `[Console]::Out.Write('${DPAPI_OK_PREFIX}' + [System.Convert]::ToBase64String($out))`,
   ].join('\r\n')
   const encoded = Buffer.from(ps, 'utf16le').toString('base64')
-  const result = spawnSync(
-    powershellPath(),
-    ['-NoProfile', '-NonInteractive', '-EncodedCommand', encoded],
-    {
-      encoding: 'utf8',
-      maxBuffer: 1 << 24,
-      windowsHide: true,
-      input: blob.toString('base64'),
-      env: dpapiChildEnv(),
-    },
-  )
-  return parseDpapiStdout(result)
+  return runDpapiHelper(['-EncodedCommand', encoded], blob, deadline)
 }
 
 /**
  * Fallback DPAPI path calling `crypt32.dll` directly via P/Invoke in a temp script.
  * Used only if `System.Security.Cryptography.ProtectedData` could not be loaded.
  */
-function dpapiCallNative(mode: 'protect' | 'unprotect', blob: Buffer): Buffer {
+function dpapiCallNative(mode: 'protect' | 'unprotect', blob: Buffer, deadline: number): Buffer {
   // The script is written to a temp .ps1 and run with `-File`, not passed via
   // -Command/-EncodedCommand: the C# P/Invoke source needs real newlines, and
   // any inline form flattens the here-string header into a parse error.
   const script = [
     // A param block must be the first statement in the file.
     'param([string]$Mode = "unprotect")',
-    "$ErrorActionPreference = 'Stop'",
-    '$ProgressPreference = "SilentlyContinue"',
+    ...DPAPI_POWERSHELL_INIT,
     // The C# source is built with -TypeDefinition rather than -MemberDefinition.
     //
     // Two constraints drive that choice, both learned the hard way:
@@ -246,7 +259,7 @@ function dpapiCallNative(mode: 'protect' | 'unprotect', blob: Buffer): Buffer {
     //    The struct below is the only correct shape.
     // PowerShell single-quoted string, C# double quotes — one level only.
     '$cs = \'using System; using System.Runtime.InteropServices; [StructLayout(LayoutKind.Sequential)] public struct DshDataBlob { public int cbData; public IntPtr pbData; } public static class DshCrypt { [DllImport("crypt32.dll", SetLastError = true)] public static extern bool CryptUnprotectData(ref DshDataBlob pDataIn, IntPtr szDataDescr, IntPtr pOptionalEntropy, IntPtr pvReserved, IntPtr pPromptStruct, int dwFlags, ref DshDataBlob pDataOut); [DllImport("crypt32.dll", SetLastError = true)] public static extern bool CryptProtectData(ref DshDataBlob pDataIn, IntPtr szDataDescr, IntPtr pOptionalEntropy, IntPtr pvReserved, IntPtr pPromptStruct, int dwFlags, ref DshDataBlob pDataOut); }\'',
-    'Add-Type -TypeDefinition $cs',
+    'Microsoft.PowerShell.Utility\\Add-Type -TypeDefinition $cs',
     // The payload arrives on STDIN, never in the environment: `env` of a child
     // process is visible to every other process of the same user (Task Manager,
     // WMI, a crashed-process dump), and this payload is a plaintext session —
@@ -280,24 +293,13 @@ function dpapiCallNative(mode: 'protect' | 'unprotect', blob: Buffer): Buffer {
     // UTF8 without a BOM: a BOM in a -File script makes PowerShell choke on the
     // very first line, which surfaces as a bare non-zero exit with no stderr.
     writeFileSync(scriptPath, script, 'utf8')
-    // spawnSync rather than execFileSync: PowerShell writes a CLIXML preamble to
-    // stderr even on success, and execFileSync discards stdout when that happens.
-    const result = spawnSync(
-      powershellPath(),
-      ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', scriptPath, mode],
-      {
-        encoding: 'utf8',
-        maxBuffer: 1 << 24,
-        windowsHide: true,
-        // The payload rides on stdin (see the script above); the environment is
-        // narrowed to what PowerShell needs to start.
-        input: blob.toString('base64'),
-        env: dpapiChildEnv(),
-      },
-    )
-    return parseDpapiStdout(result)
+    return runDpapiHelper(['-ExecutionPolicy', 'Bypass', '-File', scriptPath, mode], blob, deadline)
   } finally {
-    rmSync(scratch, { recursive: true, force: true })
+    try {
+      rmSync(scratch, { recursive: true, force: true })
+    } catch {
+      /* best-effort cleanup: never mask a DPAPI / timeout error */
+    }
   }
 }
 
@@ -309,11 +311,13 @@ function dpapiCallNative(mode: 'protect' | 'unprotect', blob: Buffer): Buffer {
  * over stdin and stdout and never touches disk.
  */
 function dpapiCall(mode: 'protect' | 'unprotect', blob: Buffer): Buffer {
+  const deadline = performance.now() + DPAPI_TIMEOUT_MS
   try {
-    return dpapiCallProtectedData(mode, blob)
+    return dpapiCallProtectedData(mode, blob, deadline)
   } catch (error: unknown) {
-    if (error instanceof DpapiBlobRejectedError) throw error
-    return dpapiCallNative(mode, blob)
+    // Only a helper failure can benefit from the fallback, not a bad blob or timeout.
+    if (error instanceof DpapiBlobRejectedError || error instanceof DpapiTimeoutError) throw error
+    return dpapiCallNative(mode, blob, deadline)
   }
 }
 
@@ -334,7 +338,7 @@ function dpapiCall(mode: 'protect' | 'unprotect', blob: Buffer): Buffer {
 const BROWSER_CACHE_FILENAME = 'doubao-credentials-browser.dpapi'
 
 function browserCachePath(): string {
-  return join(homedir(), '.dsh', BROWSER_CACHE_FILENAME)
+  return dshHomePath(BROWSER_CACHE_FILENAME)
 }
 
 /** Seal browser-harvested cookies to disk. Throws on a DPAPI failure. */
@@ -354,7 +358,7 @@ export function saveBrowserCredentials(pairs: Map<string, string>): void {
 /** Read the sealed browser session along with a failure diagnosis when unusable. */
 function readBrowserCredentials():
   | { ok: true; credentials: DoubaoCredentials }
-  | { ok: false; kind: 'missing' | 'dpapi' | 'incomplete'; reason: string } {
+  | { ok: false; kind: 'missing' | 'dpapi' | 'dpapi_timeout' | 'incomplete'; reason: string } {
   let sealed: Buffer
   try {
     sealed = readFileSync(browserCachePath())
@@ -379,6 +383,9 @@ function readBrowserCredentials():
     const json = dpapiCall('unprotect', sealed).toString('utf8')
     parsed = JSON.parse(json) as { header?: unknown; pairs?: unknown }
   } catch (error: unknown) {
+    if (error instanceof DpapiTimeoutError) {
+      return { ok: false, kind: 'dpapi_timeout', reason: '本机读取登录凭据超时（Windows DPAPI），请稍后重试。' }
+    }
     return {
       ok: false,
       kind: 'dpapi',
@@ -482,19 +489,22 @@ export function loadDoubaoCredentials(options: { force?: boolean } = {}): Doubao
   }
 
   const read = readBrowserCredentials()
+  // A blocked helper may already have spent the entire failure TTL.
+  const completedAt = Date.now()
   const credentials: DoubaoCredentials = read.ok
     ? read.credentials
     : {
         ok: false,
         reason: read.reason,
+        ...(read.kind === 'dpapi_timeout' && { errorKind: read.kind }),
         header: '',
         pairs: new Map(),
       }
 
   if (read.ok) {
-    cached = { at: now, credentials, ttlMs: CREDENTIAL_TTL_MS }
-  } else if (read.kind === 'dpapi') {
-    cached = { at: now, credentials, ttlMs: DPAPI_FAILURE_CACHE_TTL_MS }
+    cached = { at: completedAt, credentials, ttlMs: CREDENTIAL_TTL_MS }
+  } else if (read.kind === 'dpapi' || read.kind === 'dpapi_timeout') {
+    cached = { at: completedAt, credentials, ttlMs: DPAPI_FAILURE_CACHE_TTL_MS }
   } else {
     cached = undefined
   }

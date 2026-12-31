@@ -1,7 +1,7 @@
 /**
  * In-memory session and token statistics collector for the Doubao shim.
  *
- * Records cumulative and per-session counts, latency metrics (TTFT, decode
+ * Records cumulative and per-session counts, latency metrics (turn stages, TTFT, decode
  * time, TPS), per-model totals, and upstream `context_window_usage` /
  * `tea_tags_time_cost` snapshots when Doubao reports them.
  *
@@ -57,6 +57,11 @@ export interface DoubaoLastTurnStatsView {
   totalTokens: number
   ttftMs: number | null
   durationMs: number
+  /** The three stages sum to durationMs; unmeasured turns have no breakdown. */
+  queueMs: number | null
+  upstreamMs: number | null
+  deliveryMs: number | null
+  /** First streamed content to completion; overlaps upstream execution. */
   decodeMs: number
   tps: number | null
   upstreamContextWindow: DoubaoContextWindowUsage | null
@@ -84,6 +89,13 @@ export interface DoubaoStatsView {
     avgTtftMs: number | null
     avgTps: number | null
     totalDurationMs: number
+    /** Successful turns only, unlike totalDurationMs which includes failures. */
+    avgDurationMs: number | null
+    /** Only successful turns with all three stages contribute to these totals. */
+    timingSamples: number
+    totalQueueMs: number
+    totalUpstreamMs: number
+    totalDeliveryMs: number
     decodeMs: number
     decodeTokens: number
   }
@@ -100,6 +112,13 @@ export interface RecordSuccessInput {
   usage: UsageBreakdown
   ttftMs: number | null
   durationMs: number
+  /** Cumulative CLI queue waits, including retries. */
+  queueMs?: number
+  /** runChat elapsed time excluding queue waits. */
+  upstreamMs?: number
+  /** Post-processing, image saves and final frames after runChat returns. */
+  deliveryMs?: number
+  /** Overlapping stream window, not a fourth stage. */
   decodeMs: number
   upstreamContextWindow?: DoubaoContextWindowUsage
   upstreamFirstPacketMs?: number
@@ -133,6 +152,24 @@ function sanitizeDuration(ms: number): number {
   return Math.max(1, Math.round(ms))
 }
 
+function isElapsedMs(value: unknown): value is number {
+  return typeof value === 'number' && Number.isFinite(value) && value >= 0
+}
+
+function turnTiming(input: RecordSuccessInput, durationMs: number) {
+  // sanitizeDuration maps invalid input to zero, which is also a valid measured turn.
+  if (!isElapsedMs(input.durationMs)) return null
+  const { queueMs, upstreamMs, deliveryMs } = input
+  if (!isElapsedMs(queueMs) || !isElapsedMs(upstreamMs) || !isElapsedMs(deliveryMs)) return null
+  const total = queueMs + upstreamMs + deliveryMs
+  if (!Number.isFinite(total) || sanitizeDuration(total) !== durationMs) return null
+
+  // Round boundaries, not individual stages, to preserve the end-to-end duration.
+  const queued = sanitizeDuration(queueMs)
+  const upstreamEnd = sanitizeDuration(queueMs + upstreamMs)
+  return { queueMs: queued, upstreamMs: upstreamEnd - queued, deliveryMs: durationMs - upstreamEnd }
+}
+
 /** Tracks runtime token usage and session statistics across Doubao turns. */
 export class DoubaoStatsTracker {
   private startedAt: number
@@ -154,6 +191,11 @@ export class DoubaoStatsTracker {
   private tpsDurationMs = 0
   private tpsTokens = 0
   private totalDurationMs = 0
+  private successDurationMs = 0
+  private timingSamples = 0
+  private totalQueueMs = 0
+  private totalUpstreamMs = 0
+  private totalDeliveryMs = 0
   private lastTurn: DoubaoLastTurnStatsView | null = null
   private readonly byModel = new Map<string, DoubaoModelStatsView>()
   private readonly sessions = new Map<string, DoubaoSessionStatsEntryView>()
@@ -189,9 +231,8 @@ export class DoubaoStatsTracker {
     const now = input.now ?? Date.now()
     const durationMs = sanitizeDuration(input.durationMs)
     const decodeMs = sanitizeDuration(input.decodeMs)
-    const ttftMs = input.ttftMs !== null && Number.isFinite(input.ttftMs) && input.ttftMs >= 0
-      ? Math.round(input.ttftMs)
-      : null
+    const timing = turnTiming(input, durationMs)
+    const ttftMs = isElapsedMs(input.ttftMs) ? Math.round(input.ttftMs) : null
 
     this.updatedAt = now
     this.requests += 1
@@ -205,7 +246,14 @@ export class DoubaoStatsTracker {
     this.reasoningTokens += input.usage.reasoningTokens
     this.totalTokens += input.usage.totalTokens
     this.totalDurationMs += durationMs
+    this.successDurationMs += durationMs
 
+    if (timing !== null) {
+      this.timingSamples += 1
+      this.totalQueueMs += timing.queueMs
+      this.totalUpstreamMs += timing.upstreamMs
+      this.totalDeliveryMs += timing.deliveryMs
+    }
     if (ttftMs !== null) {
       this.ttftSumMs += ttftMs
       this.ttftSamples += 1
@@ -285,6 +333,9 @@ export class DoubaoStatsTracker {
       totalTokens: input.usage.totalTokens,
       ttftMs,
       durationMs,
+      queueMs: timing?.queueMs ?? null,
+      upstreamMs: timing?.upstreamMs ?? null,
+      deliveryMs: timing?.deliveryMs ?? null,
       decodeMs,
       tps,
       upstreamContextWindow: input.upstreamContextWindow ?? null,
@@ -325,6 +376,11 @@ export class DoubaoStatsTracker {
     this.tpsDurationMs = 0
     this.tpsTokens = 0
     this.totalDurationMs = 0
+    this.successDurationMs = 0
+    this.timingSamples = 0
+    this.totalQueueMs = 0
+    this.totalUpstreamMs = 0
+    this.totalDeliveryMs = 0
     this.lastTurn = null
     this.byModel.clear()
     this.sessions.clear()
@@ -354,6 +410,11 @@ export class DoubaoStatsTracker {
         avgTtftMs: this.ttftSamples > 0 ? Math.round(this.ttftSumMs / this.ttftSamples) : null,
         avgTps: computeTps(this.tpsTokens, this.tpsDurationMs),
         totalDurationMs: this.totalDurationMs,
+        avgDurationMs: this.succeeded > 0 ? Math.round(this.successDurationMs / this.succeeded) : null,
+        timingSamples: this.timingSamples,
+        totalQueueMs: this.totalQueueMs,
+        totalUpstreamMs: this.totalUpstreamMs,
+        totalDeliveryMs: this.totalDeliveryMs,
         decodeMs: this.decodeMs,
         decodeTokens: this.decodeTokens,
       },

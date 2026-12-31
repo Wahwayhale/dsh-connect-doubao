@@ -1,8 +1,8 @@
 {
   "name": "dsh-connect-doubao",
   "displayName": "DSH Connect Doubao",
-  "description": "在 Windows x64 上将豆包官方 CLI 接入 DeepSeek Harness 0.3/0.4，支持多模型对话与入站读图、31 项上游技能与最多 10 个原生 DSH 工具、跨设备云端会话、守护服务运维、4-Tab 设置控制台、三层对话框小卡片、持久化积分账本与自动签到。",
-  "version": "2.0.2",
+  "description": "在 Windows x64 上将豆包官方 CLI 接入 DeepSeek Harness 0.3/0.4，支持多模型对话与入站读图、动态技能目录与最多 10 个原生 DSH 工具、跨设备云端会话、守护服务运维、4-Tab 设置控制台、三层对话框小卡片、持久化积分账本与自动签到。",
+  "version": "3.0.0",
   "license": "MIT",
   "keywords": [
     "dsh-plugin",
@@ -51,6 +51,10 @@
     "doctor": "node lib/cli-doctor.js",
     "test": "vitest run",
     "check": "npm run typecheck && npm run build && npm run test && npm run check:locale",
+    "check:bundle": "node scripts/client-bundle-smoke.mjs && node scripts/validate-submission.mjs",
+    "check:compat": "node scripts/check-dsh-compat.mjs",
+    "check:package": "node scripts/check-package.mjs",
+    "check:release": "npm run check && npm run check:bundle && npm run check:compat && npm run check:package && node scripts/publish-checklist.mjs",
     "check:locale": "node scripts/check-locale-literals.mjs"
   },
   "repository": {

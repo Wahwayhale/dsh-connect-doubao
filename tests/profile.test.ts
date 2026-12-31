@@ -14,10 +14,12 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 import {
+  currentProfileOverride,
   describeProfileLocation,
   extractUserDataDir,
   findDoubaoUserDataDir,
   listDoubaoProfiles,
+  mountProfileOverride,
   PROFILE_ENV,
   setProfileOverride,
 } from '../src/doubao-profile.ts'
@@ -143,8 +145,7 @@ describe('listDoubaoProfiles ordering', () => {
       scanRoots: [],
       platform: 'win32',
     })
-    // Order is appdata → process: cheap first, but both are offered because the
-    // credential loader retries on the ones that do not decrypt.
+    // Full enumeration keeps both candidates for diagnostics, in priority order.
     expect(profiles.map((entry) => entry.source)).toEqual(['appdata', 'process'])
   })
 
@@ -231,6 +232,21 @@ describe('scan fallback', () => {
 })
 
 describe('findDoubaoUserDataDir / describeProfileLocation', () => {
+  it('does not launch a process for a known directory, but still enumerates when a list is requested', () => {
+    const local = makeProfile(join(root, 'appdata'))
+    const live = makeProfile(join(root, 'running'))
+    let probes = 0
+    const deps = {
+      platform: 'win32' as const, env: {}, appDataBases: [local], scanRoots: [],
+      processCommandLines: () => { probes++; return ['Doubao.exe "--user-data-dir=' + live + '"'] },
+    }
+    expect(findDoubaoUserDataDir(deps)).toBe(local)
+    expect(describeProfileLocation(deps)).toBe(local + ' (via appdata)')
+    expect(probes).toBe(0)
+    expect(listDoubaoProfiles(deps).map(entry => entry.dir)).toEqual([local, live])
+    expect(probes).toBe(1)
+  })
+
   it('returns the highest-priority directory', () => {
     const chosen = makeProfile(join(root, 'chosen'))
     expect(
@@ -272,8 +288,7 @@ describe('findDoubaoUserDataDir / describeProfileLocation', () => {
 
 describe('manual override', () => {
   it('wins over every automatic strategy', () => {
-    // Someone who picks a folder in the card has already answered the question
-    // the probes are asking, so no probe is consulted at all.
+    // The manual selection must be the first result, not the only result.
     const manual = makeProfile(root, 'Chosen')
     const appdata = makeProfile(join(root, 'appdata'), 'User Data')
     // `processCommandLines` is stubbed because this machine runs a real client:
@@ -289,9 +304,7 @@ describe('manual override', () => {
   })
 
   it('is ignored when the folder holds no Doubao data', () => {
-    // A stale pick must not brick credential loading: the automatic probes run
-    // instead, so the user sees their quota with a wrong-but-working path
-    // rather than "not found" forever.
+    // A stale pick should fall through to automatic discovery.
     const empty = join(root, 'empty')
     mkdirSync(empty, { recursive: true })
     const appdata = makeProfile(join(root, 'appdata'), 'User Data')
@@ -335,6 +348,82 @@ describe('manual override', () => {
       const profiles = listDoubaoProfiles({ appDataBases: [], processCommandLines: () => [] })
       expect(profiles.some(entry => entry.source === 'manual')).toBe(false)
     } finally {
+      setProfileOverride(undefined)
+    }
+  })
+})
+
+describe('mountProfileOverride', () => {
+  it('broadcasts once per effective change and restores the latest covered value, then the original', () => {
+    const original = makeProfile(root, 'Original')
+    const a = makeProfile(root, 'A')
+    const b = makeProfile(root, 'B')
+    const updated = makeProfile(root, 'Updated')
+    const seen: Array<string | undefined> = []
+    const invalidate = () => { seen.push(currentProfileOverride()) }
+    setProfileOverride(original)
+    const first = mountProfileOverride(a, invalidate)
+    const second = mountProfileOverride(b, invalidate)
+    try {
+      first.update(updated)
+      expect(currentProfileOverride()).toBe(b)
+      expect(seen).toEqual([a, b])
+      second.dispose()
+      expect(currentProfileOverride()).toBe(updated)
+      first.dispose()
+      expect(currentProfileOverride()).toBe(original)
+      expect(seen).toEqual([a, b, updated, original])
+    } finally {
+      second.dispose()
+      first.dispose()
+      setProfileOverride(undefined)
+    }
+  })
+
+  it('ignores out-of-order disposal, late updates and equivalent picker paths', () => {
+    const a = makeProfile(root, 'A')
+    const b = makeProfile(root)
+    const seen: string[] = []
+    const first = mountProfileOverride(a, () => { seen.push('first') })
+    const second = mountProfileOverride(root, () => { seen.push('second') })
+    try {
+      first.dispose()
+      first.update(a)
+      second.update('"' + b + '"')
+      expect(currentProfileOverride()).toBe(b)
+      expect(findDoubaoUserDataDir({
+        platform: 'win32', env: {}, appDataBases: [], processCommandLines: () => [], scanRoots: [],
+      })).toBe(b)
+      expect(seen).toEqual(['first', 'second'])
+      second.update(a)
+      second.dispose()
+      second.dispose()
+      second.update(b)
+      expect(currentProfileOverride()).toBeUndefined()
+      expect(seen).toEqual(['first', 'second', 'second', 'second'])
+    } finally {
+      second.dispose()
+      first.dispose()
+    }
+  })
+
+  it('masks older selections with automatic detection and notifies only the surviving owner on fallback', () => {
+    const a = makeProfile(root, 'A')
+    const seen: string[] = []
+    setProfileOverride(a)
+    const first = mountProfileOverride(a, () => { seen.push('first') })
+    const second = mountProfileOverride(undefined, () => { seen.push('second') })
+    try {
+      second.update(join(root, 'missing'))
+      expect(currentProfileOverride()).toBeUndefined()
+      expect(seen).toEqual(['second'])
+      second.dispose()
+      first.dispose()
+      expect(currentProfileOverride()).toBe(a)
+      expect(seen).toEqual(['second', 'first'])
+    } finally {
+      second.dispose()
+      first.dispose()
       setProfileOverride(undefined)
     }
   })

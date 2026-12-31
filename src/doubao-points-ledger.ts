@@ -7,25 +7,29 @@
  * (e.g. `6,010 -> 6,011` used, `490 -> 489` remaining for one tiny turn).
  *
  * So for each successful model turn we read the account's remaining points before
- * and after the turn and record the difference as the points consumed by that
- * model call. Both reads run off the critical path:
- *   - before-read starts concurrently with `chatImpl` and finishes during the
- *     multi-second model call (0ms added to TTFT);
+ * and after the turn. Only comparable readings yield a cost estimate; an
+ * ambiguous change is unknown, not zero. No extra blocking reads are needed:
+ *   - the shim hands off its fresh preflight; callers without a preflight
+ *     start a before-read concurrently with `chatImpl`;
  *   - after-read + ledger append runs AFTER the response has finished to DSH
  *     (0ms added to turn duration and 0 impact on stream pacing / native TPS).
  */
-import { existsSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs'
-import { homedir } from 'node:os'
-import { dirname, join } from 'node:path'
-import { fetchQuota, type DoubaoQuota } from './doubao-quota.ts'
-import { loadDoubaoCredentials } from './doubao-auth.ts'
+import { randomUUID } from 'node:crypto'
+import { existsSync, readFileSync, unlinkSync } from 'node:fs'
+import { mkdir, rename, unlink as unlinkAsync, writeFile } from 'node:fs/promises'
+import { dirname } from 'node:path'
+import { dshHomePath } from './dsh-home.ts'
+import { claimQuotaPreflight, fetchQuota, remainingPointsOfQuota, type DoubaoQuota } from './doubao-quota.ts'
+import { loadDoubaoCredentials, type DoubaoCredentials } from './doubao-auth.ts'
+
+export { remainingPointsOfQuota }
 
 export const MAX_POINTS_LEDGER_ENTRIES = 300
 export const POINTS_LEDGER_RETENTION_MS = 7 * 24 * 60 * 60 * 1000
 
 /** Default on-disk persistence path for the measured points ledger. */
 export function pointsLedgerFilePath(): string {
-  return join(homedir(), '.dsh', 'dsh-connect-doubao-points-ledger.json')
+  return dshHomePath('dsh-connect-doubao-points-ledger.json')
 }
 
 export interface PointsUsageEntry {
@@ -34,7 +38,7 @@ export interface PointsUsageEntry {
   at: number
   model: string
   modelName: string
-  /** Measured points deducted (remaining balance delta); null if unreadable. */
+  /** Measured points deducted (remaining balance delta); null if unknown. */
   points: number | null
   inputTokens: number
   outputTokens: number
@@ -54,9 +58,11 @@ export interface PointsUsageView {
   totalCalls: number
   measuredCount: number
   totalMeasuredPoints: number
-  /** Calls recorded on today's local calendar day. */
+  /** Calls recorded on the server's local calendar day at updatedAt. */
   todayCalls?: number
-  /** Measured points deducted on today's local calendar day. */
+  /** Calls in todayCalls with a measured cost, including zero. */
+  todayMeasuredCount?: number
+  /** Measured points deducted across those calls. */
   todayMeasuredPoints?: number
   byModel: PointsUsageModelSummary[]
   /** Newest first. */
@@ -68,6 +74,14 @@ export interface PointsCallHandle {
   discard: () => void
 }
 
+export interface PointsPreflight {
+  credentials: DoubaoCredentials | undefined
+  quota: DoubaoQuota | undefined
+  resolveCredentials: () => DoubaoCredentials
+}
+
+type ReadPoints = () => Promise<number | undefined>
+
 export class PointsUsageLedger {
   private entries: PointsUsageEntry[] = []
   private readonly maxEntries: number
@@ -75,9 +89,12 @@ export class PointsUsageLedger {
   private readonly now: () => number
   private readonly storagePath: string | undefined
   private seq = 0
+  private mutationEpoch = 0
+  private dirty = false
+  private saving: Promise<void> | undefined
 
   constructor(
-    private readonly readRemainingPoints: () => Promise<number | undefined>,
+    private readonly readRemainingPoints: ReadPoints | 'quota',
     options: { maxEntries?: number; retentionMs?: number; now?: () => number; storagePath?: string } = {},
   ) {
     this.maxEntries = Math.max(1, options.maxEntries ?? MAX_POINTS_LEDGER_ENTRIES)
@@ -119,15 +136,39 @@ export class PointsUsageLedger {
     }
   }
 
-  private saveToDisk(): void {
-    if (this.storagePath === undefined) return
-    const temp = `${this.storagePath}.${process.pid.toString()}.tmp`
+  private saveToDisk(): Promise<void> {
+    if (this.storagePath === undefined) return Promise.resolve()
+    this.dirty = true
+    // All callers, including a reset during rename, wait for the same drain.
+    // Coalesce pending snapshots instead of queuing a full JSON copy per turn.
+    return this.saving ??= this.flushSnapshots(this.storagePath)
+  }
+
+  private async flushSnapshots(path: string): Promise<void> {
+    const temp = path + '.' + randomUUID() + '.tmp'
     try {
-      mkdirSync(dirname(this.storagePath), { recursive: true })
-      writeFileSync(temp, `${JSON.stringify({ updatedAt: this.now(), entries: this.entries })}\n`, 'utf8')
-      renameSync(temp, this.storagePath)
-    } catch {
-      try { unlinkSync(temp) } catch { /* already gone */ }
+      while (this.dirty) {
+        this.dirty = false
+        const epoch = this.mutationEpoch
+        try {
+          const payload = JSON.stringify({ updatedAt: this.now(), entries: this.entries }) + '\n'
+          await mkdir(dirname(path), { recursive: true })
+          await writeFile(temp, payload, 'utf8')
+          if (epoch !== this.mutationEpoch) {
+            await unlinkAsync(temp)
+            continue
+          }
+          await rename(temp, path)
+          // Only a reset invalidates an already published snapshot. A normal
+          // append must preserve it in case the next write fails.
+          if (epoch !== this.mutationEpoch) await unlinkAsync(path)
+        } catch {
+          try { await unlinkAsync(temp) } catch { /* already gone */ }
+          // Preserve the last valid file. A later save gets a fresh attempt.
+        }
+      }
+    } finally {
+      this.saving = undefined
     }
   }
 
@@ -138,59 +179,110 @@ export class PointsUsageLedger {
     if (filtered.length !== this.entries.length) this.entries = filtered
   }
 
-  private async safeRead(): Promise<number | undefined> {
-    try {
-      const v = await this.readRemainingPoints()
-      return typeof v === 'number' && Number.isFinite(v) ? v : undefined
-    } catch {
-      return undefined
+  private async startMeasurement(
+    preflight: PointsPreflight | undefined,
+    onClaim: (release: () => void) => void,
+  ): Promise<{ before: number; readAfter: ReadPoints } | undefined> {
+    // Injected readers own both sides of the measurement, even inside the shim.
+    if (this.readRemainingPoints !== 'quota') {
+      const before = await this.readRemainingPoints()
+      if (before === undefined || !Number.isFinite(before)) return undefined
+      return { before, readAfter: this.readRemainingPoints }
+    }
+
+    // Only legacy one-argument begin() may resolve the machine's account here.
+    // A failed/missing preflight is not permission to retry with another source.
+    const credentials = preflight === undefined ? loadDoubaoCredentials() : preflight.credentials
+    if (!credentials?.ok) return undefined
+    const resolveCredentials = preflight === undefined ? loadDoubaoCredentials : preflight.resolveCredentials
+    const quota = preflight === undefined ? await fetchQuota({ credentials, resolveCredentials }) : preflight.quota
+    if (!quota) return undefined
+    const claimed = claimQuotaPreflight(quota, credentials, resolveCredentials)
+    if (!claimed) return undefined
+    onClaim(claimed.discard)
+    const baseline = claimed.before
+    if (!baseline) return undefined
+    const before = remainingPointsOfQuota(baseline)
+    if (before === undefined || !Number.isFinite(before)) return undefined
+    return {
+      before,
+      readAfter: async () => {
+        const after = await claimed.readAfter()
+        return after && remainingPointsOfQuota(after)
+      },
     }
   }
 
-  /** Start a probe for one model turn; immediately kicks off the before-balance read. */
-  begin(meta: { model: string; modelName: string }): PointsCallHandle {
+  /** Pass the shim's preflight even when it failed, to keep the turn account-bound. */
+  begin(meta: { model: string; modelName: string }, preflight?: PointsPreflight): PointsCallHandle {
     const startAt = this.now()
     const id = `${startAt}-${++this.seq}`
-    const beforePromise = this.safeRead()
+    const epoch = this.mutationEpoch
     let discarded = false
-    let completed = false
+    let release: (() => void) | undefined
+    // A supplied preflight is claimed synchronously. Release it in discard()
+    // before the next turn can sample the balance, even in the same tick.
+    const measurement = this.startMeasurement(preflight, discard => {
+      if (discarded || epoch !== this.mutationEpoch) discard()
+      else release = discard
+    }).catch(() => undefined)
+    let completion: Promise<void> | undefined
+
+    const finish = async (stats: Parameters<PointsCallHandle['complete']>[0]) => {
+      const baseline = await measurement
+      if (discarded || epoch !== this.mutationEpoch) {
+        release?.()
+        return
+      }
+      let after: number | undefined
+      try {
+        if (baseline) after = await baseline.readAfter()
+      } catch {
+        // A failed after-read does not erase a successful model call.
+      } finally {
+        release?.()
+      }
+      if (discarded || epoch !== this.mutationEpoch) return
+      const points = baseline && after !== undefined && Number.isFinite(after) && after <= baseline.before
+        ? Math.round(baseline.before - after)
+        : null
+      const entry: PointsUsageEntry = {
+        id,
+        at: startAt,
+        model: meta.model,
+        modelName: meta.modelName,
+        points,
+        inputTokens: Math.max(0, Math.round(stats.inputTokens)),
+        outputTokens: Math.max(0, Math.round(stats.outputTokens)),
+        durationMs: Math.max(0, Math.round(stats.durationMs)),
+      }
+      this.entries.unshift(entry)
+      this.pruneExpired(this.now())
+      if (this.entries.length > this.maxEntries) {
+        this.entries.length = this.maxEntries
+      }
+      await this.saveToDisk()
+    }
 
     return {
-      complete: async (stats) => {
-        if (discarded || completed) return
-        completed = true
-        const before = await beforePromise
-        const after = await this.safeRead()
-        if (discarded) return
-        const points = before !== undefined && after !== undefined
-          ? Math.max(0, Math.round(before - after))
-          : null
-        const entry: PointsUsageEntry = {
-          id,
-          at: startAt,
-          model: meta.model,
-          modelName: meta.modelName,
-          points,
-          inputTokens: Math.max(0, Math.round(stats.inputTokens)),
-          outputTokens: Math.max(0, Math.round(stats.outputTokens)),
-          durationMs: Math.max(0, Math.round(stats.durationMs)),
-        }
-        this.entries.unshift(entry)
-        this.pruneExpired(this.now())
-        if (this.entries.length > this.maxEntries) {
-          this.entries.length = this.maxEntries
-        }
-        this.saveToDisk()
-      },
+      complete: stats => completion ??= finish(stats),
       discard: () => {
+        if (discarded) return
         discarded = true
+        release?.()
       },
     }
   }
 
   clear(): void {
+    this.mutationEpoch++
     this.entries = []
-    this.saveToDisk()
+    // Remove the old publication synchronously so readers cannot observe it
+    // while a previously started rename is still waiting on the filesystem.
+    if (this.storagePath !== undefined) {
+      try { unlinkSync(this.storagePath) } catch { /* already gone */ }
+    }
+    void this.saveToDisk()
   }
 
   view(now = this.now()): PointsUsageView {
@@ -201,12 +293,16 @@ export class PointsUsageLedger {
     startOfToday.setHours(0, 0, 0, 0)
     const todayCutoff = startOfToday.getTime()
     let todayCalls = 0
+    let todayMeasuredCount = 0
     let todayMeasuredPoints = 0
     const modelMap = new Map<string, PointsUsageModelSummary>()
     for (const e of this.entries) {
       if (e.at >= todayCutoff) {
         todayCalls += 1
-        todayMeasuredPoints += e.points ?? 0
+        if (e.points !== null) {
+          todayMeasuredCount += 1
+          todayMeasuredPoints += e.points
+        }
       }
       const cur = modelMap.get(e.model) ?? { model: e.model, modelName: e.modelName, calls: 0, points: 0 }
       cur.calls += 1
@@ -221,6 +317,7 @@ export class PointsUsageLedger {
       measuredCount: measured.length,
       totalMeasuredPoints,
       todayCalls,
+      todayMeasuredCount,
       todayMeasuredPoints,
       byModel,
       entries: [...this.entries],
@@ -228,32 +325,7 @@ export class PointsUsageLedger {
   }
 }
 
-/** Extract remaining points from one quota reading (official field or window sum). */
-export function remainingPointsOfQuota(quota: DoubaoQuota): number | undefined {
-  if (quota.error !== undefined) return undefined
-  if (typeof quota.remainingPoints === 'number' && Number.isFinite(quota.remainingPoints)) {
-    return quota.remainingPoints
-  }
-  let sum = 0
-  let saw = false
-  for (const w of quota.windows) {
-    if (w.usedAmount === undefined || w.totalAmount === undefined) continue
-    sum += Math.max(0, w.totalAmount - w.usedAmount)
-    saw = true
-  }
-  return saw ? sum : undefined
-}
-
-/**
- * Default process-wide ledger. Reads quota bypassing the 5-minute module cache by
- * passing explicit `credentials` (`fetchQuota` routes those straight to `readQuota`).
- */
-const defaultPointsUsageLedger = new PointsUsageLedger(async () => {
-  const creds = loadDoubaoCredentials()
-  if (!creds.ok) return undefined
-  const quota = await fetchQuota({ credentials: creds })
-  return remainingPointsOfQuota(quota)
-}, { storagePath: pointsLedgerFilePath() })
+const defaultPointsUsageLedger = new PointsUsageLedger('quota', { storagePath: pointsLedgerFilePath() })
 export { defaultPointsUsageLedger as pointsUsageLedger }
 
 let activeLedger: PointsUsageLedger = defaultPointsUsageLedger

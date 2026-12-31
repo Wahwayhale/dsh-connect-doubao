@@ -17,7 +17,7 @@
  *
  * HOW
  *
- * Spawn Chrome/Edge against a DEDICATED profile under `~/.dsh` and drive it over
+ * Spawn Chrome/Edge against a DEDICATED profile under `$DSH_HOME` and drive it over
  * the DevTools protocol. `Storage.getCookies` is browser-scoped, so one call
  * returns every cookie for every context — no target attach, no page reload.
  * The profile persists between logins, so the second run usually finds the
@@ -32,8 +32,8 @@
 import { spawn, spawnSync, type ChildProcess } from 'node:child_process'
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { createServer } from 'node:net'
-import { homedir } from 'node:os'
-import { dirname, join, win32 } from 'node:path'
+import { dirname, win32 } from 'node:path'
+import { dshHomePath } from './dsh-home.ts'
 import { CORE_AUTH_COOKIE_NAMES, REQUIRED_COOKIE_NAMES } from './doubao-auth.ts'
 
 /** Domains whose cookies belong to Doubao (the passport jar spans several). */
@@ -41,7 +41,7 @@ const DOUBAO_DOMAIN = /(^|\.)(doubao|bytedance|zijieapi)\.com$/i
 
 /** Where the dedicated Chromium profile lives. Persisted on purpose. */
 export function browserProfileDir(): string {
-  return join(homedir(), '.dsh', 'doubao-browser-profile')
+  return dshHomePath('doubao-browser-profile')
 }
 
 const DEFAULT_DEBUG_PORT = 9333
@@ -502,7 +502,7 @@ export async function browserLogin(options: BrowserLoginOptions = {}): Promise<B
  * browser that owns the cookies. These four fields are exactly what the
  * risk-control layer compares: the user agent, the page that issued the call,
  * its client hints, and the full non-secret query (aid / device ids / platform).
- * Persisting them in `~/.dsh/doubao-browser-fingerprint.json` lets the direct
+ * Persisting them in `$DSH_HOME/doubao-browser-fingerprint.json` lets the direct
  * path present ONE consistent identity instead of a desktop shell wearing web
  * cookies.
  */
@@ -594,7 +594,7 @@ export function fingerprintFromRequest(
 
 /** Where the captured identity lives. The upstream client reads this file. */
 export function browserFingerprintPath(): string {
-  return join(homedir(), '.dsh', 'doubao-browser-fingerprint.json')
+  return dshHomePath('doubao-browser-fingerprint.json')
 }
 
 /** Persist the fingerprint where the upstream client reads it. No credentials. */

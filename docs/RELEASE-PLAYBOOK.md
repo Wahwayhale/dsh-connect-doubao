@@ -1,27 +1,12 @@
 # 发版流程与「市场不更新」排查手册
 
-> 这份文档记录 0.6.0 发版时踩过的坑。下次发版直接照着走，别再花两天排查。
+> 以下记录 0.6.0 发版时的市场排查经验。当前版本的检查、审阅和发布顺序以 [发布检查清单](../RELEASE-CHECKLIST.md) 为准。
 
 ---
 
-## 一、发版四步（顺序不能错）
+## 一、发布后更新市场条目
 
-### 1. 发布 npm
-
-```powershell
-cd E:\project\新建文件夹\dsh-connect-doubao
-npm publish --registry=https://registry.npmjs.org/ --access public
-```
-
-**必须显式带 `--registry`。** `~/.npmrc` 里的 registry 指向 `registry.npmmirror.com`（只读镜像），不带这个参数就会报 `ENEEDAUTH: need auth`，因为发布请求打到了镜像站。
-
-### 2. 推送 GitHub
-
-```powershell
-git push origin main
-```
-
-### 3. 提市场 PR
+### 提市场 PR
 
 改 `awesome-dsh-plugin-submission/Wahwayhale__dsh-connect-doubao.yml` 的 `description`，然后：
 
@@ -45,7 +30,7 @@ git push origin update-xxx
 https://github.com/Wahwayhale/awesome-dsh-plugin/pull/new/<branch>
 ```
 
-### 4. 等 CI
+### 等 CI
 
 `PR check` 工作流共 15 步：Stale-fork guard → 条目路径 → README 一致性 → **awesome-lint** → 各类测试 → Build。
 
@@ -65,8 +50,7 @@ https://github.com/Wahwayhale/awesome-dsh-plugin/pull/new/<branch>
 提交前必跑：
 
 ```bash
-node scripts/validate-submission.mjs     # 20 项，要看到 OK
-node scripts/publish-checklist.mjs       # 18 项，要看到 READY TO SUBMIT
+npm run check:release -- --strict-git  # 已核对并暂存候选文件后运行，含市场清单、元数据和 Git 跟踪检查
 ```
 
 ---

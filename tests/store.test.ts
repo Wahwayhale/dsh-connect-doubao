@@ -6,12 +6,13 @@
  * see `src/doubao-store.ts`), so a regression here is the silent-revert bug
  * coming back.
  */
-import { mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 import {
   readStoredSettings,
+  readVerifiedSettings,
   settingsFilePath,
   withStoredSettings,
   writeStoredSetting,
@@ -95,10 +96,85 @@ describe('writeStoredSetting', () => {
   })
 })
 
+describe('syncDeleteCloudSessions persistence', () => {
+  const enabled = { syncDeleteCloudSessions: true }
+
+  it('inherits only an absent setting and keeps an explicit opt-out across unrelated writes', () => {
+    expect(readVerifiedSettings(file).syncDeleteCloudSessions).toBeUndefined()
+    expect(withStoredSettings(enabled, file).syncDeleteCloudSessions).toBe(true)
+    writeStoredSetting('syncDeleteCloudSessions', false, file)
+    writeStoredSetting('toolEmulation', true, file)
+    expect(readVerifiedSettings(file)).toEqual({ syncDeleteCloudSessions: false, toolEmulation: true })
+    expect(withStoredSettings(enabled, file).syncDeleteCloudSessions).toBe(false)
+  })
+
+  it.each(['true', 1, null, {}, ['yes']])('fails closed for malformed disk value %j even if the Loader enables deletion', value => {
+    writeFileSync(file, JSON.stringify({ syncDeleteCloudSessions: value, toolEmulation: true }))
+    expect(readVerifiedSettings(file)).toEqual({ syncDeleteCloudSessions: false, toolEmulation: true })
+    expect(withStoredSettings(enabled, file).syncDeleteCloudSessions).toBe(false)
+    writeStoredSetting('toolEmulation', false, file)
+    expect(readVerifiedSettings(file).syncDeleteCloudSessions).toBe(false)
+  })
+})
+
+describe('imageTextModelId persistence', () => {
+  it('distinguishes a first run from an inaccessible settings file without blocking registration', () => {
+    expect(readVerifiedSettings(file)).toEqual({})
+    mkdirSync(file)
+    expect(() => readVerifiedSettings(file)).toThrow('settings')
+    expect(withStoredSettings({ enabledModelIds: ['chat'] }, file).enabledModelIds).toEqual(['chat'])
+  })
+
+  it.each(['{"imageTextModelId":"private', 'null', '[]', '3', '{"imageTextModelId":4}'])(
+    'refuses to infer a default or overwrite unusable settings: %s', contents => {
+      writeFileSync(file, contents)
+      expect(() => readVerifiedSettings(file)).toThrow('settings')
+      expect(() => writeStoredSetting('toolEmulation', true, file)).toThrow('settings')
+      expect(() => writeStoredSetting('imageTextModelId', '', file)).toThrow('settings')
+      expect(readFileSync(file, 'utf8')).toBe(contents)
+      expect(readdirSync(dir)).toEqual(['settings.json'])
+    },
+  )
+
+  it('keeps the exact ID and explicit reset across unrelated writes and config merges', () => {
+    const base = { imageTextModelId: 'from-config' }
+    writeStoredSetting('enabledModelIds', ['4'], file)
+    expect(withStoredSettings(base, file).imageTextModelId).toBe('from-config')
+    writeStoredSetting('imageTextModelId', 'person-A', file)
+    writeStoredSetting('toolEmulation', false, file)
+    const stored = { enabledModelIds: ['4'], imageTextModelId: 'person-A', toolEmulation: false }
+    expect(readStoredSettings(file)).toEqual(stored)
+    expect(withStoredSettings(base, file)).toMatchObject(stored)
+
+    writeStoredSetting('imageTextModelId', '', file)
+    writeStoredSetting('enabledModelIds', ['9'], file)
+    const cleared = { ...stored, imageTextModelId: '', enabledModelIds: ['9'] }
+    expect(JSON.parse(readFileSync(file, 'utf8'))).toEqual(cleared)
+    expect(withStoredSettings(base, file)).toMatchObject(cleared)
+  })
+
+  it.each(['image-gen', '  ', ' person-A ', '-x'])('retains invalid stored %j but refuses to write it anew', value => {
+    writeFileSync(file, JSON.stringify({ imageTextModelId: value }), 'utf8')
+    expect(readStoredSettings(file)).toEqual({ imageTextModelId: value })
+    writeStoredSetting('toolEmulation', true, file)
+    expect(withStoredSettings({}, file).imageTextModelId).toBe(value)
+    expect(() => writeStoredSetting('imageTextModelId', value, file)).toThrow('invalid value')
+    expect(readStoredSettings(file)).toEqual({ imageTextModelId: value, toolEmulation: true })
+  })
+
+  it('ignores non-string disk values rather than overriding a configured ID', () => {
+    writeFileSync(file, JSON.stringify({ imageTextModelId: 4, toolEmulation: false }), 'utf8')
+    expect(readStoredSettings(file)).toEqual({ toolEmulation: false })
+    expect(withStoredSettings({ imageTextModelId: 'person-A' }, file).imageTextModelId).toBe('person-A')
+  })
+})
+
 describe('withStoredSettings', () => {
   it('falls back to the Loader config when no file exists', () => {
     const merged = withStoredSettings({ enabledModelIds: ['0'], toolEmulation: true }, file)
-    expect(merged).toEqual({ enabledModelIds: ['0'], toolEmulation: true, profileDir: '', autoCheckin: false })
+    expect(merged).toEqual({
+      enabledModelIds: ['0'], toolEmulation: true, profileDir: '', autoCheckin: false, syncDeleteCloudSessions: false,
+    })
   })
 
   it('lets the file win over the Loader config', () => {
@@ -162,6 +238,7 @@ describe('withStoredSettings', () => {
       toolEmulation: true,
       profileDir: '',
       autoCheckin: false,
+      syncDeleteCloudSessions: false,
     })
   })
 })

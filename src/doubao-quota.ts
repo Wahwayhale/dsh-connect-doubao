@@ -28,7 +28,7 @@
  * and one that reports neither simply has no such row.
  */
 import { loadDoubaoCredentials, type DoubaoCredentials } from './doubao-auth.ts'
-import { absorbSetCookies, buildHeaders, buildQueryUrl, CODE_RATE_LIMITED, currentCookieValue, doubaoBusinessCode, doubaoVerifyDecisionSubtype, QUOTA_ENDPOINT } from './doubao-account-http.ts'
+import { absorbSetCookies, buildHeaders, buildQueryUrl, CODE_RATE_LIMITED, currentCookieValue, doubaoBusinessCode, doubaoVerifyDecisionSubtype, invalidateBrowserFingerprint, invalidateRenewals, QUOTA_ENDPOINT } from './doubao-account-http.ts'
 
 /** Quota results are cached briefly so a chatty session does not hammer the API. */
 export const QUOTA_TTL_MS = 5 * 60 * 1000
@@ -39,8 +39,12 @@ export interface QuotaWindow {
   type: QuotaWindowType
   /** Raw window_type from the server. */
   windowType: number
-  /** Percent of this window already consumed, 0-100. */
+  /** Do not compare balances across different entitlement kinds. */
+  itemType?: number
+  /** Display percentage, derived from amounts or defaulted to zero if absent. */
   usedPercent: number
+  /** Only an upstream percentage is an independent check on the amounts. */
+  reportedUsedPercent?: number
   /** Percent still available, 0-100. */
   remainingPercent: number
   /** Epoch ms when this window resets. Drives the countdown. */
@@ -93,7 +97,7 @@ export interface DoubaoQuota {
   }>
   /** Populated when the quota could not be read. */
   error?: string
-  errorKind?: 'request_rejected' | 'risk_challenge'
+  errorKind?: 'request_rejected' | 'risk_challenge' | 'dpapi_timeout'
 }
 
 interface RawWindowLimit {
@@ -160,11 +164,14 @@ export function normalizeWindow(raw: RawWindowLimit, label?: string): QuotaWindo
     usedAmount !== undefined && totalAmount !== undefined && totalAmount > 0
       ? Math.min(100, Math.max(0, (usedAmount / totalAmount) * 100))
       : undefined
-  const used = typeof raw.used_percent === 'number' ? raw.used_percent : (fromAmounts ?? 0)
+  const reportedUsedPercent = typeof raw.used_percent === 'number' ? raw.used_percent : undefined
+  const used = reportedUsedPercent ?? fromAmounts ?? 0
   const base = {
     type,
     windowType: raw.window_type as number,
+    ...(raw.item_type === undefined ? {} : { itemType: raw.item_type }),
     usedPercent: used,
+    ...(reportedUsedPercent === undefined ? {} : { reportedUsedPercent }),
     remainingPercent: Math.max(0, 100 - used),
     ...(label === undefined || label === '' ? {} : { label }),
     ...(usedAmount === undefined ? {} : { usedAmount }),
@@ -187,12 +194,36 @@ export function normalizeWindow(raw: RawWindowLimit, label?: string): QuotaWindo
 
 const MIN_REFRESH_MS = 30_000
 const QUOTA_FAILURE_TTL_MS = 60_000
+// A one-turn handoff, not another result cache. Count from request start, not
+// completion: even a very slow preflight may already be too old for billing.
+const MAX_PREFLIGHT_AGE_MS = 5_000
+// A resolver scopes one profile. Treat overlapping model calls as unmeasurable:
+// the account endpoint reports a balance, not a breakdown by model request.
+interface BalanceMeter {
+  owner: string
+  active: number
+  started: number
+  settled?: { balance: DoubaoQuota | undefined }
+}
+interface QuotaPreflight {
+  credentials: DoubaoCredentials
+  resolveCredentials: () => DoubaoCredentials
+  sessionError: (fetchedAt?: number) => DoubaoQuota | undefined
+  meter: BalanceMeter
+  previous: BalanceMeter['settled']
+}
 interface QuotaCache {
+  owner?: string
   result?: DoubaoQuota
   completedAt?: number
   pending?: Promise<DoubaoQuota>
+  preflights: WeakMap<DoubaoQuota, QuotaPreflight>
+  meters: WeakMap<() => DoubaoCredentials, BalanceMeter>
 }
-let cache: QuotaCache = {}
+function newQuotaCache(): QuotaCache {
+  return { preflights: new WeakMap(), meters: new WeakMap() }
+}
+let cache = newQuotaCache()
 
 /**
  * Read the account's current quota.
@@ -386,13 +417,84 @@ function combineSignals(a: AbortSignal | undefined, b: AbortSignal | undefined):
   return typeof anyFn === 'function' ? anyFn([a, b]) : a
 }
 
-export async function fetchQuota(
-  options: { force?: boolean; credentials?: DoubaoCredentials; signal?: AbortSignal } = {},
-): Promise<DoubaoQuota> {
-  // Independent callers with their own account or cancellation scope must never
-  // overwrite or cancel the active profile's reading.
-  if (options.credentials || options.signal) return readQuota(options)
+interface QuotaOptions {
+  force?: boolean
+  credentials?: DoubaoCredentials | undefined
+  /** Pass the shim's resolver alongside its credentials to retain profile renewals. */
+  resolveCredentials?: () => DoubaoCredentials
+  signal?: AbortSignal
+}
+
+function staleQuota(fetchedAt = Date.now()): DoubaoQuota {
+  return { exhausted: false, windows: [], fetchedAt, error: '额度查询期间账号已切换' }
+}
+
+function credentialFailure(credentials: DoubaoCredentials | undefined, fetchedAt = Date.now()): DoubaoQuota {
+  return {
+    exhausted: false, windows: [], fetchedAt,
+    ...(credentials?.errorKind && { errorKind: credentials.errorKind }),
+    error: credentials?.reason ?? '还没有浏览器登录态。请在豆包卡片里点「重新登录」扫码一次。',
+  }
+}
+
+export async function fetchQuota(options: QuotaOptions = {}): Promise<DoubaoQuota> {
+  // Explicitly missing credentials must never fall back to the machine account.
+  const explicit = 'credentials' in options
+  const resolve = options.resolveCredentials ?? (explicit ? undefined : loadDoubaoCredentials)
+  const credentials = explicit ? options.credentials : resolve?.()
+  if (!credentials?.ok) return credentialFailure(credentials)
+
+  // Only the active profile receives token renewals from readQuota. A known
+  // msToken rotation must not invalidate a long turn; never ignore login cookies.
+  const activeProfile = resolve === loadDoubaoCredentials
+  const header = credentials.header
+  const renewable = activeProfile && /(?:^|;\s*)sessionid(?:_ss)?=[^;]+/.test(header)
+  const ownerOf = (value: string) => renewable
+    ? value.split(';').map(part => part.trim()).filter(part => !part.startsWith('msToken=')).join('; ')
+    : value
+  const owner = ownerOf(header)
+  const checkOwner = (fetchedAt?: number): DoubaoQuota | undefined => {
+    if (!credentials.ok) return staleQuota(fetchedAt)
+    if (!resolve) return
+    try {
+      const live = resolve()
+      if (!live.ok && live.errorKind === 'dpapi_timeout') return credentialFailure(live, fetchedAt)
+      // The renewed token can live in the in-memory overlay until the next
+      // persistence pass. Either way, the login cookies must still match.
+      if (live.ok && ownerOf(live.header) === owner) return
+    } catch { /* An unverifiable session must not supply a balance. */ }
+    return staleQuota(fetchedAt)
+  }
+  if (explicit) {
+    const error = checkOwner()
+    if (error) return error
+  }
+  if (activeProfile && cache.owner !== undefined && cache.owner !== owner) {
+    // A credential reload can reveal a switch even without a login event.
+    invalidateQuotaCache()
+    invalidateRenewals()
+    invalidateBrowserFingerprint()
+  }
   const current = cache
+  if (activeProfile) current.owner = owner
+  const sessionError = (fetchedAt?: number) => current === cache ? checkOwner(fetchedAt) : staleQuota(fetchedAt)
+
+  // A turn always starts a new request, even during a panel refresh. Only the
+  // shim's explicit, account-bound read can be handed to the ledger once.
+  if (explicit && resolve) {
+    let meter = current.meters.get(resolve)
+    if (!meter || meter.owner !== owner) {
+      meter = { owner, active: 0, started: 0 }
+      current.meters.set(resolve, meter)
+    }
+    const previous = meter.settled
+    const quota = await readQuota(credentials, activeProfile, sessionError, options.signal)
+    // The resolver can return the very same credentials object for many turns.
+    // An abandoned read must not evict another request's unclaimed baseline.
+    current.preflights.set(quota, { credentials, resolveCredentials: resolve, sessionError, meter, previous })
+    return quota
+  }
+  if (explicit || options.signal || !activeProfile) return readQuota(credentials, activeProfile, sessionError, options.signal)
   if (current.pending) return current.pending
   if (current.result && current.completedAt !== undefined) {
     // An exhausted reading is re-read after a minute, not five: a reset, a
@@ -404,42 +506,191 @@ export async function fetchQuota(
     if (Date.now() - current.completedAt < ttl) return current.result
   }
   // Capture the cache object so a late response cannot populate a new profile.
-  current.pending = readQuota({})
+  current.pending = readQuota(credentials, true, sessionError)
   try {
-    current.result = await current.pending
+    const result = await current.pending
+    // Auth owns the DPAPI cooldown. Do not extend it with the quota failure TTL.
+    if (result.errorKind === 'dpapi_timeout') return result
+    current.result = result
     current.completedAt = Date.now()
-    return current.result
+    return result
   } finally {
     delete current.pending
   }
 }
 
-async function readQuota(options: { credentials?: DoubaoCredentials; signal?: AbortSignal }): Promise<DoubaoQuota> {
-  const now = Date.now()
-  const credentials = options.credentials ?? loadDoubaoCredentials()
-  if (!credentials.ok) {
-    return {
-      exhausted: false,
-      windows: [],
-      fetchedAt: now,
-      error: credentials.reason ?? '还没有浏览器登录态。请在豆包卡片里点「重新登录」扫码一次。',
+// A package and a rolling cap may both count the same debit. Promotional
+// grants, in contrast, are separate balances.
+function hasStackedCaps(windows: QuotaWindow[]): boolean {
+  return windows.filter(w => w.type !== 'incentive').length > 1
+}
+
+/** Prefer the official total. Never substitute an incomplete or overlapping sum. */
+export function remainingPointsOfQuota(quota: DoubaoQuota): number | undefined {
+  if (quota.error !== undefined) return undefined
+  if (quota.remainingPoints !== undefined) return Number.isFinite(quota.remainingPoints) ? quota.remainingPoints : undefined
+  if (!quota.windows.length || hasStackedCaps(quota.windows)) return undefined
+  let total = 0
+  for (const w of quota.windows) {
+    if (w.usedAmount === undefined || w.totalAmount === undefined || w.usedAmount > w.totalAmount) return undefined
+    total += w.totalAmount - w.usedAmount
+  }
+  return total
+}
+
+type UsageCounter = QuotaWindow | NonNullable<DoubaoQuota['balanceUsage']>[number]
+
+function reportedPercent(row: UsageCounter): number | undefined {
+  // Unlike windows, balance categories never synthesize a display percentage.
+  return 'windowType' in row ? row.reportedUsedPercent : row.usedPercent
+}
+
+/** Match by identity, not display order. Duplicates cannot be paired safely.
+ * Complete, independent counters must agree with the balance delta; partial
+ * counters can disprove a measurement but cannot supply the missing amount. */
+function countersAgree<T extends UsageCounter>(
+  before: T[], after: T[], key: (row: T) => string, debit: number,
+): boolean {
+  if (before.length !== after.length) return false
+  if (!before.length) return true
+  const remaining = new Map(after.map(row => [key(row), row]))
+  if (remaining.size !== after.length) return false
+  let complete = true
+  let independent = 0
+  let largestCap = 0
+  let summed = 0
+  for (const row of before) {
+    const id = key(row)
+    const next = remaining.get(id)
+    if (!next || row.totalAmount !== next.totalAmount) return false
+    remaining.delete(id)
+    const a = reportedPercent(row), b = reportedPercent(next)
+    if (row.usedAmount === undefined || next.usedAmount === undefined) {
+      if (row.usedAmount !== next.usedAmount) return false
+      if (a !== b && (a === undefined || b === undefined || b < a || debit === 0)) return false
+      complete = false
+      continue
+    }
+    const change = next.usedAmount - row.usedAmount
+    if (change < 0 || change > debit) return false
+    if (a !== undefined && b !== undefined) {
+      if (b < a || (change === 0 && b !== a)) return false
+      // Truncating or rounding both readings can shift their delta by up to
+      // one percentage point, including a flat reading for a small debit.
+      if (row.totalAmount !== undefined && row.totalAmount > 0
+        && Math.abs((b - a) - change * 100 / row.totalAmount) > 1) return false
+    }
+    if (row.totalAmount === undefined) complete = false
+    if ('windowType' in row && row.type !== 'incentive') largestCap = Math.max(largestCap, change)
+    else independent += change
+    summed += change
+  }
+  // Main caps can overlap. Grants are always additive. With no overlap the
+  // lower and upper bounds coincide; missing counters only give a lower bound.
+  return independent + largestCap <= debit && (!complete || debit <= summed)
+}
+
+// A credit or expiry can coincide with a debit and mask its size. Categories
+// and windows describe the same balance, so check them separately, never add them.
+function comparableBalances(before: DoubaoQuota, after: DoubaoQuota): boolean {
+  if (before.plan !== after.plan || before.planActive !== after.planActive
+    || (before.remainingPoints === undefined) !== (after.remainingPoints === undefined)) return false
+  const start = remainingPointsOfQuota(before), end = remainingPointsOfQuota(after)
+  if (start === undefined || end === undefined || end > start) return false
+  const debit = start - end
+  return countersAgree(before.balanceUsage ?? [], after.balanceUsage ?? [],
+    c => JSON.stringify([c.category, c.title]), debit)
+    && countersAgree(before.windows, after.windows,
+      w => JSON.stringify([w.windowType, w.itemType, w.label, w.startedAt, w.resetsAt]), debit)
+}
+
+/** @internal Consume a fresh baseline and return its account-bound after-read.
+ * The after-read bypasses both the panel cache and other turns' preflights. */
+export function claimQuotaPreflight(
+  quota: DoubaoQuota,
+  credentials: DoubaoCredentials,
+  resolveCredentials: () => DoubaoCredentials,
+) {
+  const probe = cache.preflights.get(quota)
+  if (!probe || probe.credentials !== credentials || probe.resolveCredentials !== resolveCredentials) return undefined
+  cache.preflights.delete(quota)
+  const { meter } = probe
+  const fresh = (reading: DoubaoQuota) => {
+    const age = Date.now() - reading.fetchedAt
+    return reading.error === undefined && age >= 0 && age < MAX_PREFLIGHT_AGE_MS
+  }
+  if (probe.sessionError()) return undefined
+
+  // Even a turn with a failed or stale reading may spend points. Keep it
+  // registered until completion so its cost cannot be assigned to a peer.
+  let before = fresh(quota) ? quota : undefined
+  if (before && meter.settled !== probe.previous) {
+    // Another turn settled while this preflight was in flight or queued.
+    // Only rebase comparable, fresh balances to avoid counting its spend twice.
+    const last = meter.settled?.balance
+    if (!last || !fresh(last) || last.remainingPoints === undefined || before.remainingPoints === undefined
+      || !comparableBalances(before, last)) {
+      before = undefined
+    } else {
+      before = last
     }
   }
+  const exclusive = ++meter.active === 1
+  const turn = ++meter.started
+  let closed = false
+  const valid = () => !closed && exclusive && turn === meter.started && !probe.sessionError()
+    && before !== undefined && !before.windows.some(w => w.resetsAt > 0 && w.resetsAt <= Date.now())
+  const close = (balance?: DoubaoQuota) => {
+    if (closed) return
+    closed = true
+    meter.active--
+    meter.settled = { balance }
+  }
+  return {
+    before,
+    discard: () => close(),
+    async readAfter() {
+      try {
+        if (!valid() || !before) return undefined
+        const after = await readQuota(credentials, resolveCredentials === loadDoubaoCredentials, probe.sessionError)
+        if (!valid() || !comparableBalances(before, after)) return undefined
+        close(after)
+        return after
+      } finally { close() }
+    },
+  }
+}
 
+async function readQuota(
+  credentials: DoubaoCredentials,
+  activeProfile: boolean,
+  sessionError: QuotaPreflight['sessionError'],
+  signal?: AbortSignal,
+): Promise<DoubaoQuota> {
+  const now = Date.now()
   try {
     const timeoutSignal = typeof AbortSignal.timeout === 'function'
       ? AbortSignal.timeout(QUOTA_REQUEST_TIMEOUT_MS)
       : undefined
-    const signal = combineSignals(options.signal, timeoutSignal)
-    const response = await fetch(buildQueryUrl(QUOTA_ENDPOINT, currentCookieValue(credentials, 'msToken')), {
+    signal = combineSignals(signal, timeoutSignal)
+    // Independent credentials must neither inherit the active profile's cookie
+    // overlay/fingerprint nor write response cookies back to that profile.
+    const fingerprint = activeProfile ? undefined : null
+    const token = activeProfile ? currentCookieValue(credentials, 'msToken') : credentials.pairs.get('msToken')
+    const headers = buildHeaders(credentials, { 'content-type': 'application/json' }, fingerprint)
+    if (!activeProfile) headers.cookie = credentials.header
+    const response = await fetch(buildQueryUrl(QUOTA_ENDPOINT, token, fingerprint), {
       method: 'POST',
-      headers: buildHeaders(credentials, { 'content-type': 'application/json' }),
+      headers,
       body: JSON.stringify({ product_line: 'membership' }),
       ...(signal === undefined ? {} : { signal }),
     })
     // A quota read is also an upstream turn: keep any msToken rotation it
     // returns, or the next chat request would replay the previous token.
-    absorbSetCookies(response.headers, credentials)
+    signal?.throwIfAborted()
+    const headerError = sessionError(now)
+    if (headerError) return headerError
+    if (activeProfile) absorbSetCookies(response.headers, credentials)
     if (!response.ok) {
       const error = response.status === 401 || response.status === 403
         ? `HTTP ${response.status} (session rejected)`
@@ -453,6 +704,9 @@ async function readQuota(options: { credentials?: DoubaoCredentials; signal?: Ab
       extra?: unknown
       data?: RawQuotaData | null
     }
+    signal?.throwIfAborted()
+    const bodyError = sessionError(now)
+    if (bodyError) return bodyError
     const code = doubaoBusinessCode(payload.code)
     if (code !== undefined && code !== 0) {
       const msg = typeof payload.msg === 'string' && payload.msg !== ''
@@ -535,7 +789,7 @@ async function readQuota(options: { credentials?: DoubaoCredentials; signal?: Ab
 
 /** Detach the previous account's cache and any pending read. */
 export function invalidateQuotaCache(): void {
-  cache = {}
+  cache = newQuotaCache()
 }
 
 /** Convenience lookup for a specific window. */

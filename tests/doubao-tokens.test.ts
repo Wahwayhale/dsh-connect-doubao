@@ -26,6 +26,36 @@ describe('doubao-tokens estimation & OpenAI usage resolution', () => {
     expect(estimateTextTokens('你好世界')).toBe(4)
   })
 
+  it('matches the original weights for every ASCII code unit, including controls and DEL', () => {
+    for (let code = 0; code < 0x80; code += 1) {
+      const char = String.fromCharCode(code)
+      const weight = code <= 0x20 ? 0.25 : /\w/.test(char) ? 0.27 : 0.35
+      expect(estimateTextTokens(char.repeat(64)), 'ASCII ' + code).toBe(Math.ceil(64 * weight))
+    }
+  })
+
+  it('preserves sequential floating-point rounding on long and mixed inputs', () => {
+    // Golden counts from the original scan. Multiplying instead of adding, or
+    // using float32 weights, can move the score across an integer boundary.
+    expect(estimateTextTokens('a'.repeat(100_000))).toBe(27_001)
+    expect(estimateTextTokens('!'.repeat(100))).toBe(36)
+    expect(estimateTextTokens('a !中🙂'.repeat(1_000_000))).toBe(3_870_001)
+  })
+
+  it('keeps CJK endpoints and paired vs. unpaired surrogate weights distinct', () => {
+    for (const [first, last] of [
+      [0x2E80, 0x30FF], [0x3400, 0x4DBF], [0x4E00, 0x9FFF],
+      [0xAC00, 0xD7AF], [0xF900, 0xFAFF], [0xFF00, 0xFFEF],
+    ] as const) {
+      for (const code of [first - 1, first, last, last + 1]) {
+        const text = String.fromCharCode(code).repeat(4)
+        expect(estimateTextTokens(text)).toBe(code === first || code === last ? 4 : 3)
+      }
+    }
+    expect(estimateTextTokens('\uD800\uDC00\uDBFF\uDFFF')).toBe(4)
+    expect(estimateTextTokens('\uDFFF\uDC00\uD800\uDBFF')).toBe(3)
+  })
+
   it('prices image parts with bounded placeholder tokens instead of base64 payload bytes', () => {
     const hugeBase64 = 'A'.repeat(200_000)
     const tokens = estimateContentTokens([

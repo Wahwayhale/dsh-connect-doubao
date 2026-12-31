@@ -14,6 +14,7 @@ vi.mock('../src/doubao-checkin.ts', async (importOriginal) => {
   }
 })
 
+import { registerAutoCheckin } from '../src/doubao-auto-checkin.ts'
 import { registerDoubaoCheckinRoute } from '../src/doubao-status.ts'
 import { autoCheckinStatusText } from '../src/client/DoubaoQuotaCard.tsx'
 import { translator, zh } from '../src/client/locales.ts'
@@ -21,6 +22,7 @@ import { translator, zh } from '../src/client/locales.ts'
 const t = translator(zh)
 
 afterEach(() => {
+  vi.useRealTimers()
   signinMock.mockReset()
   checkinViewMock.mockReset()
 })
@@ -65,6 +67,65 @@ describe('/checkin route auto status & manual-sync hook', () => {
     expect(p.status).toBe(200)
     expect(onManualSigned).toHaveBeenCalledWith('signed')
     expect(p.json.view.auto.enabled).toBe(true)
+  })
+
+  it.each(['GET', 'POST'])('stops on %s client_required, blocks stale buttons, and accepts a confirmed client sign-in', async method => {
+    vi.useFakeTimers({ now: Date.parse('2026-12-11T02:00:00Z') })
+    const scheduler = registerAutoCheckin({ enabled: () => true, signin: signinMock, now: Date.now })
+    const { call } = captureRoute({
+      autoStatus: () => ({ enabled: true, ...scheduler.state() }),
+      onManualSigned: scheduler.markSigned,
+      onManualClientRequired: scheduler.markClientRequired,
+    })
+    try {
+      const rejected = { ok: false, reason: 'client_required', detail: 'code 710010702' }
+      signinMock.mockResolvedValue(rejected)
+      checkinViewMock.mockResolvedValue({ ...rejected, state: 'unknown' })
+      const response = await call(method, method === 'POST' ? { action: 'signin' } : undefined)
+      expect(response.json).toMatchObject({ reason: 'client_required', auto: {
+        attempts: 0, done: true, outcome: 'failed', reason: 'client_required',
+      } })
+      if (method === 'POST') expect(checkinViewMock).not.toHaveBeenCalled()
+      await scheduler.tick()
+      expect((await call('POST', { action: 'signin' })).json.reason).toBe('client_required')
+      expect(signinMock).toHaveBeenCalledTimes(method === 'POST' ? 1 : 0)
+      checkinViewMock.mockResolvedValue({ ok: true, state: 'unsigned', reason: null })
+      expect((await call('GET')).json.auto.reason).toBe('client_required')
+      checkinViewMock.mockResolvedValue({ ok: true, state: 'signed', reason: null })
+      expect((await call('GET', undefined, '/checkin?force=1')).json.auto).toMatchObject({ outcome: 'already', reason: null })
+    } finally { scheduler.dispose() }
+  })
+
+  it('does not settle on an ordinary manual failure or a rejection crossing Beijing midnight', async () => {
+    vi.useFakeTimers({ now: Date.parse('2026-12-11T15:59:59Z') })
+    const onManualSigned = vi.fn()
+    const onManualClientRequired = vi.fn()
+    const { call } = captureRoute({ onManualSigned, onManualClientRequired })
+    signinMock.mockResolvedValueOnce({ ok: false, reason: 'network_error' }).mockImplementationOnce(() => {
+      vi.setSystemTime(Date.parse('2026-12-11T16:00:00Z'))
+      return { ok: false, reason: 'client_required' }
+    })
+    expect((await call('POST', { action: 'signin' })).json.reason).toBe('network_error')
+    expect(await call('POST', { action: 'signin' })).toMatchObject({ status: 409, json: { error: 'day_changed' } })
+    expect(onManualSigned).not.toHaveBeenCalled()
+    expect(onManualClientRequired).not.toHaveBeenCalled()
+  })
+
+  it.each(['GET', 'POST'])('rejects stale %s responses across a web account switch', async method => {
+    let account = 1
+    const onManualSigned = vi.fn()
+    const { call } = captureRoute({ accountVersion: () => account, onManualSigned })
+    const started = Promise.withResolvers<void>()
+    const old = Promise.withResolvers<unknown>()
+    const mock = method === 'GET' ? checkinViewMock : signinMock
+    mock.mockImplementationOnce(() => { started.resolve(); return old.promise })
+    const request = call(method, method === 'GET' ? undefined : { action: 'signin' })
+    await started.promise
+    ++account
+    old.resolve({ ok: true, state: 'signed', alreadySigned: false })
+    expect(await request).toMatchObject({ status: 409, json: { error: 'account_changed' } })
+    expect(onManualSigned).not.toHaveBeenCalled()
+    if (method === 'POST') expect(checkinViewMock).not.toHaveBeenCalled()
   })
 
   it('forces fresh detail read on GET ?force=1 and settles auto scheduler when upstream reports signed', async () => {

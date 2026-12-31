@@ -12,6 +12,9 @@ coverage/
 .env
 .DS_Store
 
+# Windows PowerShell module discovery cache when LOCALAPPDATA resolves here.
+/Microsoft/Windows/PowerShell/ModuleAnalysisCache
+
 # Screenshots are release assets: `screenshots.json` lists them, both READMEs
 # embed them, and the plugin-market entry cannot render a card without them.
 # These two rules are DEFENSIVE, not load-bearing today: nothing above matches

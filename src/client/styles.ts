@@ -488,6 +488,17 @@ export const DOUBAO_CARD_CSS = `
 }
 
 /* ---- Models search, filters & 2-col grid ---- */
+.dbq-image-text-model {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.dbq-image-text-model select {
+  appearance: auto;
+  max-width: 100%;
+  min-width: 0;
+  padding: 5px 8px;
+  text-overflow: ellipsis;
+}
 .dbq-search-wrap {
   position: relative;
   display: flex;
@@ -874,10 +885,18 @@ export const DOUBAO_CARD_CSS = `
   position: relative;
   display: inline-flex;
   align-items: center;
-  flex: none;
+  min-width: 0;
+  max-width: 100%;
+}
+.dbq-rate-trigger-text {
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 .dbq-rate-trigger {
   position: relative;
+  box-sizing: border-box;
+  min-width: 0;
+  max-width: min(100%, 152px);
   display: inline-flex;
   align-items: center;
   gap: 5px;
@@ -960,12 +979,16 @@ export const DOUBAO_CARD_CSS = `
 .dbq-rate-popover {
   position: fixed;
   z-index: 9999;
-  width: min(368px, calc(100vw - 24px));
-  max-height: min(560px, calc(100vh - 88px));
+  box-sizing: border-box;
+  container-type: inline-size;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  overflow-wrap: anywhere;
+  scrollbar-width: thin;
   display: flex;
   flex-direction: column;
-  gap: 9px;
-  padding: 12px;
+  gap: 8px;
+  padding: 10px;
   border-radius: var(--dsw-radius-md, 12px);
   background:
     radial-gradient(120% 90% at 0% 0%, color-mix(in srgb, var(--dsw-alias-state-business-primary, #4a9eff) 7%, transparent), transparent 55%),
@@ -977,9 +1000,23 @@ export const DOUBAO_CARD_CSS = `
   font-variant-numeric: tabular-nums;
   animation: dbq-pop-in 140ms cubic-bezier(0.16, 1, 0.3, 1);
 }
-.dbq-points-popover {
-  width: min(376px, calc(100vw - 24px));
-  max-height: min(590px, calc(100vh - 84px));
+.dbq-rate-popover * {
+  box-sizing: border-box;
+}
+.dbq-rate-popover > * {
+  flex-shrink: 0;
+}
+.dbq-rate-popover .dbq-tabs {
+  align-items: stretch;
+}
+.dbq-rate-popover .dbq-tab {
+  padding: 5px 3px;
+  white-space: normal;
+  line-height: 1.35;
+}
+.dbq-rate-popover > [role="status"] {
+  max-height: 4.5em;
+  overflow-y: auto;
 }
 .dbq-rate-popover-head {
   display: flex;
@@ -994,11 +1031,14 @@ export const DOUBAO_CARD_CSS = `
   min-width: 0;
 }
 .dbq-rate-popover-title {
+  flex: none;
   font-weight: 650;
   font-size: 13px;
   letter-spacing: -0.01em;
 }
 .dbq-mini-plan-tag {
+  overflow: hidden;
+  text-overflow: ellipsis;
   font-size: 10.5px;
   padding: 1px 6px;
   border-radius: 999px;
@@ -1069,6 +1109,7 @@ export const DOUBAO_CARD_CSS = `
 }
 .dbq-points-hero-top {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
   gap: 8px;
@@ -1096,12 +1137,28 @@ export const DOUBAO_CARD_CSS = `
 }
 .dbq-points-hero-meta {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
-  gap: 8px;
+  gap: 2px 8px;
   font-size: 11px;
   color: var(--dsw-alias-label-tertiary, #9aa0a6);
   min-height: 14px;
+}
+.dbq-points-hero-meta > span:first-child {
+  display: flex;
+  gap: 4px;
+  min-width: 0;
+  white-space: nowrap;
+}
+.dbq-points-hero-meta > span:first-child > span,
+.dbq-rate-popover .dbq-balance-pill > span:first-child {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.dbq-rate-popover .dbq-balance-pill {
+  max-width: 100%;
 }
 .dbq-mini-cta {
   display: inline-flex;
@@ -1144,6 +1201,7 @@ export const DOUBAO_CARD_CSS = `
 
 /* ---- Mini-card body & tabs ---- */
 .dbq-mini-body {
+  flex: 1 1 auto;
   display: flex;
   flex-direction: column;
   gap: 8px;
@@ -1152,12 +1210,19 @@ export const DOUBAO_CARD_CSS = `
   scrollbar-width: thin;
   min-height: 0;
 }
+/* Scroll the content rather than compressing lists and clipping their actions. */
+.dbq-mini-body > * {
+  flex-shrink: 0;
+}
+/* When even the header and tabs need the space, scroll the whole card. */
+.dbq-rate-popover[data-compact] .dbq-mini-body {
+  flex: none;
+  overflow: visible;
+}
 .dbq-points-list {
   display: flex;
   flex-direction: column;
   gap: 6px;
-  overflow-y: auto;
-  max-height: 156px;
 }
 .dbq-points-row {
   display: flex;
@@ -1177,6 +1242,11 @@ export const DOUBAO_CARD_CSS = `
 .dbq-points-row-label {
   font-weight: 500;
   color: var(--dsw-alias-label-primary, #e6e8eb);
+}
+.dbq-points-row[data-window] .dbq-points-row-label {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 .dbq-points-row-figure {
   font-weight: 600;
@@ -1209,9 +1279,10 @@ export const DOUBAO_CARD_CSS = `
 }
 .dbq-points-usage-head {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
-  gap: 8px;
+  gap: 3px 8px;
   width: 100%;
   padding: 7px 9px;
   border: none;
@@ -1237,7 +1308,8 @@ export const DOUBAO_CARD_CSS = `
   color: var(--dsw-alias-label-tertiary, #9aa0a6);
 }
 .dbq-points-usage-summary {
-  flex: none;
+  max-width: 100%;
+  overflow-wrap: anywhere;
   font-size: 11px;
   font-variant-numeric: tabular-nums;
   color: var(--dsw-alias-label-tertiary, #9aa0a6);
@@ -1256,8 +1328,11 @@ export const DOUBAO_CARD_CSS = `
 .dbq-points-usage-chip {
   display: inline-flex;
   align-items: center;
+  max-width: 100%;
+  box-sizing: border-box;
+  overflow-wrap: anywhere;
   padding: 1px 6px;
-  border-radius: 999px;
+  border-radius: 9px;
   font-size: 10.5px;
   line-height: 16px;
   color: var(--dsw-alias-label-secondary, #9aa0a6);
@@ -1269,7 +1344,6 @@ export const DOUBAO_CARD_CSS = `
   gap: 4px;
   max-height: 164px;
   overflow-y: auto;
-  overscroll-behavior: contain;
   scrollbar-width: thin;
 }
 .dbq-points-usage-item {
@@ -1327,6 +1401,7 @@ export const DOUBAO_CARD_CSS = `
   gap: 6px;
 }
 .dbq-points-usage-clear {
+  flex: none;
   padding: 2px 8px;
   border-radius: var(--dsw-radius-sm, 6px);
   border: 0.5px solid var(--dsw-alias-border-l4, rgba(128, 128, 128, 0.25));
@@ -1343,7 +1418,7 @@ export const DOUBAO_CARD_CSS = `
 /* ---- Mini-card Tab 2: Upstream quick capability grid ---- */
 .dbq-mini-grid {
   display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
+  grid-template-columns: repeat(auto-fit, minmax(min(140px, 100%), 1fr));
   gap: 6px;
 }
 .dbq-mini-skill-card {
@@ -1402,6 +1477,11 @@ export const DOUBAO_CARD_CSS = `
   gap: 5px;
 }
 .dbq-mini-cmd-btn {
+  flex: none;
+  max-width: 100%;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
   padding: 4px 8px;
   border-radius: 7px;
   border: 0.5px solid var(--dsw-alias-border-l3, rgba(128, 128, 128, 0.28));
@@ -1445,9 +1525,22 @@ export const DOUBAO_CARD_CSS = `
   align-items: center;
   gap: 5px;
   min-width: 0;
+  white-space: nowrap;
+}
+.dbq-mini-footer-left > span:first-child {
   overflow: hidden;
   text-overflow: ellipsis;
-  white-space: nowrap;
+}
+.dbq-mini-footer > .dbq-mini-head-left {
+  flex: none;
+}
+@container (max-width: 250px) {
+  .dbq-mini-plan-tag, .dbq-mini-footer-left > span:not(:first-child) {
+    display: none;
+  }
+  .dbq-rate-popover-head {
+    flex-wrap: wrap;
+  }
 }
 .dbq-rate-popover-note {
   font-size: 10.5px;
@@ -1457,7 +1550,15 @@ export const DOUBAO_CARD_CSS = `
 
 /* ---- L3 Conditional Context Banner (conversation.input.above) ---- */
 .dbq-banner {
+  box-sizing: border-box;
   display: flex;
+  min-width: 0;
+  max-width: 100%;
+  overflow-wrap: anywhere;
+  max-height: 44vh;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  scrollbar-width: thin;
   flex-direction: column;
   gap: 6px;
   padding: 6px 10px;
@@ -1500,6 +1601,8 @@ export const DOUBAO_CARD_CSS = `
 }
 .dbq-banner-actions {
   display: inline-flex;
+  flex-wrap: wrap;
+  max-width: 100%;
   align-items: center;
   gap: 5px;
   flex: none;
@@ -1531,21 +1634,70 @@ export const DOUBAO_CARD_CSS = `
   color: var(--dsw-alias-state-error-primary, #f87171);
   border-color: color-mix(in srgb, var(--dsw-alias-state-error-primary, #e5534b) 38%, transparent);
 }
+.dbq-banner-btn:disabled {
+  cursor: not-allowed;
+  opacity: .55;
+}
 .dbq-banner-revise {
+  background: none;
+  padding: 0;
+  border: none;
+  box-shadow: none;
+  font: inherit;
+}
+.dbq-workflows, .dbq-workflow-field, .dbq-banner-revise {
   display: flex;
-  align-items: center;
+  flex-direction: column;
   gap: 6px;
+  min-width: 0;
+}
+.dbq-workflows {
+  flex: none;
+  padding-bottom: 10px;
+  border-bottom: 1px solid var(--dsw-alias-border-l3, #333a44);
+  font-size: 12px;
+}
+.dbq-workflow-note {
+  flex: 1 1 auto;
+  font-size: 11.5px;
+  line-height: 1.5;
+  color: var(--dsw-alias-label-secondary, #a6adb8);
 }
 .dbq-banner-input {
-  flex: 1 1 auto;
-  min-width: 140px;
-  padding: 4px 8px;
+  box-sizing: border-box;
+  width: 100%;
+  min-width: 0;
+  resize: vertical;
+  min-height: 3.8em;
+  max-height: 22vh;
+  padding: 5px 8px;
   border-radius: 6px;
   border: 1px solid var(--dsw-alias-border-l3, #333a44);
   background: var(--dsw-alias-bg-layer-1, #12151a);
   color: var(--dsw-alias-label-primary, #eef2f7);
-  font-size: 11.5px;
-  outline: none;
+  font: inherit;
+  line-height: 1.45;
+}
+.dbq-banner-input:focus-visible, .dbq-workflow-output:focus-visible {
+  outline: 2px solid var(--dsw-alias-state-business-primary, #4a9eff);
+  outline-offset: -2px;
+}
+.dbq-banner > * { flex-shrink: 0; }
+.dbq-workflow-output {
+  min-width: 0;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  overflow-y: auto;
+  max-height: 22vh;
+  padding: 6px 8px;
+  border-radius: 6px;
+  background: var(--dsw-alias-bg-layer-1, #12151a);
+  line-height: 1.55;
+  user-select: text;
+}
+.dbq-banner-row > .dbq-workflow-output { flex: 1 1 180px; }
+.dbq-workflow-output[role="alert"], .dbq-banner-revise [role="alert"] {
+  color: var(--dsw-alias-state-error-primary, #f87171);
 }
 
 /* ---- Cloud sessions list & local skill dirs & diagnostics ---- */
@@ -1597,8 +1749,6 @@ export const DOUBAO_CARD_CSS = `
   display: flex;
   flex-direction: column;
   gap: 4px;
-  max-height: 126px;
-  overflow-y: auto;
 }
 .dbq-mini-cloud-row {
   display: flex;

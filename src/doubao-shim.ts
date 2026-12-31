@@ -1,6 +1,5 @@
-import { appendFileSync, mkdirSync, writeFileSync } from 'node:fs'
-import { homedir } from 'node:os'
-import { join } from 'node:path'
+import { appendFileSync, mkdirSync } from 'node:fs'
+import { dshHomePath } from './dsh-home.ts'
 /**
  * Loopback shim for the Doubao route.
  *
@@ -39,8 +38,10 @@ import {
   ConversationStore,
   continuationDelta,
   isContinuation,
-  messageTailHash,
+  SESSION_HEADER,
+  transcriptHash,
   sessionKeyOf,
+  type SessionState,
 } from './doubao-session.ts'
 import { loadDoubaoCredentials, type DoubaoCredentials } from './doubao-auth.ts'
 import {
@@ -52,11 +53,12 @@ import {
   type ChatRequestOptions,
   type DoubaoChatResult,
   type DoubaoErrorKind,
-  type DoubaoImage,
   type StreamCallbacks,
 } from './doubao-types.ts'
-import { cliChat, liveCliModels } from './doubao-cli-upstream.ts'
-import { collectImageReferences, formatImageNote, hasImageBlocks, stageImageInputs } from './doubao-image-input.ts'
+import { CLI_CHAT_TIMEOUT_MS, cliChat, liveCliModels } from './doubao-cli-upstream.ts'
+import { isRunCodeNotFound, ptcReplyText, ptcUnavailableError } from './doubao-cli-transport.ts'
+import { MAX_NON_IMAGE_BODY_BYTES, REQUEST_IMAGE_BUDGETS } from './doubao-image-budget.ts'
+import { collectImageReferences, formatImageNote, hasImageBlocks, imageRequestBudgetError, stageImageInputs } from './doubao-image-input.ts'
 import {
   describeQuotaExhaustion,
   fetchQuota,
@@ -66,28 +68,35 @@ import {
 import {
   DOUBAO_IMAGE_MODEL_ID,
   findDoubaoModel,
-  type DoubaoSkillName,
   type DoubaoModelInfo,
 } from './doubao-catalog.ts'
 import {
   buildToolContract,
+  isPtcToolSet,
+  PTC_TOOL_NOTE,
   parseToolCalls,
   toolResultAsText,
-  type EmulatedToolCall,
   type InboundTool,
 } from './doubao-tools.ts'
-import { resolveChatUsage, type TokenizableToolCall } from './doubao-tokens.ts'
-import { getPointsUsageLedger } from './doubao-points-ledger.ts'
+import { resolveChatUsage, type TokenizableMessage } from './doubao-tokens.ts'
+import { openCompletionStream } from './doubao-stream.ts'
+import { createRequestLifecycle } from './doubao-response-lifecycle.ts'
+import { imageMarkdownLocalWithArtifacts } from './doubao-image-delivery.ts'
+import { getDoubaoTaskTracker, type DoubaoTaskHandle, type DoubaoTaskTracker } from './doubao-tasks.ts'
+import { turnPreflight } from './doubao-turn-meter.ts'
+import { getPointsUsageLedger, type PointsCallHandle } from './doubao-points-ledger.ts'
 import { DoubaoStatsTracker, type DoubaoStatsView } from './doubao-stats.ts'
+
+export { createRequestLifecycle }
 
 /** Hostnames the inbound half will accept. */
 const LOOPBACK_HOSTS = new Set(['127.0.0.1', 'localhost', '[::1]'])
 
-/** Cap on an inbound chat body. Doubao replies are short; anything larger is abuse. */
-const MAX_BODY_BYTES = 4 * 1024 * 1024
+/** Absolute wire ceiling. Only inline Base64 can use the extra space (checked after parsing). */
+const MAX_BODY_BYTES = MAX_NON_IMAGE_BODY_BYTES + REQUEST_IMAGE_BUDGETS.maxRequestImageBytes
 
-/** Streaming idle ceiling while one read is outstanding. */
-export const DOUBAO_STREAM_IDLE_TIMEOUT_MS = 1_800_000
+/** Default upstream idle budget, shared with CLI and ACP. */
+export const DOUBAO_STREAM_IDLE_TIMEOUT_MS = CLI_CHAT_TIMEOUT_MS
 /** SSE comment heartbeat interval while waiting for upstream generation. */
 const SSE_HEARTBEAT_INTERVAL_MS = 15_000
 
@@ -190,6 +199,8 @@ export interface DoubaoShim {
   stats(): DoubaoStatsView
   /** Clear accumulated runtime session & token statistics. */
   resetStats(): void
+  /** Cancel only this listener's turns and forget all remote thread ids. */
+  resetSessions(): void
   /** Release the port. */
   close(): Promise<void>
 }
@@ -197,22 +208,14 @@ export interface DoubaoShim {
 /** Minimal OpenAI chat request shape the shim accepts. */
 interface InboundChatRequest {
   model?: string
-  messages?: Array<{
-    role?: string
-    content?: unknown
-    /** Present on `role: "tool"` messages. */
-    tool_call_id?: string
-    name?: string
-    /** Historical assistant tool calls echoed back by OpenAI clients. */
-    tool_calls?: TokenizableToolCall[]
-  }>
+  messages?: TokenizableMessage[]
   stream?: boolean
   stream_options?: {
     include_usage?: boolean
   }
   /**
    * Thinking level as spelled by the adapter's `thinkingLevelMap`
-   * (minimal | low | medium | high, or null for off).
+   * (none | minimal | low | mid | high | xhigh | max).
    */
   reasoning_effort?: string | null
   /**
@@ -222,29 +225,18 @@ interface InboundChatRequest {
   tools?: InboundTool[]
 }
 
-/**
- * Translate the adapter's thinking-level spelling into a Doubao level id.
- *
- * The adapter already speaks catalog ids, and those are the same five the client
- * menu offers (低 / 中 / 高 / 极高 / 最高), so this is mostly a passthrough — but
- * pi-ai's own spellings can still arrive from a hand-written request, and those
- * collapse onto the nearest Doubao rung: `minimal` means 低, `medium` means 中.
- * An unrecognised or absent value leaves the default in place.
- */
-function toDoubaoLevel(
-  spelling: string | null | undefined,
-): 'low' | 'mid' | 'high' | 'xhigh' | 'max' | undefined {
+/** Preserve named CLI levels; pi-ai 'medium' and the catalog's 'mid' are the same level. */
+function toDoubaoLevel(spelling: string | null | undefined): ChatRequestOptions['reasoningLevel'] {
   switch (spelling) {
-    case 'minimal':
-    case 'low':    return 'low'
-    case 'mid':
     case 'medium': return 'mid'
-    case 'high':   return 'high'
-    // Declared by the client menu for DeepSeek / Kimi / 2.1 Max. They used to be
-    // clamped to 高 here, which made the top two rungs of those models unreachable.
-    case 'xhigh':  return 'xhigh'
-    case 'max':    return 'max'
-    default:       return undefined
+    case 'none':
+    case 'minimal':
+    case 'low':
+    case 'mid':
+    case 'high':
+    case 'xhigh':
+    case 'max': return spelling
+    default: return undefined
   }
 }
 
@@ -264,7 +256,7 @@ function describeRequestedModel(key: string | undefined, catalog: readonly Douba
   unknown?: boolean
 } {
   if (key === undefined) {
-    const fallback = findDoubaoModel(undefined)
+    const fallback = findDoubaoModel(undefined, catalog)
     return { name: fallback.name, item_key: fallback.id }
   }
   // `known` means "this release has a display name for it", which is a narrower
@@ -288,16 +280,10 @@ export function requestOptions(
     reasoning_effort?: string | null | undefined
   },
   _catalog: readonly DoubaoModelInfo[] = liveCliModels(),
-): {
-  modelKey?: string
-  reasoningLevel?: 'low' | 'mid' | 'high' | 'xhigh' | 'max'
-  skill?: DoubaoSkillName
-} {
+): Pick<ChatRequestOptions, 'modelKey' | 'reasoningLevel' | 'skill'> {
   if (isImageModel(parsed.model)) {
-    return {
-      modelKey: '9',
-      skill: 'imageGen',
-    }
+    // The alias selects a capability. The mounted runtime owns its text model.
+    return { skill: 'imageGen' }
   }
   const level = toDoubaoLevel(parsed.reasoning_effort)
   return {
@@ -306,73 +292,7 @@ export function requestOptions(
   }
 }
 
-/**
- * Render generated images as Markdown so they survive a text-only transport.
- *
- * The OpenAI surface pi-ai speaks has no image part on the assistant side, so
- * the URL in text is what reaches the user — and it is also what makes the
- * Harness able to download the file afterwards.
- */
-export function imageMarkdown(images: readonly DoubaoImage[]): string {
-  if (images.length === 0) return ''
-  return images
-    .map((image, i) => `![豆包生图 ${i + 1}](${markdownSafeUrl(image.url)})`)
-    .join('\n\n')
-}
-
-/**
- * IMAGEGEN_LOCAL_FILE: download the picture and reference it locally.
- *
- * The Harness renders local files reliably; a signed CDN URL in Markdown shows
- * up as 「图片无法预览」 (the `~tplv-…` segment breaks link parsing and the
- * origin may be blocked). Saving the bytes next to the session sidesteps both.
- *
- * Returns Markdown with the local path, or the remote URL when the download
- * fails — a broken preview is better than a missing picture.
- */
-export async function imageMarkdownLocal(images: readonly DoubaoImage[]): Promise<string> {
-  if (images.length === 0) return ''
-  const dir = join(homedir(), '.dsh', 'doubao-images')
-  const parts: string[] = []
-  for (const [i, image] of images.entries()) {
-    const fallback = `![豆包生图 ${i + 1}](${markdownSafeUrl(image.url)})`
-    try {
-      const res = await fetch(image.url)
-      if (!res.ok) {
-        parts.push(fallback)
-        continue
-      }
-      const buf = Buffer.from(await res.arrayBuffer())
-      mkdirSync(dir, { recursive: true })
-      const stamp = new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19)
-      const file = join(dir, `doubao-${stamp}-${i + 1}.png`)
-      writeFileSync(file, buf)
-      parts.push(`![豆包生图 ${i + 1}](${file.replace(/\\/g, '/')})`)
-    } catch {
-      parts.push(fallback)
-    }
-  }
-  return parts.join('\n\n')
-}
-
-/**
- * IMAGEGEN_URL_SAFE: make a CDN URL survive Markdown link parsing.
- *
- * Doubao's signed URLs carry `~tplv-…` and `x-signature=…%3D`. A bare `~` is the
- * strikethrough marker, so the link breaks and the Harness renders
- * 「图片无法预览：*」 instead of the picture. Percent-encoding the path segment
- * keeps the bytes identical while removing the ambiguous characters.
- */
-function markdownSafeUrl(raw: string): string {
-  if (typeof raw !== 'string' || raw === '') return ''
-  // Split query off so its separators are not re-encoded.
-  const q = raw.indexOf('?')
-  const path = q === -1 ? raw : raw.slice(0, q)
-  const query = q === -1 ? '' : raw.slice(q)
-  const safePath = path.replace(/~/g, '%7E').replace(/\(/g, '%28').replace(/\)/g, '%29')
-  const safeQuery = query.replace(/\(/g, '%28').replace(/\)/g, '%29')
-  return safePath + safeQuery
-}
+export { imageMarkdown, imageMarkdownLocal } from './doubao-image-delivery.ts'
 
 /**
  * Flatten pi-ai's text content shapes (string | block array) into plain text.
@@ -429,8 +349,8 @@ function isImageModel(model: string | undefined): boolean {
  * therefore picked up a `<system-reminder>` block, and Doubao drew that text
  * into the picture — the reported "turn 1 step 1 / tup / tun" artefacts.
  *
- * A picture description is short and plain, so a message qualifies only when it
- * is bounded in length and carries no known marker or XML-ish wrapper.
+ * Skip known markers and XML-ish wrappers. Length alone cannot identify a
+ * framework message: a detailed description can be longer than the CLI budget.
  */
 const FRAMEWORK_MARKERS = [
   'Current runtime context',
@@ -451,7 +371,7 @@ const FRAMEWORK_MARKERS = [
   'You are an AI agent powered by',
 ]
 
-/** Anything longer than this is machine context, not a picture request. */
+/** Clip the selected description without switching to a different turn. */
 const MAX_IMAGE_PROMPT_CHARS = 2000
 
 function stripInjectedBlocks(text: string): string {
@@ -485,7 +405,6 @@ export function buildImageTurnInput(
   outgoing: ReadonlyArray<{ role?: string; content?: unknown; name?: string }>,
 ): ImageTurnInput {
   const source = all.length > 0 ? all : outgoing
-  let fallback: ImageTurnInput = { prompt: '', referenceImages: [] }
   for (let i = source.length - 1; i >= 0; i -= 1) {
     const message = source[i]
     if (message === undefined) continue
@@ -497,14 +416,9 @@ export function buildImageTurnInput(
     const cleanText = looksLikeFramework(text) ? '' : text
     if (cleanText === '' && referenceImages.length === 0) continue
     const effectiveText = cleanText !== '' ? cleanText : DEFAULT_REFERENCE_IMAGE_PROMPT
-    if (effectiveText.length <= MAX_IMAGE_PROMPT_CHARS) {
-      return { prompt: effectiveText, referenceImages }
-    }
-    if (fallback.prompt === '') {
-      fallback = { prompt: effectiveText.slice(0, MAX_IMAGE_PROMPT_CHARS), referenceImages }
-    }
+    return { prompt: effectiveText.slice(0, MAX_IMAGE_PROMPT_CHARS), referenceImages }
   }
-  return fallback
+  return { prompt: '', referenceImages: [] }
 }
 
 export function buildImagePrompt(
@@ -514,26 +428,22 @@ export function buildImagePrompt(
   return buildImageTurnInput(all, outgoing).prompt
 }
 
-export function buildPrompt(
-  messages: Array<{
-    role?: string
-    content?: unknown
-    name?: string
-    tool_calls?: TokenizableToolCall[]
-  }> | undefined,
-): string {
-  if (!Array.isArray(messages) || messages.length === 0) return ''
+/** Render before measuring or truncating: image bytes never belong in prompt text. */
+function promptContent(content: unknown): string {
+  const text = flattenContent(content)
+  const note = formatImageNote(stageImageInputs(content))
+  if (!note) return text
+  return text.trim() ? `${text}\n\n${note}` : note
+}
+
+export function buildPrompt(messages: readonly TokenizableMessage[] | undefined): string {
+  if (!messages?.length) return ''
   const turns: string[] = []
   for (const message of messages) {
-    const rawText = flattenContent(message.content)
-    // Stage any image blocks to files inside the CLI workspace and tell the model
-    // to read them with its own Read tool. Pure-image turns (no caption) still
-    // produce a non-empty prompt through `imageNote`.
-    const imageNote = formatImageNote(stageImageInputs(message.content))
-    const text = imageNote === '' ? rawText : rawText.trim() !== '' ? `${rawText}\n\n${imageNote}` : imageNote
+    const text = promptContent(message.content)
     const role = message.role ?? 'user'
     if (role === 'tool') {
-      if (text) turns.push(toolResultAsText(message.name, clipOversizedToolOutput(text)))
+      turns.push(toolResultAsText(message.name, clipOversizedToolOutput(text)))
       continue
     }
     // Replay an assistant turn that carried tool calls back into the prompt as
@@ -670,7 +580,7 @@ export function fitPromptToByteBudget<T extends { role?: string; content?: unkno
 
   // Even the single last message is over budget: cut its head, keep the tail.
   const last = messages[n - 1]!
-  const text = typeof last.content === 'string' ? last.content : JSON.stringify(last.content ?? '')
+  const text = promptContent(last.content)
   const bCap = Math.max(64, byteBudget - 128)
   const cCap = Math.max(64, cpBudget - 128)
   let lLo = 0
@@ -732,78 +642,28 @@ function slimHistoricalToolResults<T extends { role?: string; content?: unknown 
   })
 }
 
-function logRejectedToolCalls(modelId: string, reasons: readonly string[], rawLength: number): void {
-  if (process.env.DSH_DOUBAO_DEBUG_TOOLS !== '1' || reasons.length === 0) return
+function appendDebugLog(file: string, line: string): void {
   try {
-    const line = JSON.stringify({
-      at: new Date().toISOString(),
-      model: modelId,
-      rawLength,
-      reasons,
-    }) + '\n'
-    appendFileSync(join(homedir(), '.dsh', 'doubao-tool-reject.log'), line)
+    mkdirSync(dshHomePath(), { recursive: true })
+    appendFileSync(dshHomePath(file), line, { mode: 0o600 })
   } catch {
     /* diagnostics must never break the request */
   }
 }
 
-/* ------------------------------------------------------------------ *
- * Outbound stream pacing (for DSH native `sessionStats` decode TPS)
- *
- * DSH's native `sessionStats` projection computes session TPS as:
- *   sum(usage.outputTokens) / sum(assistant/message.time - firstTokenDelta.time)
- * where timestamps are `Date.now()` recorded when chunks leave our adapter.
- *
- * Doubao CLI generates text upstream and delivers it in concentrated bursts
- * (0.1–1.5s, or 1ms when tool-fence emulation coalesces the reply into one
- * SSE chunk). Feeding that straight into DSH yields absurd figures like
- * 347,000 tok/s (347 tokens / 1ms). Not reporting `outputTokens` is not an
- * option because `dsh-token-meter` and context compaction need exact usage.
- *
- * Instead we pace our SSE delta emission over a real wall-clock window sized
- * from `completionTokens` at a natural target rate (~45 tok/s): first delta
- * leaves immediately, last delta at `windowMs`, `finish`/`usage` right after.
- * DSH's measured `decodeMs` is then the true delivery window, so measured TPS
- * lands around 45–110 tok/s with zero fabricated timestamps or usage counts.
- * Pure text pacing is capped at 8s and tool-call pacing at 0.9s so agent tool
- * loops are never held up.
- * ------------------------------------------------------------------ */
-export const STREAM_TARGET_TPS = 45
-export const STREAM_MAX_TEXT_PACE_MS = 8_000
-export const STREAM_MAX_TOOL_PACE_MS = 900
-
-/** Target wall-clock window (ms) to deliver `completionTokens` smoothly. */
-export function computePacedWindowMs(completionTokens: number, hasToolCalls: boolean): number {
-  if (!Number.isFinite(completionTokens) || completionTokens <= 0) return 0
-  const targetMs = Math.round((completionTokens / STREAM_TARGET_TPS) * 1000)
-  const capMs = hasToolCalls ? STREAM_MAX_TOOL_PACE_MS : STREAM_MAX_TEXT_PACE_MS
-  return Math.max(24, Math.min(capMs, targetMs))
+function logRejectedToolCalls(modelId: string, reasons: readonly string[], rawLength: number): void {
+  if (process.env.DSH_DOUBAO_DEBUG_TOOLS !== '1' || reasons.length === 0) return
+  appendDebugLog('doubao-tool-reject.log', JSON.stringify({
+    at: new Date().toISOString(),
+    model: modelId,
+    rawLength,
+    reasons,
+  }) + '\n')
 }
 
-/** Split text into at most `maxParts` non-empty pieces on Unicode code-point boundaries. */
-export function splitTextForPacing(text: string, maxParts: number): string[] {
-  if (text === '') return []
-  const cps = Array.from(text)
-  const n = Math.max(1, Math.min(Math.floor(maxParts), cps.length))
-  if (n <= 1) return [text]
-  const per = Math.ceil(cps.length / n)
-  const out: string[] = []
-  for (let i = 0; i < cps.length; i += per) out.push(cps.slice(i, i + per).join(''))
-  return out
-}
-
-function sleepWithSignal(ms: number, signal?: AbortSignal): Promise<void> {
-  if (ms <= 0) return Promise.resolve()
-  return new Promise((resolve) => {
-    const done = (): void => {
-      clearTimeout(timer)
-      signal?.removeEventListener('abort', done)
-      resolve()
-    }
-    const timer = setTimeout(done, ms)
-    signal?.addEventListener('abort', done, { once: true })
-  })
-}
+export {
+  computePacedWindowMs, splitTextForPacing, STREAM_TARGET_TPS, STREAM_MAX_TEXT_PACE_MS, STREAM_MAX_TOOL_PACE_MS,
+} from './doubao-stream.ts'
 
 export interface DoubaoShimOptions {
   /** Resolve credentials per request, so a re-login is picked up without a restart. */
@@ -817,6 +677,11 @@ export interface DoubaoShimOptions {
   toolEmulation?: () => boolean
   /** Optional shared stats tracker; defaults to a per-shim instance. */
   stats?: DoubaoStatsTracker
+  tasks?: DoubaoTaskTracker
+  /** Separate from resume: a single host session may create many cloud branches. */
+  beginCloudSession?: (hostKey: string, turn: AbortSignal) => SessionState['pendingCloudLink']
+  /** Plugin-owned CLI transport with its own queue-aware idle watchdog. */
+  cliRuntime?: { chat: typeof cliChat }
   /**
    * Upstream model turn implementation. Defaults to official Doubao CLI (`cliChat`).
    */
@@ -911,6 +776,9 @@ export function errorCodeFor(kind: DoubaoErrorKind, retryable: boolean): string 
 
 /** Both response formats must agree on whether the host can repeat a turn. */
 function hostFailure(error: unknown) {
+  if ((error as Error)?.name === 'AbortError') {
+    return { kind: 'upstream', status: 400, code: 'DOUBAO_CANCELLED', message: '已取消豆包任务。' }
+  }
   const kind = error instanceof DoubaoUpstreamError ? classifyDoubaoFailure(error) : 'network'
   if (kind === 'upstream' && error instanceof DoubaoUpstreamError &&
       (error.local || error.httpStatus === 429)) {
@@ -922,78 +790,31 @@ function hostFailure(error: unknown) {
   return { kind, status: KIND_STATUS[kind], code: errorCodeFor(kind, retryable), message }
 }
 
-/**
- * Per-request cancellation and liveness.
- *
- * Two failures share one root cause: nothing ever told the upstream turn to
- * stop. A client that hung up (Stop button, window closed, Harness shutting
- * down) left Doubao generating for minutes — spending quota on an answer nobody
- * would read — and a stream that went silent held the request open with no way
- * out. Both end in `signal` being aborted, which reaches the socket through
- * `fetch`, not just our side of it.
- *
- * `release` is wired to the response's own terminal events so every exit path
- * (finished, failed, client gone) tears the watchdog down without each branch
- * having to remember.
- */
-export function createRequestLifecycle(
-  res: ServerResponse,
-  options: { idleMs?: number } = {},
-): { signal: AbortSignal; onActivity: () => void; clientGone: () => boolean; release: () => void } {
-  let idleMs = options.idleMs ?? DOUBAO_STREAM_IDLE_TIMEOUT_MS
-  if (options.idleMs === undefined && process.env.DSH_DOUBAO_IDLE_TIMEOUT_MS !== undefined) {
-    const n = Number(process.env.DSH_DOUBAO_IDLE_TIMEOUT_MS)
-    if (Number.isFinite(n) && n >= 0) idleMs = Math.round(n)
-  }
-  const abort = new AbortController()
-  let gone = false
-  const onClose = (): void => {
-    // `close` also fires after a normal end; only a close before the response
-    // finished means the caller left.
-    if (res.writableEnded) return
-    gone = true
-    abort.abort()
-  }
-  res.on('close', onClose)
-  let timer: ReturnType<typeof setTimeout> | undefined
-  const disarm = (): void => {
-    if (timer !== undefined) clearTimeout(timer)
-    timer = undefined
-  }
-  /** Reset the watchdog: an upstream delta is proof of life. */
-  const onActivity = (): void => {
-    disarm()
-    if (idleMs <= 0) return
-    timer = setTimeout(() => {
-      abort.abort(new Error(
-        `豆包 ${Math.round(idleMs / 1000)} 秒内没有返回任何数据，已中止本次请求。`,
-      ))
-    }, idleMs)
-    timer.unref?.()
-  }
-  const release = (): void => {
-    disarm()
-    res.off('close', onClose)
-  }
-  res.once('finish', release)
-  res.once('close', release)
-  onActivity()
-  return { signal: abort.signal, onActivity, clientGone: () => gone, release }
-}
-
 export function createDoubaoShim(options: DoubaoShimOptions = {}): DoubaoShim {
   const resolveCredentials = options.resolveCredentials ?? loadDoubaoCredentials
-  const chatImpl = options.chatImpl ?? cliChat
+  const chatImpl = options.chatImpl ?? options.cliRuntime?.chat ?? cliChat
+  const managedCli = !options.chatImpl || options.chatImpl === cliChat
+  const tasks = options.tasks ?? getDoubaoTaskTracker()
   const modelsProvider = options.modelsProvider ?? liveCliModels
 
   /**
-   * Doubao conversation ids by transcript opening.
+   * Doubao conversation ids by host session (or opening for legacy callers).
    *
    * The Harness resends the whole transcript every turn, so continuity has to be
    * inferred; see `doubao-session.ts` for the rule and why it is conservative.
    * Kept per shim (i.e. per host process) — a restart simply starts new threads.
    */
   const sessions = new ConversationStore()
+  const pendingTurns = new Map<string, ServerResponse>()
+  const activeTurns = new Set<DoubaoTaskHandle>()
+  let accountVersion = 0
+  function resetSessions(): void {
+    ++accountVersion
+    sessions.clear()
+    pendingTurns.clear()
+    for (const task of activeTurns) task.cancel()
+    activeTurns.clear()
+  }
   const statsTracker = options.stats ?? new DoubaoStatsTracker()
 
   /** Prompt-level tool calling; ON by default so Doubao can drive local tools. */
@@ -1017,26 +838,22 @@ export function createDoubaoShim(options: DoubaoShimOptions = {}): DoubaoShim {
     return timingSafeEqual(a, b)
   }
 
-  /** Read a size-capped request body. Rejects over-limit and wrong content types. */
-  function readBody(req: IncomingMessage): Promise<Buffer | undefined> {
-    return new Promise((resolve) => {
-      const chunks: Buffer[] = []
-      let size = 0
-      let aborted = false
-      req.on('data', (chunk: Buffer) => {
-        if (aborted) return
-        size += chunk.length
-        if (size > MAX_BODY_BYTES) {
-          aborted = true
-          resolve(undefined)
-          req.destroy()
-          return
-        }
-        chunks.push(chunk)
-      })
-      req.on('end', () => { if (!aborted) resolve(Buffer.concat(chunks)) })
-      req.on('error', () => { if (!aborted) resolve(undefined) })
-    })
+  /** Stop buffering as soon as the limit is known, but keep the socket alive for the 413. */
+  async function readBody(req: IncomingMessage): Promise<Buffer | undefined> {
+    if (Number(req.headers['content-length']) > MAX_BODY_BYTES) return undefined
+    const chunks: Buffer[] = []
+    let size = 0
+    for await (const chunk of req.iterator({ destroyOnReturn: false })) {
+      size += chunk.length
+      if (size > MAX_BODY_BYTES) return undefined
+      chunks.push(chunk)
+    }
+    return Buffer.concat(chunks, size)
+  }
+
+  function rejectLargeBody(res: ServerResponse, message: string): void {
+    res.setHeader('x-should-retry', 'false')
+    writeOpenAIError(res, 413, 'payload_too_large', message)
   }
 
   const server: Server = createServer((req, res) => {
@@ -1048,307 +865,32 @@ export function createDoubaoShim(options: DoubaoShimOptions = {}): DoubaoShim {
     server.once('error', reject)
   })
 
-  // Loopback only, ephemeral port.
+  // The caller may not request the URL until after a failed listen. Observe
+  // the rejection now, but let baseUrl() propagate the original socket error.
+  void ready.catch(() => {})
   server.listen(0, '127.0.0.1')
 
   const baseUrl = async (): Promise<string> => {
-    await ready.catch(() => {})
-    const address = server.address()
-    if (address === null || typeof address === 'string') {
-      throw new Error('doubao shim has no listening address')
-    }
-    return `http://127.0.0.1:${address.port}`
+    await ready
+    const url = baseUrlSync()
+    if (!url) throw new Error('doubao shim has no listening address')
+    return url
   }
 
-/** Translate one Doubao failure into the OpenAI error envelope pi-ai expects. */
+  /** Translate one Doubao failure into the OpenAI error envelope pi-ai expects. */
   function writeFailure(res: ServerResponse, error: unknown): void {
     // A socket that already went away must not be written to: the client asked
     // for nothing and the write only produces EPIPE noise.
-    if (res.writableEnded || res.destroyed) return
+    if (res.writableEnded || res.destroyed || res.socket?.destroyed) return
     const { status, code, message } = hostFailure(error)
     if (!res.headersSent) res.setHeader('x-should-retry', 'false')
     writeOpenAIError(res, status, code, message)
   }
 
-  /** Stream a completion as OpenAI SSE chunks. */
-  /**
-   * Stream one completion back as OpenAI-shaped SSE chunks.
-   *
-   * `parsed` is needed for the model and thinking level: the prompt alone says
-   * nothing about which of them the caller picked.
-   *
-   * `emulate` switches the reply handling: instead of forwarding text deltas as
-   * they arrive, the whole turn is collected and the tool fence is parsed out.
-   * Streaming a fence cannot work — the call is only knowable once its JSON is
-   * complete — and an emulated turn is slow enough (~11.5s measured) that
-   * losing incrementality costs nothing a user would notice.
-   */
-  async function streamCompletion(
-    res: ServerResponse,
-    prompt: string,
-    parsed: InboundChatRequest,
-    upstreamOptions: ChatRequestOptions,
-    remember: (conversationId: string | undefined) => void,
-    forget: () => void,
-    emulate: boolean,
-    lifecycle: {
-      /** Aborted when the client went away or the stream went silent. */
-      signal: AbortSignal
-      /** Called on every upstream delta, to reset the idle watchdog. */
-      onActivity: () => void
-      /** True when the request's client disconnected before we finished. */
-      clientGone: () => boolean
-    },
-    accounting: {
-      modelId: string
-      modelName?: string
-      sessionKey: string | undefined
-      isContinuationTurn: boolean
-      cachedPrefixMessages: number
-      emulatedContractText: string
-    },
-  ): Promise<void> {
-    res.writeHead(200, {
-      'content-type': 'text/event-stream; charset=utf-8',
-      'cache-control': 'no-cache',
-      connection: 'keep-alive',
-    })
-
-    const chunkId = `doubao-${randomBytes(8).toString('hex')}`
-    const created = Math.floor(Date.now() / 1000)
-    const chatStartedAt = Date.now()
-    let firstTokenAt: number | null = null
-    let modelDurationMs = 0
-    const ledgerProbe = getPointsUsageLedger().begin({
-      model: accounting.modelId,
-      modelName: accounting.modelName ?? accounting.modelId,
-    })
-    const markFirstToken = (): void => {
-      if (firstTokenAt === null) firstTokenAt = Date.now()
-    }
-
-    const sendRaw = (payload: unknown): void => {
-      if (!res.writableEnded && !res.destroyed) {
-        res.write(`data: ${JSON.stringify(payload)}\n\n`)
-      }
-    }
-    const sendChunk = (payload: { choices: unknown[]; usage?: unknown }): void => {
-      sendRaw({
-        id: chunkId,
-        object: 'chat.completion.chunk',
-        created,
-        model: accounting.modelId,
-        ...payload,
-      })
-    }
-
-    let roleSent = false
-    const streamedTextParts: string[] = []
-    const streamedThoughtParts: string[] = []
-    const callOnce = (options: ChatRequestOptions): Promise<DoubaoChatResult> =>
-      chatImpl(prompt, {
-        ...options,
-        signal: lifecycle.signal,
-        callbacks: {
-          onThinking: (delta) => {
-            lifecycle.onActivity()
-            if (delta !== '') streamedThoughtParts.push(delta)
-          },
-          onText: (delta) => {
-            lifecycle.onActivity()
-            if (delta !== '') streamedTextParts.push(delta)
-          },
-          onActivity: () => {
-            lifecycle.onActivity()
-          },
-        },
-      })
-    try {
-      let result: DoubaoChatResult
-      const heartbeat = setInterval(() => {
-        if (!res.writableEnded && !res.destroyed) {
-          res.write(': keepalive\n\n')
-        }
-      }, SSE_HEARTBEAT_INTERVAL_MS)
-      heartbeat.unref?.()
-      try {
-        result = await callOnce(upstreamOptions)
-      } catch (error) {
-        // Forget a rejected thread for the next turn. Never replay this one.
-        const explained = await explainQuotaRejection(error)
-        if (accounting.isContinuationTurn && isInvalidParamFailure(explained)) forget()
-        throw overflowIfOversized(explained, prompt)
-      } finally {
-        clearInterval(heartbeat)
-      }
-      // Only a completed turn teaches us the thread id; a failed one leaves the
-      // previous mapping alone so the next attempt can still continue it.
-      modelDurationMs = Math.max(0, Date.now() - chatStartedAt)
-      remember(result.conversationId)
-      if (!roleSent) sendChunk({ choices: [{ index: 0, delta: { role: 'assistant' }, finish_reason: null }] })
-      roleSent = true
-
-      let finishReason = 'stop'
-      const streamedText = streamedTextParts.join('')
-      let visibleAnswerText = streamedText !== '' ? streamedText : result.text
-      let calls: EmulatedToolCall[] = []
-      if (emulate) {
-        const parsedCalls = parseToolCalls(result.text, parsed.tools ?? [])
-        if (parsedCalls.rejectedCalls) {
-          logRejectedToolCalls(accounting.modelId, parsedCalls.rejectionReasons ?? [], result.text.length)
-        }
-        // A 「工作任务」 turn does not answer with a fence: the server dispatches
-        // workspace commands and the tool_local responder hands back the calls it
-        // bridged. Those are already DSH calls, so they join the fenced ones
-        // instead of being dropped on the floor.
-        calls = [...parsedCalls.calls, ...(result.toolCalls ?? [])]
-        visibleAnswerText = parsedCalls.text
-        if (calls.length > 0) finishReason = 'tool_calls'
-      } else if (calls.length === 0 && result.toolCalls !== undefined && result.toolCalls.length > 0) {
-        calls = [...result.toolCalls]
-        finishReason = 'tool_calls'
-      }
-      // Generated images have no place on the OpenAI assistant side, so they are
-      // appended to the text as Markdown — which is both what the user sees and
-      // what lets the Harness fetch the file afterwards.
-      const markdown = await imageMarkdownLocal(result.images)
-      const prosePart = visibleAnswerText !== '' ? visibleAnswerText : (calls.length > 0 ? ' ' : (markdown !== '' ? '' : ' '))
-      const fullContentText = markdown !== '' ? `${prosePart}\n\n${markdown}` : prosePart
-      const reasoningForUsage = streamedThoughtParts.length > 0 ? streamedThoughtParts.join('') : result.reasoningText
-
-      const answerForUsage = [visibleAnswerText, markdown].filter((part) => part !== '').join('\n\n')
-      const usage = resolveChatUsage({
-        messages: parsed.messages ?? [],
-        ...(parsed.tools !== undefined ? { tools: parsed.tools } : {}),
-        ...(accounting.emulatedContractText !== '' ? { emulatedContractText: accounting.emulatedContractText } : {}),
-        cachedPrefixMessages: accounting.cachedPrefixMessages,
-        answerText: answerForUsage,
-        ...(reasoningForUsage !== undefined && reasoningForUsage !== '' ? { reasoningText: reasoningForUsage } : {}),
-        ...(calls.length > 0 ? { toolCalls: calls } : {}),
-      })
-
-      // Build ordered delta payloads (reasoning -> prose -> tool calls) and emit
-      // them over a measured wall-clock window so DSH's `sessionStats` decodeMs
-      // reflects real delivery time instead of a 1ms coalesced burst.
-      const windowMs = computePacedWindowMs(usage.completionTokens, calls.length > 0)
-      const deltaPayloads: Record<string, unknown>[] = []
-      const reasoningText = reasoningForUsage ?? ''
-      if (reasoningText !== '') {
-        const reasonParts = splitTextForPacing(reasoningText, Math.max(1, Math.min(12, Math.ceil(windowMs / 200))))
-        for (const piece of reasonParts) deltaPayloads.push({ reasoning_content: piece })
-      }
-      if (fullContentText !== '') {
-        const maxProseParts = Math.max(1, Math.min(24, Math.ceil(Math.max(60, windowMs) / 140)))
-        for (const piece of splitTextForPacing(fullContentText, maxProseParts)) {
-          deltaPayloads.push({ content: piece })
-        }
-      }
-      calls.forEach((call: EmulatedToolCall, index: number) => {
-        deltaPayloads.push({
-          tool_calls: [{
-            index,
-            id: call.id,
-            type: 'function',
-            function: { name: call.name, arguments: call.arguments },
-          }],
-        })
-      })
-
-      const windowStart = Date.now()
-      for (let i = 0; i < deltaPayloads.length; i++) {
-        if (i > 0 && windowMs > 0) {
-          const targetAt = windowStart + Math.round((windowMs * i) / (deltaPayloads.length - 1))
-          await sleepWithSignal(Math.max(0, targetAt - Date.now()), lifecycle.signal)
-          if (lifecycle.signal.aborted || lifecycle.clientGone()) {
-            ledgerProbe.discard()
-            if (!res.writableEnded) res.end()
-            return
-          }
-        }
-        markFirstToken()
-        sendChunk({ choices: [{ index: 0, delta: deltaPayloads[i], finish_reason: null }] })
-      }
-
-      // Hold `finish` until the target window closes so the host's message
-      // append timestamp (`event.time`) lands on `firstToken + windowMs`.
-      if (windowMs > 0 && deltaPayloads.length > 0) {
-        const remainMs = windowStart + windowMs - Date.now()
-        if (remainMs > 0) await sleepWithSignal(remainMs, lifecycle.signal)
-      }
-      if (lifecycle.signal.aborted || lifecycle.clientGone()) {
-        ledgerProbe.discard()
-        if (!res.writableEnded) res.end()
-        return
-      }
-
-      sendChunk({ choices: [{ index: 0, delta: {}, finish_reason: finishReason }] })
-
-      const completedAt = Date.now()
-      const ttftMs = firstTokenAt === null ? null : Math.max(0, firstTokenAt - chatStartedAt)
-      const decodeMs = firstTokenAt === null ? 0 : Math.max(0, completedAt - firstTokenAt)
-      const durationMs = Math.max(0, completedAt - chatStartedAt)
-      statsTracker.recordSuccess({
-        model: accounting.modelId,
-        ...(accounting.sessionKey !== undefined ? { sessionKey: accounting.sessionKey } : {}),
-        stream: true,
-        continuation: accounting.isContinuationTurn,
-        usage,
-        ttftMs,
-        durationMs,
-        decodeMs,
-        ...(result.telemetry?.contextWindowUsage !== undefined
-          ? { upstreamContextWindow: result.telemetry.contextWindowUsage }
-          : {}),
-        ...(result.telemetry?.firstPacketCostMs !== undefined
-          ? { upstreamFirstPacketMs: result.telemetry.firstPacketCostMs }
-          : {}),
-        ...(result.telemetry?.ackCostMs !== undefined
-          ? { upstreamAckMs: result.telemetry.ackCostMs }
-          : {}),
-        now: completedAt,
-      })
-
-      if (parsed.stream_options?.include_usage !== false) {
-        sendChunk({ choices: [], usage: usage.openai })
-      }
-      if (!res.writableEnded) {
-        res.write('data: [DONE]\n\n')
-        res.end()
-      }
-      // Non-blocking background measurement: never delays response completion or TPS.
-      void ledgerProbe.complete({
-        inputTokens: usage.promptTokens,
-        outputTokens: usage.completionTokens,
-        durationMs: modelDurationMs,
-      })
-    } catch (error) {
-      ledgerProbe.discard()
-      statsTracker.recordFailure({
-        model: accounting.modelId,
-        durationMs: Math.max(0, Date.now() - chatStartedAt),
-      })
-      const { kind, code, message } = hostFailure(error)
-      // A thread the server no longer knows must not be retried forever: drop it
-      // so the NEXT turn opens a fresh conversation instead of failing the same
-      // way for the next 30 minutes.
-      if (kind === 'session_dead') {
-        forget()
-      }
-      // The client hung up (Stop button, window closed, Harness shutting down).
-      // Nothing to report and nobody listening — writing here only produces
-      // EPIPE noise, and the upstream call has already been aborted.
-      if (lifecycle.clientGone()) return
-      // The response has already begun, so the failure can only be reported
-      // inside the stream. An error chunk is what pi-ai surfaces to the user.
-      sendRaw({ error: { message, type: code, code } })
-      if (!res.writableEnded && !res.destroyed) {
-        res.write('data: [DONE]\n\n')
-        res.end()
-      }
-    }
-  }
-
   async function handle(req: IncomingMessage, res: ServerResponse): Promise<void> {
+    const version = accountVersion
+    let task: DoubaoTaskHandle | undefined
+    let key: string | undefined
     try {
       if (!hostIsLoopback(req.headers.host)) {
         writeOpenAIError(res, 403, 'host_not_allowed', 'Host header must name the loopback interface')
@@ -1420,14 +962,21 @@ export function createDoubaoShim(options: DoubaoShimOptions = {}): DoubaoShim {
         return
       }
 
-      // Cookie session is OPTIONAL here: model turns run on Doubao CLI login.
-      // Cookie is only read best-effort for the quota preflight below.
-      let credentials: DoubaoCredentials | undefined
-      try { credentials = resolveCredentials() } catch { credentials = undefined }
-
       const raw = await readBody(req)
+      // The body may have started arriving under the previous account.
+      if (version !== accountVersion) {
+        res.setHeader('x-should-retry', 'false')
+        writeOpenAIError(res, 409, 'account_changed', 'account changed during request')
+        return
+      }
       if (raw === undefined) {
-        writeOpenAIError(res, 413, 'payload_too_large', 'request body exceeds the size limit')
+        // A finite upload can drain in the background. A sender that pauses
+        // after crossing the limit must neither delay the reply nor hold a socket forever.
+        req.resume()
+        const timer = setTimeout(() => req.destroy(), 5_000)
+        timer.unref()
+        req.once('close', () => clearTimeout(timer))
+        rejectLargeBody(res, `request body exceeds ${MAX_BODY_BYTES} bytes`)
         return
       }
 
@@ -1435,18 +984,47 @@ export function createDoubaoShim(options: DoubaoShimOptions = {}): DoubaoShim {
       try {
         parsed = JSON.parse(raw.toString('utf8')) as InboundChatRequest
       } catch {
-        writeOpenAIError(res, 400, 'invalid_request', 'request body is not valid JSON')
+        if (raw.length > MAX_NON_IMAGE_BODY_BYTES) {
+          rejectLargeBody(res, `request body without valid images exceeds ${MAX_NON_IMAGE_BODY_BYTES} bytes`)
+        } else {
+          writeOpenAIError(res, 400, 'invalid_request', 'request body is not valid JSON')
+        }
+        return
+      }
+      const budgetError = imageRequestBudgetError(parsed?.messages, raw.length)
+      if (budgetError !== undefined) {
+        rejectLargeBody(res, budgetError)
         return
       }
 
       const imageModel = isImageModel(parsed.model)
-      const selectedOptions = requestOptions(parsed, modelsProvider())
+      const catalog = modelsProvider()
+      const selectedOptions = requestOptions(parsed, catalog)
 
-      const quota = await fetchQuota(credentials?.ok ? { credentials } : {})
-        .catch(() => undefined)
-      if (res.destroyed || res.writableEnded) return
+      // Order competing branches before the first asynchronous preflight.
+      const hostKey = req.headers[SESSION_HEADER]
+      key = imageModel ? undefined : typeof hostKey === 'string' && /^[a-f0-9]{32}$/.test(hostKey)
+        ? hostKey : sessionKeyOf(parsed.messages)
+      if (key !== undefined) pendingTurns.set(key, res)
+      // Disconnects must cancel the preflight as well. Its own timeout is
+      // independent of upstream silence, so arm the watchdog only at dispatch.
+      const lifecycle = createRequestLifecycle(res, {
+        deferIdle: true,
+        ...(managedCli ? { idleMs: 0 } : {}),
+      })
+      const sent = findDoubaoModel(parsed.model, catalog)
+      const scope = typeof hostKey === 'string' && /^[a-f0-9]{32}$/.test(hostKey) ? hostKey : ''
+      task = tasks.start(imageModel ? 'image' : 'chat', sent.name, lifecycle.signal, scope)
+      activeTurns.add(task)
+      const { signal } = task
+      const { onActivity } = lifecycle
+      const preflight = await turnPreflight(signal, resolveCredentials)
+      signal.throwIfAborted()
+      const { credentials, quota } = preflight
+      if (res.destroyed || res.writableEnded) { task.cancel(); return }
       if (quota?.exhausted === true && quota.error === undefined) {
         res.setHeader('x-should-retry', 'false')
+        task.fail('quota_exhausted')
         writeOpenAIError(res, 429, 'quota_exhausted', describeQuotaExhaustion(quota))
         return
       }
@@ -1457,34 +1035,27 @@ export function createDoubaoShim(options: DoubaoShimOptions = {}): DoubaoShim {
       // this turn adds. A continuation sends only that delta plus the id the
       // server issued last time; anything uncertain starts a new conversation,
       // which is the previous behaviour and never worse.
-      const sessionKey = sessionKeyOf(parsed.messages)
+      // A slow preflight can finish after a newer branch. The older turn
+      // may answer its own caller but must not consume or evict the new thread.
+      const sessionKey = key !== undefined && pendingTurns.get(key) === res ? key : undefined
       const known = sessions.get(sessionKey)
       // Image turns run standalone; text turns continue the remembered CLI thread.
       const continuing = !imageModel && isContinuation(parsed.messages, known)
-      /**
-       * What to send.
-       *
-       * `+1` accounts for the ASSISTANT reply this turn will add to the thread:
-       * the server stores both sides, while the inbound transcript we remember
-       * ends at the user message. Without it the next turn would resend last
-       * turn's answer as if it were new input.
-       */
+      // The committed prefix includes the previous assistant reply.
       const delta = continuing ? continuationDelta(parsed.messages ?? [], known) : []
-      // A transcript that grew by only an assistant message leaves nothing to
-      // send; fall back to the full prompt rather than 400-ing the request.
-      const useDelta = delta.length > 0
-      const isContinuationTurn = continuing && useDelta
-      const outgoing = useDelta ? delta : (parsed.messages ?? [])
+      const isContinuationTurn = continuing && delta.length > 0
+      const outgoing = isContinuationTurn ? delta : (parsed.messages ?? [])
       // The tool contract is appended to the prompt, so it has to be known before
       // the transcript is fitted under the byte ceiling.
       const emulate = !imageModel && emulationOn() && (parsed.tools?.length ?? 0) > 0
+      const ptc = emulate && isPtcToolSet(parsed.tools)
       const emulatedContractText = emulate ? buildToolContract(parsed.tools ?? []) : ''
       const contractHash = emulate ? contractHashOf(emulatedContractText) : undefined
       // Send the full tool schema contract only on a new thread, or when the
       // tool set changed since this thread last received a contract. Otherwise
       // the thread still holds the contract via `--resume`.
       const includeContract = emulate && (!isContinuationTurn || known?.contractHash !== contractHash)
-      const sentContractText = includeContract ? emulatedContractText : ''
+      const sentContractText = includeContract ? emulatedContractText : ptc ? PTC_TOOL_NOTE : ''
       // Hard backstop: compaction reasons in tokens against the declared window,
       // but Doubao rejects on request BYTES — and the contract is invisible to
       // the token meter. Trim the oldest turns here rather than let the turn fail.
@@ -1508,6 +1079,7 @@ export function createDoubaoShim(options: DoubaoShimOptions = {}): DoubaoShim {
         ? imageTurn.prompt
         : buildPrompt(fitted.messages)
       if (!promptBody) {
+        task.fail('invalid_request')
         writeOpenAIError(res, 400, 'invalid_request', 'no usable message content')
         return
       }
@@ -1517,8 +1089,8 @@ export function createDoubaoShim(options: DoubaoShimOptions = {}): DoubaoShim {
        * with its own server-side search skill instead). Never append tool schemas
        * to image-generation prompts, or Doubao replies in text instead of drawing.
        */
-      const prompt = includeContract
-        ? `${promptBody}${emulatedContractText}`
+      const prompt = includeContract || ptc
+        ? `${promptBody}${sentContractText}`
         : emulate
           ? `${promptBody}${buildToolContinuationNote(parsed.tools)}`
           : promptBody
@@ -1545,18 +1117,16 @@ export function createDoubaoShim(options: DoubaoShimOptions = {}): DoubaoShim {
           + `tools=${parsed.tools?.length ?? 0} emulate=${emulate} msgs=${(parsed.messages ?? []).length}\n`
           + `RAW=${raw}\n${prompt.slice(0, 2000)}\n---\n`
         process.stderr.write(line)
-        try {
-          appendFileSync(join(homedir(), '.dsh', 'doubao-prompt.log'), line)
-        } catch {
-          /* diagnostics must never break the request */
-        }
+        appendDebugLog('doubao-prompt.log', line)
       }
-      // ---- cancellation & liveness -------------------------------------
-      //
-      // Both chat paths share this: an abort reaches the upstream socket, and
-      // a stream that stops sending is given up on instead of held forever.
-      const { signal, onActivity, clientGone } = createRequestLifecycle(res)
-
+      // The CLI reports each queue exit (including retries). Claim the
+      // preflight only on the first actual dispatch, not while waiting: a
+      // cancelled waiter must not invalidate another turn's measurement.
+      const ledger = getPointsUsageLedger()
+      let ledgerProbe: PointsCallHandle | undefined
+      const startLedger = () => ledgerProbe ??= ledger.begin(
+        { model: sent.id, modelName: sent.name }, preflight,
+      )
       const upstreamOptions = {
         ...selectedOptions,
         ...((parsed.messages ?? []).some((m) => hasImageBlocks(m.content)) ? { hasImages: true } : {}),
@@ -1567,27 +1137,61 @@ export function createDoubaoShim(options: DoubaoShimOptions = {}): DoubaoShim {
         // Cancellation has to reach the socket, not just our side: without it
         // the upstream turn keeps running to completion after everyone left.
         signal,
-        // 「工作任务」 turns dispatch their local workspace commands through the
-        // tool_local responder, which can only bridge an operation onto a tool
-        // this request DECLARED. Without this the bridge sees an empty list and
-        // every task-mode file operation has to be refused.
-        ...parsed.tools === undefined ? {} : { declaredTools: parsed.tools },
+        // Disabled emulation must also disable the CLI contract and PTC diagnostics.
+        ...emulate && parsed.tools ? { declaredTools: parsed.tools } : {},
         ...isContinuationTurn ? { conversationId: known.conversationId, continueConversation: true } : {},
         ...isContinuationTurn && fallbackPrompt !== undefined ? { fallbackPrompt } : {},
         ...sessionKey !== undefined ? { sessionKey } : {},
       }
-      /** Record the thread id the server handed back, for the next turn. */
-      const remember = (conversationId: string | undefined): void => {
-        if (!imageModel && conversationId !== undefined) {
-          const msgs = parsed.messages ?? []
-          // Tail fingerprint at the last inbound message position; next turn's
-          // `messageCount - 2` points to this same index.
-          const tailHash = messageTailHash(msgs[Math.max(0, msgs.length - 1)])
-          sessions.remember(sessionKey, conversationId, msgs.length + 1, Date.now(), contractHash, tailHash)
+      // Keep both wire formats on one cancellation path. Race the signal so
+      // even a non-cooperative transport cannot hold the HTTP response open.
+      let queueMs = 0
+      let ptcJsonText = ''
+      let openingLink: SessionState['pendingCloudLink']
+      let linkedImageId: string | undefined
+      const runChat = async (callbacks?: StreamCallbacks): Promise<DoubaoChatResult> => {
+        signal.throwIfAborted()
+        const cancelled = Promise.withResolvers<never>()
+        const onAbort = () => cancelled.reject(signal.reason)
+        signal.addEventListener('abort', onAbort, { once: true })
+        let active = true
+        try {
+          const turn = chatImpl(prompt, {
+            ...upstreamOptions,
+            callbacks: {
+              onActivity,
+              ...(imageModel && openingLink && { onImageSession: async (id: string) => {
+                if (!active || signal.aborted) return
+                await openingLink?.(id)
+                linkedImageId = id
+              } }),
+              onQueueWait: ms => {
+                if (!active || signal.aborted) return
+                startLedger()
+                if (Number.isFinite(ms) && ms > 0) queueMs += ms
+              },
+              onThinking: delta => { if (active && !signal.aborted) { onActivity(); callbacks?.onThinking?.(delta) } },
+              onText: delta => {
+                if (!active || signal.aborted) return
+                onActivity()
+                if (ptc && !callbacks) ptcJsonText += delta
+                callbacks?.onText?.(delta)
+              },
+            },
+          })
+          return await Promise.race([turn, cancelled.promise])
+        } finally {
+          active = false
+          signal.removeEventListener('abort', onAbort)
+          lifecycle.stopIdle()
         }
       }
-      // Diagnosis without a debugger: which path this turn took, how much text
-      // went upstream, and whether a thread id was reused. Never logs content.
+
+      // Once submitted, the remote thread may advance even if delivery fails.
+      // Consume its old mapping now. Only the latest, fully delivered response
+      // may establish the next prefix; aborts and errors leave a cold start.
+      if (sessionKey !== undefined) sessions.forget(sessionKey)
+      let pendingCloudLink: SessionState['pendingCloudLink']
       if (process.env.DSH_DOUBAO_DEBUG_PLAN === '1') {
         process.stderr.write(
           `[plan] continuation=${isContinuationTurn} ` +
@@ -1597,133 +1201,151 @@ export function createDoubaoShim(options: DoubaoShimOptions = {}): DoubaoShim {
         )
       }
 
-      // What we actually sent upstream: the inbound id run through the
-      // catalog, so an unknown id degrades to the default instead of being
-      // echoed back as if it had been honoured.
-      const sent = findDoubaoModel(parsed.model)
       const cachedPrefixMessages = isContinuationTurn && known !== undefined ? known.messageCount : 0
 
-      if (parsed.stream === false) {
-        const chatStartedAt = Date.now()
-        const ledgerProbe = getPointsUsageLedger().begin({ model: sent.id, modelName: sent.name })
-        let result
-        try {
-          result = await chatImpl(prompt, upstreamOptions)
-        } catch (error) {
-          ledgerProbe.discard()
-          const explained = await explainQuotaRejection(error)
-          if (isContinuationTurn && isInvalidParamFailure(explained)) sessions.forget(sessionKey)
-          statsTracker.recordFailure({
-            model: sent.id,
-            durationMs: Math.max(0, Date.now() - chatStartedAt),
-          })
-          // Same relabel as the streaming path: an oversized body is the
-          // host's cue to compact, not an upstream parameter error.
-          throw overflowIfOversized(explained, prompt)
+      const stream = parsed.stream === false ? undefined : openCompletionStream(
+        res, sent.id, signal, emulate ? parsed.tools : undefined, SSE_HEARTBEAT_INTERVAL_MS,
+      )
+      const startedAt = Date.now()
+      try {
+        // Injected transports have no CLI queue and use the shim watchdog.
+        if (!managedCli) startLedger()
+        onActivity()
+        openingLink = scope ? options.beginCloudSession?.(scope, signal) : undefined
+        const result = await runChat(stream?.callbacks)
+        const returnedAt = Math.max(startedAt, Date.now())
+        signal.throwIfAborted()
+        // Only the complete reply can authorize execution. The live filter
+        // merely hid potential fences; the same parser serves both formats.
+        const rawText = result.text || stream?.rawText() || ptcJsonText
+        const parsedCalls = emulate ? parseToolCalls(rawText, parsed.tools ?? [], undefined, result.toolCalls) : undefined
+        if (parsedCalls?.rejectedCalls) {
+          logRejectedToolCalls(sent.id, parsedCalls.rejectionReasons ?? [], rawText.length)
         }
-        const completedAt = Date.now()
-        remember(result.conversationId)
-        // Same contract as the streaming path: the fence is parsed out of the
-        // visible text and becomes tool_calls, never prose the user must read.
-        const emulated = emulate
-          ? (() => {
-              const parsedCalls = parseToolCalls(result.text, parsed.tools ?? [])
-              if (parsedCalls.rejectedCalls) {
-                logRejectedToolCalls(sent.id, parsedCalls.rejectionReasons ?? [], result.text.length)
-              }
-              // Task-mode turns deliver their calls through the tool_local
-              // responder, not a fence; both are DSH calls and both must reach
-              // the harness or the turn reports work it never did.
-              return { calls: [...parsedCalls.calls, ...(result.toolCalls ?? [])], text: parsedCalls.text }
-            })()
-          : { calls: [], text: result.text }
-        const content = [
-          emulated.text,
-          result.images.length > 0 ? await imageMarkdownLocal(result.images) : '',
-        ].filter((part) => part !== '').join('\n\n')
-        const usage = resolveChatUsage({
+        const calls = parsedCalls?.calls ?? result.toolCalls?.filter(call => call.name !== 'run_code') ?? []
+        const answer = parsedCalls?.text ?? rawText
+        // Decide only after the complete tool pass and SSE reconciliation. A
+        // recovered call must never be accompanied by a suggestion to retry it.
+        const prose = stream?.reconcileText(answer) ?? answer
+        const visible = ptc && !calls.length ? ptcReplyText(prose, parsed.tools, isRunCodeNotFound(answer)) : prose
+        const reasoning = stream?.reconcileReasoning(result.reasoningText ?? '') ?? result.reasoningText ?? ''
+        const usageFor = (answerText: string) => resolveChatUsage({
           messages: parsed.messages ?? [],
           ...(parsed.tools !== undefined ? { tools: parsed.tools } : {}),
-          ...(sentContractText !== '' ? { emulatedContractText: sentContractText } : {}),
-          cachedPrefixMessages,
-          answerText: content,
-          ...(result.reasoningText !== undefined ? { reasoningText: result.reasoningText } : {}),
-          ...(emulated.calls.length > 0 ? { toolCalls: emulated.calls } : {}),
+          emulatedContractText: result.replayedHistory ? emulatedContractText : sentContractText,
+          cachedPrefixMessages: result.replayedHistory ? 0 : cachedPrefixMessages,
+          answerText,
+          ...(reasoning ? { reasoningText: reasoning } : {}),
+          ...(calls.length ? { toolCalls: calls } : {}),
         })
+        // An upstream success is billable even if linking, rendering or flushing
+        // fails. Hand off the probe once; a later delivery failure must not
+        // discard the in-flight balance read or wait for it to finish.
+        const modelMs = returnedAt - startedAt
+        const modelUsage = usageFor(visible)
+        const probe = startLedger()
+        ledgerProbe = undefined
+        void probe.complete({
+          inputTokens: modelUsage.promptTokens, outputTokens: modelUsage.completionTokens, durationMs: modelMs,
+        }).catch(() => { /* A ledger failure must never replay a successful turn. */ })
+
+        // A cold replay opens a new cloud branch. A warm continuation can only
+        // resolve a delayed ID under the original turn's consent, never opt in retroactively.
+        const link = isContinuationTurn && !result.replayedHistory ? known.pendingCloudLink : openingLink
+        if (result.localConversationId) {
+          pendingCloudLink = openingLink && link
+        } else if (openingLink && link && result.conversationId && result.conversationId !== linkedImageId
+          && (!isContinuationTurn || result.conversationId !== known.conversationId)) {
+          await link(result.conversationId)
+          signal.throwIfAborted()
+        }
+        const { markdown, artifacts } = await imageMarkdownLocalWithArtifacts(result.images, { signal })
+        signal.throwIfAborted()
+        const answerText = [visible, markdown].filter(Boolean).join('\n\n')
+        const content = answerText || ' '
+        // Local image paths belong in the wire usage, not in the model's bill.
+        const usage = markdown ? usageFor(answerText) : modelUsage
+        const toolCalls = calls.map(({ id, name, arguments: args }) => ({
+          id, type: 'function', function: { name, arguments: args },
+        }))
+        if (stream) {
+          await stream.finish(content, reasoning, toolCalls, usage, parsed.stream_options?.include_usage !== false)
+          await lifecycle.deliver(signal, () => res.end('data: [DONE]\n\n'))
+        } else {
+          await lifecycle.deliver(signal, () => writeJson(res, 200, {
+            id: 'doubao-' + returnedAt,
+            object: 'chat.completion',
+            created: Math.floor(returnedAt / 1000),
+            model: sent.id,
+            requested_model: describeRequestedModel(parsed.model, catalog),
+            choices: [{
+              index: 0,
+              message: {
+                role: 'assistant', content,
+                ...(reasoning ? { reasoning_content: reasoning } : {}),
+                ...(calls.length ? { tool_calls: toolCalls } : {}),
+              },
+              finish_reason: calls.length ? 'tool_calls' : 'stop',
+            }],
+            usage: usage.openai,
+          }))
+        }
+        signal.throwIfAborted()
+        const completedAt = Math.max(returnedAt, Date.now())
+        if (result.conversationId && sessionKey !== undefined && pendingTurns.get(sessionKey) === res) {
+          const messages = parsed.messages ?? []
+          const prefixHash = transcriptHash([...messages, { role: 'assistant', content, tool_calls: toolCalls }])
+          sessions.remember(sessionKey, result.conversationId, messages.length + 1, completedAt, contractHash, prefixHash, pendingCloudLink)
+        }
+        const firstAt = stream?.firstTokenAt
+        // CLI reports rounded monotonic waits; clamp to the observed wall time.
+        const queued = Math.min(modelMs, Math.round(queueMs))
         statsTracker.recordSuccess({
           model: sent.id,
           ...(sessionKey !== undefined ? { sessionKey } : {}),
-          stream: false,
-          continuation: isContinuationTurn,
-          usage,
-          ttftMs: null,
-          durationMs: Math.max(0, completedAt - chatStartedAt),
-          decodeMs: 0,
+          stream: !!stream, continuation: isContinuationTurn && !result.replayedHistory, usage,
+          ttftMs: firstAt === undefined ? null : Math.max(0, firstAt - startedAt),
+          durationMs: completedAt - startedAt,
+          queueMs: queued, upstreamMs: modelMs - queued, deliveryMs: completedAt - returnedAt,
+          decodeMs: firstAt === undefined ? 0 : Math.max(0, completedAt - firstAt),
           ...(result.telemetry?.contextWindowUsage !== undefined
-            ? { upstreamContextWindow: result.telemetry.contextWindowUsage }
-            : {}),
+            ? { upstreamContextWindow: result.telemetry.contextWindowUsage } : {}),
           ...(result.telemetry?.firstPacketCostMs !== undefined
-            ? { upstreamFirstPacketMs: result.telemetry.firstPacketCostMs }
-            : {}),
-          ...(result.telemetry?.ackCostMs !== undefined
-            ? { upstreamAckMs: result.telemetry.ackCostMs }
-            : {}),
+            ? { upstreamFirstPacketMs: result.telemetry.firstPacketCostMs } : {}),
+          ...(result.telemetry?.ackCostMs !== undefined ? { upstreamAckMs: result.telemetry.ackCostMs } : {}),
           now: completedAt,
         })
-        writeJson(res, 200, {
-          id: `doubao-${completedAt}`,
-          object: 'chat.completion',
-          created: Math.floor(completedAt / 1000),
-          // Doubao's reply carries no model identifier we can read back, so
-          // this field is a REQUEST-side record and nothing more. The name is
-          // repeated in `requested_model` because a bare key like "0" or
-          // "seed-lite-7b" means nothing to a reader.
-          model: sent.id,
-          requested_model: describeRequestedModel(parsed.model, modelsProvider()),
-          choices: [{
-            index: 0,
-            message: {
-              role: 'assistant',
-              content: content === '' ? ' ' : content,
-              ...(result.reasoningText !== '' ? { reasoning_content: result.reasoningText } : {}),
-              ...(emulated.calls.length > 0
-                ? {
-                    tool_calls: emulated.calls.map((call) => ({
-                      id: call.id,
-                      type: 'function',
-                      function: { name: call.name, arguments: call.arguments },
-                    })),
-                  }
-                : {}),
-            },
-            finish_reason: emulated.calls.length > 0 ? 'tool_calls' : 'stop',
-          }],
-          usage: usage.openai,
-        })
-        void ledgerProbe.complete({
-          inputTokens: usage.promptTokens,
-          outputTokens: usage.completionTokens,
-          durationMs: Math.max(0, completedAt - chatStartedAt),
-        })
-        return
+        task.complete(artifacts.length ? `${artifacts.length} file(s)` : undefined)
+      } catch (error) {
+        ledgerProbe?.discard()
+        // Prefer the original cancellation reason over a transport wrapper.
+        if (signal.aborted) error = signal.reason
+        else if (ptc && (error as Error)?.name !== 'AbortError' &&
+          (isRunCodeNotFound(error) || isRunCodeNotFound(stream?.rawText() ?? ptcJsonText))) {
+          error = ptcUnavailableError()
+        }
+        // Cancellation and lifecycle timeouts already settled the task via its signal.
+        if (!signal.aborted) task.fail(hostFailure(error).code)
+        if (version === accountVersion) {
+          statsTracker.recordFailure({ model: sent.id, durationMs: Math.max(0, Date.now() - startedAt) })
+        }
+        if (lifecycle.clientGone() || res.destroyed || res.writableEnded) return
+        const failure = overflowIfOversized(await explainQuotaRejection(error), prompt)
+        if (!stream) return writeFailure(res, failure)
+        const { code, message } = hostFailure(failure)
+        stream.fail(code, message)
+      } finally {
+        openingLink?.release?.()
+        stream?.dispose()
       }
-
-      await streamCompletion(
-        res, prompt, parsed, upstreamOptions, remember,
-        () => sessions.forget(sessionKey),
-        emulate,
-        { signal, onActivity, clientGone },
-        {
-          modelId: sent.id,
-          modelName: sent.name,
-          sessionKey,
-          isContinuationTurn,
-          cachedPrefixMessages,
-          emulatedContractText: sentContractText,
-        },
-      )
     } catch (error) {
+      if (task && !task.signal.aborted) task.fail(hostFailure(error).code)
       writeFailure(res, error)
+    } finally {
+      // Node may emit a normal close before the finish continuation runs.
+      // Keep ownership through the commit, never removing a newer branch.
+      if (key !== undefined && pendingTurns.get(key) === res) pendingTurns.delete(key)
+      if (task) activeTurns.delete(task)
     }
   }
 
@@ -1740,7 +1362,9 @@ export function createDoubaoShim(options: DoubaoShimOptions = {}): DoubaoShim {
     token: () => SHARED_SECRET,
     stats: () => statsTracker.snapshot(sessions.size),
     resetStats: () => { statsTracker.reset() },
+    resetSessions,
     async close() {
+      resetSessions()
       await ready.catch(() => {})
       // `server.close()` only stops accepting; it waits for every live
       // connection to end. An in-flight stream (or a keep-alive client between
