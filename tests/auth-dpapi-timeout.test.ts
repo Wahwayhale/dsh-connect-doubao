@@ -82,6 +82,24 @@ describe('DPAPI spawnSync timeout protection (Issue #19)', () => {
     expect(opts?.windowsHide).toBe(true)
   })
 
+  it('limits module discovery to Windows PowerShell built-ins before either helper loads Add-Type', () => {
+    const scripts: string[] = []
+    spawnSyncMock.mockImplementation((_exe: string, args: string[]) => {
+      const encoded = args.indexOf('-EncodedCommand')
+      scripts.push(encoded >= 0
+        ? Buffer.from(args[encoded + 1]!, 'base64').toString('utf16le')
+        : readFileSync(args[args.indexOf('-File') + 1]!, 'utf8'))
+      return { status: 1, stdout: '', stderr: '' }
+    })
+    expect(() => saveBrowserCredentials(pairs)).toThrow('exited with status 1')
+    expect(scripts).toHaveLength(2)
+    for (const script of scripts) {
+      const limit = script.indexOf('$env:PSModulePath = "$PSHOME\\Modules"')
+      expect(limit).toBeGreaterThanOrEqual(0)
+      expect(script.indexOf('Add-Type')).toBeGreaterThan(limit)
+    }
+  })
+
   it('reports a distinct quota timeout and caches the failure for 15s after completion', async () => {
     writeFileSync(file, Buffer.from('sealed-bytes'))
 

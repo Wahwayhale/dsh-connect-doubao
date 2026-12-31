@@ -149,6 +149,15 @@ function dpapiChildEnv(): NodeJS.ProcessEnv {
 /** One budget for a credential operation, including the optional native retry. */
 export const DPAPI_TIMEOUT_MS = 15_000
 
+// Resolve Add-Type and New-Object only in Windows PowerShell's own modules.
+// Set this inside the child: at startup PowerShell can prepend other module
+// roots, and scanning a large third-party catalog eats the DPAPI deadline.
+const DPAPI_POWERSHELL_INIT = [
+  "$ErrorActionPreference = 'Stop'",
+  "$ProgressPreference = 'SilentlyContinue'",
+  '$env:PSModulePath = "$PSHOME\\Modules"',
+]
+
 const DPAPI_OK_PREFIX = 'DSH_DPAPI_OK:'
 const BASE64_OUTPUT = /^[A-Za-z0-9+/]+={0,2}$/
 
@@ -209,9 +218,8 @@ function runDpapiHelper(args: string[], blob: Buffer, deadline: number): Buffer 
 function dpapiCallProtectedData(mode: 'protect' | 'unprotect', blob: Buffer, deadline: number): Buffer {
   const op = mode === 'protect' ? 'Protect' : 'Unprotect'
   const ps = [
-    "$ErrorActionPreference = 'Stop'",
-    "$ProgressPreference = 'SilentlyContinue'",
-    'Add-Type -AssemblyName System.Security',
+    ...DPAPI_POWERSHELL_INIT,
+    'Microsoft.PowerShell.Utility\\Add-Type -AssemblyName System.Security',
     '$in = [Console]::In.ReadToEnd()',
     '$bytes = [System.Convert]::FromBase64String($in.Trim())',
     '$scope = [System.Security.Cryptography.DataProtectionScope]::CurrentUser',
@@ -238,8 +246,7 @@ function dpapiCallNative(mode: 'protect' | 'unprotect', blob: Buffer, deadline: 
   const script = [
     // A param block must be the first statement in the file.
     'param([string]$Mode = "unprotect")',
-    "$ErrorActionPreference = 'Stop'",
-    '$ProgressPreference = "SilentlyContinue"',
+    ...DPAPI_POWERSHELL_INIT,
     // The C# source is built with -TypeDefinition rather than -MemberDefinition.
     //
     // Two constraints drive that choice, both learned the hard way:
@@ -252,7 +259,7 @@ function dpapiCallNative(mode: 'protect' | 'unprotect', blob: Buffer, deadline: 
     //    The struct below is the only correct shape.
     // PowerShell single-quoted string, C# double quotes — one level only.
     '$cs = \'using System; using System.Runtime.InteropServices; [StructLayout(LayoutKind.Sequential)] public struct DshDataBlob { public int cbData; public IntPtr pbData; } public static class DshCrypt { [DllImport("crypt32.dll", SetLastError = true)] public static extern bool CryptUnprotectData(ref DshDataBlob pDataIn, IntPtr szDataDescr, IntPtr pOptionalEntropy, IntPtr pvReserved, IntPtr pPromptStruct, int dwFlags, ref DshDataBlob pDataOut); [DllImport("crypt32.dll", SetLastError = true)] public static extern bool CryptProtectData(ref DshDataBlob pDataIn, IntPtr szDataDescr, IntPtr pOptionalEntropy, IntPtr pvReserved, IntPtr pPromptStruct, int dwFlags, ref DshDataBlob pDataOut); }\'',
-    'Add-Type -TypeDefinition $cs',
+    'Microsoft.PowerShell.Utility\\Add-Type -TypeDefinition $cs',
     // The payload arrives on STDIN, never in the environment: `env` of a child
     // process is visible to every other process of the same user (Task Manager,
     // WMI, a crashed-process dump), and this payload is a plaintext session —
