@@ -32,16 +32,17 @@ export const DOUBAO_VERSION = installedClient.pcVersion || '2.31.4'
 export const RUNTIME_VERSION = installedClient.runtimeVersion || '3.39.0'
 const CHROMIUM_VERSION = installedClient.chromiumVersion || '147.0.7727.149'
 
-/** Non-secret local client identity constants for account summary endpoints. */
+/** Fallback for account requests without a browser profile. Never ship a shared device identity. */
 export const CLIENT_PARAMS = {
   aid: '582478',
   real_aid: '582478',
   version_code: '20800',
   pc_version: DOUBAO_VERSION,
-  device_id: installedClient.deviceId || '2697515174213273',
-  tea_uuid: installedClient.deviceId || '2697515174213273',
-  web_id: '7677868049198630415',
-  fp: `verify_${installedClient.deviceId || '2697515174213273'}`,
+  ...(installedClient.deviceId ? {
+    device_id: installedClient.deviceId,
+    tea_uuid: installedClient.deviceId,
+  } : {}),
+  // Only the matching browser profile can supply web_id and fp.
   chromium_version: CHROMIUM_VERSION,
   runtime_version: RUNTIME_VERSION,
   channel: 'win',

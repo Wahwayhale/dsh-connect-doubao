@@ -40,6 +40,7 @@
 - **设置面板**：统计清零不再被较早的刷新请求覆盖。云端摘要分别提示已填入、已复制或操作失败；列表、重命名和删除失败时保留原数据，方便重试。
 - **对话框小卡片**：导入摘要期间锁定所有导入按钮，避免重复插入。积分账本清空经刷新确认后，新增消费不会再显示上次清空失败的提示。
 - **签到**：手动或自动签到遇到 `710010702` 后，当天不再自动重试，也不再提示点「立即签到」补签。请在豆包官方客户端签到后刷新卡片。签到状态按账号和北京时间日期隔离。
+- **设备信息**：移除旧版随包分发的固定设备标识。额度与账号查询优先使用登录时记录的浏览器信息；没有浏览器记录时只使用本机可读取的设备标识，缺失时不再代填。
 - **Windows 登录凭据**：DPAPI 主调用和备用调用共用 15 秒超时。超时后不再立即重复解密，额度和签到会提示稍后重试，自动签到不再把本机超时当作登录过期。感谢 [@Zeyu66666](https://github.com/Zeyu66666) 在 [#74](https://github.com/Wahwayhale/dsh-connect-doubao/pull/74) 提供的修复和回归测试。
 
 ### 发布验证
@@ -390,7 +391,7 @@
 
 ### 修复（「工作任务」模式）
 
-- **`general_task_param` 的安装身份改回桌面端真值**：`local_device_id` / `local_app_id` 此前取 `clientParam()`，在抓过网页身份之后会返回**网页安装**的 `device_id` / `aid`（`7705…` / `497858`）。但这两个字段描述的是**任务运行时所在的桌面安装**，抓包 `41476.2024` 里客户端自己发的是 `2697515174213273` / `582478` —— 也就是 `CLIENT_PARAMS` 里的常量。0.8.2 把「任务与对话统一使用网页身份」推到了这两个字段上，方向错了：网页身份负责 URL query 与请求头，桌面身份负责任务参数，两者本就该不同。
+- **修正 `general_task_param` 的安装身份**：0.8.2 误把网页身份用于 `local_device_id` 和 `local_app_id`。本次修正使任务参数使用桌面安装信息，网页身份只用于请求头与查询参数。
 - **补齐客户端真实字段**：`action: 0`、`server_do_compare: true`、`agent_task_param.folder_name`，并把 `sandbox_id` 前缀从 `route-` 改回 `sandbox-`。`server_do_compare` 的含义是服务端要交叉核对自报的 `local_device_id` / `workspace` 与真实安装是否一致 —— 少了它，再配上被换错的身份，正是任务回合被判风控的形态。
 - **删掉客户端没有的字段**：`need_modify_conversation` 与 `agent_task_param_change` 在真实请求里不存在，属于早期猜测阶段留下的兼容标记。
 - **`task_input_json` 改成客户端真实结构**：由 `{text, files, skills}` 改为 `{agents_md, schema_version, home_dir, project_context, pwsh_version, localConnectors}`。
