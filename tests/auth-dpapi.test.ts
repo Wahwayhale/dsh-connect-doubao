@@ -15,6 +15,7 @@
  */
 import { readFileSync } from 'node:fs'
 import { describe, expect, it } from 'vitest'
+import { DPAPI_TIMEOUT_MS, DpapiTimeoutError, parseDpapiStdout } from '../src/doubao-auth.ts'
 
 const source = readFileSync(new URL('../src/doubao-auth.ts', import.meta.url), 'utf8')
 
@@ -36,6 +37,96 @@ describe('DPAPI helper process', () => {
   it('resolves PowerShell by absolute path instead of PATH', () => {
     expect(source).toContain('powershellPath()')
     expect(source).not.toMatch(/spawnSync\(\s*'powershell\.exe'/)
+  })
+
+  it('bounds every DPAPI spawnSync call with DPAPI_TIMEOUT_MS', () => {
+    const spawnCalls = source.match(/\bspawnSync\(/g) ?? []
+    const timeoutAssignments = source.match(/timeout:\s*DPAPI_TIMEOUT_MS\b/g) ?? []
+    expect(spawnCalls.length).toBeGreaterThanOrEqual(2)
+    expect(timeoutAssignments.length).toBe(spawnCalls.length)
+  })
+})
+
+describe('parseDpapiStdout timeout & error classification', () => {
+  it('throws DpapiTimeoutError on ETIMEDOUT even when partial stdout exists', () => {
+    const err = Object.assign(new Error('spawnSync powershell.exe ETIMEDOUT'), { code: 'ETIMEDOUT' })
+    let caught: unknown
+    try {
+      parseDpapiStdout({
+        status: null,
+        signal: 'SIGTERM',
+        stdout: 'DSH_DPAPI_OK:AAAA',
+        stderr: '',
+        error: err,
+      })
+    } catch (e) {
+      caught = e
+    }
+    expect(caught).toBeInstanceOf(DpapiTimeoutError)
+    expect((caught as DpapiTimeoutError).code).toBe('ETIMEDOUT')
+    expect((caught as DpapiTimeoutError).timeoutMs).toBe(DPAPI_TIMEOUT_MS)
+    expect((caught as Error).message).toBe(`Windows DPAPI helper timed out (${DPAPI_TIMEOUT_MS}ms)`)
+  })
+
+  it('formats custom timeoutMs into DpapiTimeoutError', () => {
+    const err = Object.assign(new Error('spawnSync powershell.exe ETIMEDOUT'), { code: 'ETIMEDOUT' })
+    expect(() => parseDpapiStdout({ status: null, stdout: '', stderr: '', error: err }, 7500))
+      .toThrow('Windows DPAPI helper timed out (7500ms)')
+  })
+
+  it('distinguishes spawn startup failures (ENOENT) from timeout errors', () => {
+    const err = Object.assign(new Error('spawnSync powershell.exe ENOENT'), { code: 'ENOENT' })
+    let caught: unknown
+    try {
+      parseDpapiStdout({ status: null, stdout: '', stderr: '', error: err })
+    } catch (e) {
+      caught = e
+    }
+    expect(caught).toBeInstanceOf(Error)
+    expect(caught).not.toBeInstanceOf(DpapiTimeoutError)
+    expect((caught as Error).message).toContain('Windows DPAPI helper failed to start')
+  })
+
+  it('reports empty stdout without error as produced no output', () => {
+    expect(() => parseDpapiStdout({ status: 1, stdout: '   ', stderr: 'boom' }))
+      .toThrow('Windows DPAPI helper produced no output')
+  })
+
+  it('decodes prefixed base64 payload while ignoring CLIXML preamble lines', () => {
+    const payload = Buffer.from('hello-dpapi', 'utf8').toString('base64')
+    const decoded = parseDpapiStdout({
+      status: 0,
+      stdout: `#< CLIXML\r\n<Objs Version="1.1.0.1"></Objs>\r\nDSH_DPAPI_OK:${payload}\r\n`,
+      stderr: '',
+    })
+    expect(decoded.toString('utf8')).toBe('hello-dpapi')
+  })
+
+  it('rejects signal-terminated helper output instead of trusting partial stdout', () => {
+    expect(() => parseDpapiStdout({
+      status: null,
+      signal: 'SIGKILL',
+      stdout: 'DSH_DPAPI_OK:AAAA',
+      stderr: 'killed by av',
+    })).toThrow('Windows DPAPI helper terminated by signal SIGKILL')
+  })
+
+  it('rejects non-zero exit status even when stdout looks like base64 (e.g. AccessDenied)', () => {
+    expect(() => parseDpapiStdout({
+      status: 1,
+      signal: null,
+      stdout: 'AccessDenied\r\n',
+      stderr: 'AccessDenied',
+    })).toThrow('Windows DPAPI helper exited with status 1')
+  })
+
+  it('still reports DPAPI_CALL_FAILED as blob rejection on non-zero exit status 3', () => {
+    expect(() => parseDpapiStdout({
+      status: 3,
+      signal: null,
+      stdout: 'DPAPI_CALL_FAILED\r\n',
+      stderr: '',
+    })).toThrow('Windows DPAPI rejected the blob')
   })
 })
 describe('the client-cookie path stays removed', () => {

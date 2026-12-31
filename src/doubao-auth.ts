@@ -143,6 +143,16 @@ function dpapiChildEnv(): NodeJS.ProcessEnv {
   return env
 }
 
+/**
+ * Upper bound for a synchronous Windows DPAPI PowerShell child process.
+ *
+ * `spawnSync` blocks the DSH host event loop, so an unbounded helper call
+ * can freeze the entire host if PowerShell hangs under antivirus / AMSI / OS
+ * negotiation. 15s leaves ample room for cold PowerShell startup while still
+ * guaranteeing the host regains control cleanly.
+ */
+export const DPAPI_TIMEOUT_MS = 15_000
+
 const DPAPI_OK_PREFIX = 'DSH_DPAPI_OK:'
 const BASE64_OUTPUT = /^[A-Za-z0-9+/]+={0,2}$/
 
@@ -152,9 +162,41 @@ class DpapiBlobRejectedError extends Error {
   }
 }
 
-function parseDpapiStdout(result: { status: number | null; stdout: string | null; stderr: string | null; error?: Error }): Buffer {
+export class DpapiTimeoutError extends Error {
+  readonly code = 'ETIMEDOUT'
+  readonly timeoutMs: number
+
+  constructor(timeoutMs: number) {
+    super(`Windows DPAPI helper timed out (${timeoutMs}ms)`)
+    this.name = 'DpapiTimeoutError'
+    this.timeoutMs = timeoutMs
+  }
+}
+
+/** Parse the output of a Windows DPAPI PowerShell helper invocation. */
+export function parseDpapiStdout(
+  result: {
+    status: number | null
+    signal?: NodeJS.Signals | null | undefined
+    stdout: string | null
+    stderr: string | null
+    error?: Error | undefined
+  },
+  timeoutMs: number = DPAPI_TIMEOUT_MS,
+): Buffer {
   if (result.error !== undefined) {
+    const code = (result.error as NodeJS.ErrnoException).code
+    if (code === 'ETIMEDOUT') {
+      throw new DpapiTimeoutError(timeoutMs)
+    }
     throw new Error(`Windows DPAPI helper failed to start: ${result.error.message}`)
+  }
+  if (result.signal !== undefined && result.signal !== null) {
+    const stderr = result.stderr ?? ''
+    throw new Error(
+      `Windows DPAPI helper terminated by signal ${result.signal} ` +
+      `(status=${result.status}, stderr=${JSON.stringify(stderr.slice(-300))})`,
+    )
   }
   const stdout = result.stdout ?? ''
   if (stdout.trim() === '') {
@@ -165,12 +207,22 @@ function parseDpapiStdout(result: { status: number | null; stdout: string | null
       `stderr=${JSON.stringify(stderr.slice(-400))})`,
     )
   }
-  for (const line of stdout.split(/\r?\n/).reverse()) {
-    const candidate = line.trim()
-    if (!candidate || candidate.startsWith('#') || candidate.startsWith('<')) continue
-    if (candidate === 'DPAPI_CALL_FAILED') {
+  const lines = stdout.split(/\r?\n/).reverse()
+  for (const line of lines) {
+    if (line.trim() === 'DPAPI_CALL_FAILED') {
       throw new DpapiBlobRejectedError()
     }
+  }
+  if (result.status !== 0) {
+    const stderr = result.stderr ?? ''
+    throw new Error(
+      `Windows DPAPI helper exited with status ${result.status} ` +
+      `(stderr=${JSON.stringify(stderr.slice(-300))})`,
+    )
+  }
+  for (const line of lines) {
+    const candidate = line.trim()
+    if (!candidate || candidate.startsWith('#') || candidate.startsWith('<')) continue
     const payload = candidate.startsWith(DPAPI_OK_PREFIX)
       ? candidate.slice(DPAPI_OK_PREFIX.length)
       : candidate
@@ -214,11 +266,12 @@ function dpapiCallProtectedData(mode: 'protect' | 'unprotect', blob: Buffer): Bu
       encoding: 'utf8',
       maxBuffer: 1 << 24,
       windowsHide: true,
+      timeout: DPAPI_TIMEOUT_MS,
       input: blob.toString('base64'),
       env: dpapiChildEnv(),
     },
   )
-  return parseDpapiStdout(result)
+  return parseDpapiStdout(result, DPAPI_TIMEOUT_MS)
 }
 
 /**
@@ -289,15 +342,20 @@ function dpapiCallNative(mode: 'protect' | 'unprotect', blob: Buffer): Buffer {
         encoding: 'utf8',
         maxBuffer: 1 << 24,
         windowsHide: true,
+        timeout: DPAPI_TIMEOUT_MS,
         // The payload rides on stdin (see the script above); the environment is
         // narrowed to what PowerShell needs to start.
         input: blob.toString('base64'),
         env: dpapiChildEnv(),
       },
     )
-    return parseDpapiStdout(result)
+    return parseDpapiStdout(result, DPAPI_TIMEOUT_MS)
   } finally {
-    rmSync(scratch, { recursive: true, force: true })
+    try {
+      rmSync(scratch, { recursive: true, force: true })
+    } catch {
+      /* best-effort cleanup: never mask a DPAPI / timeout error */
+    }
   }
 }
 
@@ -312,7 +370,11 @@ function dpapiCall(mode: 'protect' | 'unprotect', blob: Buffer): Buffer {
   try {
     return dpapiCallProtectedData(mode, blob)
   } catch (error: unknown) {
-    if (error instanceof DpapiBlobRejectedError) throw error
+    // Do not fall back to the native P/Invoke PowerShell helper after a timeout:
+    // the primary call already blocked the event loop for DPAPI_TIMEOUT_MS, and
+    // spawning PowerShell a second time with runtime C# compilation would double
+    // the freeze.
+    if (error instanceof DpapiBlobRejectedError || error instanceof DpapiTimeoutError) throw error
     return dpapiCallNative(mode, blob)
   }
 }
@@ -482,6 +544,11 @@ export function loadDoubaoCredentials(options: { force?: boolean } = {}): Doubao
   }
 
   const read = readBrowserCredentials()
+  // Sample completion time AFTER the synchronous DPAPI call: a call that timed
+  // out after DPAPI_TIMEOUT_MS (15s) would otherwise record a timestamp already
+  // >= DPAPI_FAILURE_CACHE_TTL_MS in the past, expiring the failure cache on
+  // arrival and letting back-to-back callers freeze the host repeatedly.
+  const completedAt = Date.now()
   const credentials: DoubaoCredentials = read.ok
     ? read.credentials
     : {
@@ -492,9 +559,9 @@ export function loadDoubaoCredentials(options: { force?: boolean } = {}): Doubao
       }
 
   if (read.ok) {
-    cached = { at: now, credentials, ttlMs: CREDENTIAL_TTL_MS }
+    cached = { at: completedAt, credentials, ttlMs: CREDENTIAL_TTL_MS }
   } else if (read.kind === 'dpapi') {
-    cached = { at: now, credentials, ttlMs: DPAPI_FAILURE_CACHE_TTL_MS }
+    cached = { at: completedAt, credentials, ttlMs: DPAPI_FAILURE_CACHE_TTL_MS }
   } else {
     cached = undefined
   }

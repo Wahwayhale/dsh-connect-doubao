@@ -807,8 +807,15 @@ export function registerDoubaoAuthRoute(
         deps.onSignedIn?.()
         json(res, 200, authView())
       } catch (error: unknown) {
+        // Do not call `authView()` here: if DPAPI sealing just timed out (15s),
+        // synchronously calling `loadDoubaoCredentials()` against a previous
+        // `.dpapi` file would block the event loop for another 15s and could
+        // also leak stale expiry fields alongside `signedIn: false`.
         json(res, 200, {
-          ...authView(), signedIn: false,
+          ok: true,
+          signedIn: false,
+          expiresAt: null,
+          daysLeft: null,
           detail: `登录成功但凭据保存失败：${safeMessage(error)}`,
         } satisfies DoubaoAuthView)
       }
