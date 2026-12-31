@@ -9,7 +9,7 @@
  *   - Client L3 Conditional Context Banner (`DoubaoContextBanner` + `conversation.input.above` slot)
  */
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest'
-import { existsSync, mkdirSync, mkdtempSync, rmSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import type { IncomingMessage, ServerResponse } from 'node:http'
@@ -206,7 +206,7 @@ describe('Phase 2: official & local skills catalog (`doubao-skills.ts`)', () => 
     const missing = join(tempDir, 'does-not-exist')
 
     const args = buildSkillDirArgs([dirA, '', missing, dirA, dirB])
-    expect(args).toEqual(['--skill-dir', dirA, '--skill-dir', dirB])
+    expect(args).toEqual(['--skill-dir', realpathSync.native(dirA), '--skill-dir', realpathSync.native(dirB)])
   })
 })
 

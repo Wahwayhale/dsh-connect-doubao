@@ -33,6 +33,18 @@ jobs:
       - run: npm ci --ignore-scripts --no-audit --no-fund
       - name: Prepare DSH 0.3 dependencies without running install hooks
         run: npm run check:compat -- --warm-cache
+      # Initialize Windows PowerShell (not pwsh) and the runner's current-user
+      # DPAPI profile before testing the plugin's 15-second per-call deadline.
+      - name: Verify Windows PowerShell and DPAPI with synthetic data
+        shell: powershell
+        timeout-minutes: 2
+        run: |
+          Add-Type -AssemblyName System.Security
+          $scope = [System.Security.Cryptography.DataProtectionScope]::CurrentUser
+          $sample = [Text.Encoding]::UTF8.GetBytes('dsh-ci')
+          $sealed = [System.Security.Cryptography.ProtectedData]::Protect($sample, $null, $scope)
+          $plain = [System.Security.Cryptography.ProtectedData]::Unprotect($sealed, $null, $scope)
+          if ([Text.Encoding]::UTF8.GetString($plain) -cne 'dsh-ci') { throw 'DPAPI round trip failed.' }
       - name: Verify build, both host versions, installed tarball and release metadata
         run: npm run check:release -- --strict-git
       - name: Reject tracked changes and untracked build or test output

@@ -1,7 +1,7 @@
 import { mkdirSync, writeFileSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest'
 import {
   CORE_AUTH_COOKIE_NAMES,
   REQUIRED_COOKIE_NAMES,
@@ -25,6 +25,12 @@ const sampleCreds = {
 
 describe('login & DPAPI credential fixes', () => {
   const home = homedir() // Already isolated by setup-env before the plugin is imported.
+  beforeAll(() => {
+    // Give the real Windows PowerShell child writable profile directories
+    // without inheriting the developer's AppData or module cache.
+    mkdirSync(join(home, 'Local'), { recursive: true })
+    mkdirSync(join(home, 'Roaming'), { recursive: true })
+  })
   beforeEach(() => invalidateCredentialCache())
   afterEach(() => {
     clearCredentialCache()
