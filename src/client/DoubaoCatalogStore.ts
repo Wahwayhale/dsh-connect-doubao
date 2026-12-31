@@ -88,6 +88,20 @@ export function resolveClientText(
   return ''
 }
 
+/** Reject failed or incomplete responses before replacing either UI's last good list. */
+export async function readCatalogResponse(response: Response): Promise<DoubaoCatalogView> {
+  if (!response.ok) throw new Error('Catalog request failed')
+  const data = await response.json() as DoubaoCatalogView
+  if (data?.ok !== true || !Array.isArray(data.models) || !data.models.every(model =>
+    typeof model?.id === 'string' && model.id.trim() !== '' && typeof model.name === 'string' &&
+    (model.badge === null || typeof model.badge === 'string') &&
+    (model.rate === null || typeof model.rate?.text === 'string') &&
+    Array.isArray(model.reasoningLevels) && model.reasoningLevels.every(level =>
+      typeof level?.id === 'string' && typeof level.name === 'string'),
+  )) throw new Error('Invalid catalog response')
+  return data
+}
+
 export async function refreshDoubaoCatalog(force = false): Promise<void> {
   if (typeof fetch !== 'function') return
   const now = Date.now()
@@ -97,12 +111,10 @@ export async function refreshDoubaoCatalog(force = false): Promise<void> {
   if (inflight !== undefined) return inflight
   inflight = (async () => {
     try {
-      const response = await fetch(DOUBAO_CATALOG_PATH)
-      if (!response.ok) return
-      const parsed = (await response.json()) as DoubaoCatalogView
-      catalogSnapshot = parsed
-      lastFetchedAt = Date.now()
-      emitCatalog()
+      const previous = catalogSnapshot
+      const parsed = await readCatalogResponse(await fetch(DOUBAO_CATALOG_PATH))
+      // A settings refresh may already have published a newer catalog.
+      if (previous === catalogSnapshot) setDoubaoCatalogSnapshot(parsed)
     } catch {
       /* leave prior snapshot intact on transient errors */
     } finally {
@@ -151,7 +163,7 @@ function subscribeCatalog(listener: () => void): () => void {
   }
 }
 
-function getCatalogSnapshot(): DoubaoCatalogView | undefined {
+export function getCatalogSnapshot(): DoubaoCatalogView | undefined {
   return catalogSnapshot
 }
 

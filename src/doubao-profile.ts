@@ -7,25 +7,11 @@
  * move it after the fact to keep C: small. A hardcoded `AppData` path then
  * fails with "profile not found" on an otherwise perfectly working install.
  *
- * Strategies, most explicit first:
- *
- *   0. the directory the user picked in the settings card — stored in this
- *      plugin's own settings file and applied through {@link setProfileOverride}
- *   1. `DSH_DOUBAO_PROFILE`  — escape hatch, for scripted setups.
- *   2. AppData candidates    — the default layout, and free (four `existsSync`)
- *   3. process command line  — `Doubao.exe --user-data-dir=…`, authoritative
- *                              but costs a `powershell.exe` (≈0.8 s), so it is
- *                              only consulted once the cheap paths miss
- *   4. bounded scan          — depth-4 walk of every fixed drive for a
- *                              `User Data\Default\Network\Cookies`, time-boxed
- *
- * Order is cheapest-first rather than strongest-first on purpose: the common
- * case must not pay 0.8 s on every cold start.
- *
- * The result is a LIST, not a single path, because a stale leftover profile can
- * shadow the live one — someone who copied rather than moved leaves an empty
- * jar in AppData. `loadDoubaoCredentials` walks the list and keeps the first
- * profile that actually decrypts into a usable session.
+ * Diagnostics prefer the effective host setting, then DSH_DOUBAO_PROFILE,
+ * AppData, the running client's command line, and finally a bounded scan.
+ * Single-result lookups stop at the first match. Full enumeration also
+ * includes live process paths so a stale AppData copy cannot hide them.
+ * The directory marker is not a login source: web sign-in is stored separately.
  *
  * @module dsh-connect-doubao/profile
  */
@@ -64,35 +50,64 @@ export interface ProfileProbeDeps {
 /** Env var a user can set to point at their profile (the folder holding `Default`). */
 export const PROFILE_ENV = 'DSH_DOUBAO_PROFILE'
 
-/**
- * The directory the user picked in the settings card, if any.
- *
- * Module-level because the card's choice has to reach every caller of
- * `loadDoubaoCredentials` (quota, shim, upstream) without threading a parameter
- * through four layers. `apply` seeds it once at startup from the settings file
- * and re-seeds it whenever the card saves a new path.
- */
+/** Standalone setting, visible whenever no plugin owns the override. */
 let manualOverride: string | undefined
+const profileMounts: Array<{ dir: string | undefined; onAccountChange: () => void }> = []
 
-/**
- * Point the resolver at a user-chosen directory.
- *
- * Call with `undefined` to go back to automatic detection. Invalid paths are
- * ignored here rather than stored, so a folder that was later deleted or
- * renamed falls back to detection instead of breaking sign-in outright.
- */
+/** Set the standalone profile, or restore automatic detection with an empty or invalid path. */
 export function setProfileOverride(raw: string | undefined): void {
-  if (raw === undefined) {
-    manualOverride = undefined
-    return
-  }
-  const resolved = resolveUserProvided(raw)
-  manualOverride = resolved
+  manualOverride = resolveUserProvided(raw ?? '')
 }
 
-/** The active override after validation, or `undefined`. */
+/** An explicit automatic selection on the top mount also masks older choices. */
 export function currentProfileOverride(): string | undefined {
-  return manualOverride
+  const top = profileMounts.at(-1)
+  return top ? top.dir : manualOverride
+}
+
+/** Compare validated Windows directories, not the spelling used in the picker. */
+function profileKey(dir: string): string {
+  return dir.toLowerCase().replace(/\\/g, '/').replace(/\/+$/, '')
+}
+
+/** Newest live mount wins. Updating a covered mount never changes its priority. */
+export function mountProfileOverride(
+  raw: string | undefined,
+  onAccountChange: () => void,
+): { update(raw: string | undefined): void; dispose(): void } {
+  const mount = { dir: resolveUserProvided(raw ?? ''), onAccountChange }
+  function notifyIfChanged(previous: string | undefined): void {
+    const next = currentProfileOverride()
+    if (previous === next || (previous && next && profileKey(previous) === profileKey(next))) return
+    // The callback broadcasts globally. Use the surviving owner, or the last one on final release.
+    const notify = profileMounts.at(-1)?.onAccountChange ?? onAccountChange
+    notify()
+  }
+
+  const previous = currentProfileOverride()
+  profileMounts.push(mount)
+  try {
+    notifyIfChanged(previous)
+  } catch (error) {
+    // A failed mount never returns its disposer.
+    profileMounts.splice(profileMounts.indexOf(mount), 1)
+    throw error
+  }
+  return {
+    update(raw) {
+      if (!profileMounts.includes(mount)) return
+      const before = currentProfileOverride()
+      mount.dir = resolveUserProvided(raw ?? '')
+      notifyIfChanged(before)
+    },
+    dispose() {
+      const index = profileMounts.indexOf(mount)
+      if (index < 0) return
+      const before = currentProfileOverride()
+      profileMounts.splice(index, 1)
+      notifyIfChanged(before)
+    },
+  }
 }
 
 /** A directory is a profile only if the cookie jar is really there. */
@@ -261,14 +276,8 @@ function scanForProfiles(
   return found
 }
 
-/**
- * Every plausible profile, best first.
- *
- * Deduplicated case-insensitively (Windows paths are case-insensitive, and the
- * process probe and scan can easily report the same directory). A later source
- * never overrides an earlier one, so `env` always wins.
- */
-export function listDoubaoProfiles(deps: ProfileProbeDeps = {}): DoubaoProfileLocation[] {
+/** Ordered, case-insensitive discovery shared by the single and list APIs. */
+function discoverProfiles(deps: ProfileProbeDeps, firstOnly: boolean): DoubaoProfileLocation[] {
   const platform = deps.platform ?? process.platform
   if (platform !== 'win32') return []
   const env = deps.env ?? process.env
@@ -277,27 +286,26 @@ export function listDoubaoProfiles(deps: ProfileProbeDeps = {}): DoubaoProfileLo
   const seen = new Set<string>()
   const push = (dir: string | undefined, source: ProfileSource): void => {
     if (dir === undefined) return
-    const key = dir.toLowerCase().replace(/[\\/]+$/, '')
+    const key = profileKey(dir)
     if (seen.has(key)) return
     seen.add(key)
     out.push({ dir, source })
   }
 
-  // 0. what the user picked in the settings card. The stored value is already
-  //    validated, but the injected one may come straight from a test or a
-  //    stale pick, so both paths re-resolve: a pick that no longer holds any
-  //    Doubao data falls through to automatic detection instead of wedging
-  //    credential loading on a folder the user has since moved.
-  const manual = deps.manual ?? manualOverride
+  // Revalidate stored choices: the directory may have moved since mounting.
+  const manual = deps.manual ?? currentProfileOverride()
   if (manual !== undefined) push(resolveUserProvided(manual), 'manual')
+  if (firstOnly && out.length) return out
 
   // 1. explicit environment variable
   const override = env[PROFILE_ENV]
   if (typeof override === 'string') push(resolveUserProvided(override), 'env')
+  if (firstOnly && out.length) return out
 
-  // 2. the documented layout (free)
+  // 2. the documented layout
   for (const base of deps.appDataBases ?? defaultAppDataBases(env)) {
     if (looksLikeProfile(base)) push(base, 'appdata')
+    if (firstOnly && out.length) return out
   }
 
   // 3. the running client tells us where it really lives
@@ -305,6 +313,7 @@ export function listDoubaoProfiles(deps: ProfileProbeDeps = {}): DoubaoProfileLo
   for (const line of lines) {
     const dir = extractUserDataDir(line)
     if (dir !== undefined && looksLikeProfile(dir)) push(dir, 'process')
+    if (firstOnly && out.length) return out
   }
 
   // 4. last resort: walk the drives
@@ -316,13 +325,18 @@ export function listDoubaoProfiles(deps: ProfileProbeDeps = {}): DoubaoProfileLo
   return out
 }
 
+/** All plausible profiles, best first, with a drive scan only as a last resort. */
+export function listDoubaoProfiles(deps: ProfileProbeDeps = {}): DoubaoProfileLocation[] {
+  return discoverProfiles(deps, false)
+}
+
 /** Best guess for the profile directory, or `undefined`. */
 export function findDoubaoUserDataDir(deps: ProfileProbeDeps = {}): string | undefined {
-  return listDoubaoProfiles(deps)[0]?.dir
+  return discoverProfiles(deps, true)[0]?.dir
 }
 
 /** Where the profile was found and how — what `doctor` prints. */
 export function describeProfileLocation(deps: ProfileProbeDeps = {}): string {
-  const profile = listDoubaoProfiles(deps)[0]
+  const profile = discoverProfiles(deps, true)[0]
   return profile === undefined ? '<not found>' : `${profile.dir} (via ${profile.source})`
 }

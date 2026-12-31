@@ -1,28 +1,8 @@
 import { readFileSync } from 'node:fs'
 /**
- * Doubao model catalog.
- *
- * Doubao DOES let the caller pick a model. The choice travels in the request
- * body at TWO mirrored locations, and upstream ignores the request if only one
- * is written:
- *
- *   option.model_config.model_item_key       ← numeric or slug
- *   option.aggregate_params.model_item_key   ← same value, same body
- *
- * Every id below was read off a real request the desktop app sent, not inferred.
- * They are NOT interchangeable with numbers that appear elsewhere in the body:
- * `aggregate_params.mode_id` is also often "3", but it means the 对话/工作 mode
- * switch, NOT the Turbo model. The two are named apart throughout this codebase
- * precisely because the collision is easy to fall into.
- *
- * ⚠️ ENCODING IS MIXED. `seed-lite-7b` is a string slug; `3`, `5` and `9` are
- * numeric enum values. They travel as JSON strings either way and MUST be
- * forwarded verbatim — never parsed to a number, or the slug is lost.
- *
- * 推理强度 (reasoning effort) is a separate axis. It travels as
- * `reasoning_effort` (mirrored like the model) and, redundantly, as
- * `need_deep_think = 10000 + level` plus `ext.use_deep_think`. See
- * {@link DOUBAO_REASONING_LEVELS} for which levels are verified.
+ * Shared Doubao model metadata. The CLI supplies ids, names, the account
+ * default and per-model efforts. Desktop menu data can enrich those records
+ * but must never add or remove a CLI model. Keep ids as opaque strings.
  *
  * @module dsh-connect-doubao/catalog
  */
@@ -68,49 +48,12 @@ export const DOUBAO_PERSON_MODEL_WINDOW = 300_000
  */
 export const DOUBAO_MAX_TOKENS = 8_192
 
-/**
- * `option.agent_mode` / `ext.agent_mode`.
- *
- * VERIFIED AGAINST A CDP-CAPTURED REQUEST (2026-10-22, 对话 mode):
- *
- *   agent_mode 2  →  普通对话
- *   agent_mode 1  →  「工作任务」 (every turn is handed to `Agent-GeneralTask`)
- *
- * The previous revision of this constant said 1 for chat and carried a comment
- * claiming work mode sends 2 — BOTH were backwards, and sending 1 is exactly
- * what made every request from this plugin look like a work task.
- *
- * Task mode used to end in `710010702` because the executing runtime was the
- * desktop app's CUA process. Since 0.4.1 the plugin answers the server's
- * `tool_local` commands over HTTP instead, so task turns complete.
- */
+// Legacy HTTP protocol constants retained for consumers of the public API.
+// The CLI/ACP transport does not send agent_mode or handle tool_local commands.
 export const CHAT_AGENT_MODE = 2
-
-/** 「工作任务」 mode. Requires the `tool_local` responder — see `doubao-upstream.ts`. */
 export const TASK_AGENT_MODE = 1
-
-/**
- * Which machine runs a 「工作任务」.
- *
- * Read off the desktop client's own enum (`ai-views` bundle, module 941658):
- *
- *   RuntimeType_Cloud_VM  = 1   → 「工作任务 · 云电脑」: ByteDance's VM executes
- *   RuntimeType_Local_PC  = 2   → 「工作任务 · 本地电脑」: THIS machine executes
- *
- * The plugin uses 2 on purpose: the cloud VM's artefacts are unreachable from an
- * external client, whereas the local runtime is this very machine — the same one
- * the Harness already executes tools on.
- */
 export const TASK_RUNTIME_CLOUD_VM = 1
 export const TASK_RUNTIME_LOCAL_PC = 2
-
-/**
- * Sandbox authorisation level.
- *
- * `2` is what the client sends with its 「全部允许」 authorisation setting (read
- * off the same captured task request). The cloud uses it to decide how freely it
- * may plan file and command actions inside the declared workspace.
- */
 export const TASK_SANDBOX_AUTH_ALLOW_ALL = 2
 
 /**
@@ -130,11 +73,11 @@ export const TASK_SANDBOX_AUTH_ALLOW_ALL = 2
  */
 export interface DoubaoReasoningLevel {
   /**
-   * DSH-facing label. The five this catalog names are `low|mid|high|xhigh|max`,
+   * DSH-facing label. The named levels are `minimal|low|mid|high|xhigh|max`,
    * but the client menu is not limited to them (自动 publishes 中 at ordinal 8), so
    * an unnamed ordinal carries its own decimal spelling instead of being dropped.
    */
-  id: 'low' | 'mid' | 'high' | 'xhigh' | 'max' | (string & {})
+  id: 'minimal' | 'low' | 'mid' | 'high' | 'xhigh' | 'max' | (string & {})
   name: string
   /** The value sent as `reasoning_effort`; also `need_deep_think - 10000`. */
   level: number
@@ -143,6 +86,7 @@ export interface DoubaoReasoningLevel {
 }
 
 export const DOUBAO_REASONING_LEVELS: readonly DoubaoReasoningLevel[] = [
+  { id: 'minimal', name: '极低', level: 2, verified: false },
   { id: 'low',  name: '低', level: 3, verified: true },
   { id: 'mid',  name: '中', level: 4, verified: true },
   { id: 'high', name: '高', level: 5, verified: true },
@@ -296,17 +240,14 @@ function imageModelLabelFromOverlay(): string | undefined {
 export const DOUBAO_IMAGE_MODEL_NAME =
   imageModelLabelFromOverlay() ?? '豆包 生图（Seedream 5.5）'
 
-/** The chat model a skill turn rides on: the app's own default. */
-export const SKILL_CARRIER_MODEL_ID = '0'
+/** Auto is the display fallback, not an instruction to override the CLI default. */
+export const DOUBAO_DEFAULT_MODEL_ID = '9'
+export const SKILL_CARRIER_MODEL_ID = DOUBAO_DEFAULT_MODEL_ID
 
 export interface DoubaoModelInfo {
-  /**
-   * Catalog id, and the exact `model_item_key` to put on the wire. These are the
-   * same string on purpose: DSH keys every join on the model id, so keeping them
-   * identical removes a translation layer that could only be wrong.
-   */
+  /** CLI model id, or the plugin's image capability alias. */
   id: string
-  /** UI name, verbatim from the desktop app's picker. */
+  /** Upstream display name, falling back to the opaque id. */
   name: string
   /**
    * Status badge shown next to the name, exactly as the app renders it.
@@ -316,14 +257,7 @@ export interface DoubaoModelInfo {
    * TWO Turbo entries and only the retiring one carries it.
    */
   badge?: string
-  /**
-   * Whether this route can actually think.
-   *
-   * NOT the same as "the app shows a reasoning-effort picker for it": the picker
-   * is drawn from the app's own model menu, while this flag is what DSH uses to
-   * decide whether to offer 低/中/高 at all. Measured 2026-11-07 — see
-   * {@link NO_THINKING_MODEL_IDS}.
-   */
+  /** Whether to expose reasoning effort controls for this model. */
   reasoning: boolean
   /** True when the model runs in 「工作任务」 (`mode_id: "3"`, `agent_mode: 1`) mode. */
   taskMode?: boolean
@@ -337,15 +271,10 @@ export interface DoubaoModelInfo {
    * charge, so this is the client's own claim, shown unchanged and attributed.
    */
   rate?: DoubaoModelRate
-  /**
-   * The thinking levels THIS model offers, in the client menu's own order.
-   *
-   * Absent on entries read from the IndexedDB cache (that source carries no
-   * config) and on the static catalog, where the catalog-wide list applies. It
-   * matters because the menu is per-model: GLM publishes 低/高/最高 while 2.1 Lite
-   * publishes 低/中/高, so one shared list is wrong for at least one of them.
-   */
+  /** CLI order. Only a missing menu (not []) permits the verified legacy fallback. */
   reasoningOptions?: readonly DoubaoReasoningOption[]
+  /** CLI explicitly accepts the separate 'none' option for turning reasoning off. */
+  supportsEffortNone?: boolean
   /** Upstream context window (`total_window_size`) for this model, when known. */
   contextWindow?: number
 }
@@ -367,97 +296,123 @@ export interface DoubaoReasoningOption {
 }
 
 /**
- * The entries DSH may offer.
- *
- * WHY THESE ENTRIES. Doubao groups models by MODE, and the model list is per-mode:
- *
- *   对话       → 豆包 快速 (0), 豆包 2.1 Turbo·专家 (3)
- *   工作任务   → 自动 (9), 2.1 Lite (seed-lite-7b), 2.1 Pro (5), Turbo (3)
- *
- * The 「工作任务」 group (`seed-lite-7b`, `5`, `9`) runs through `Agent-GeneralTask`
- * (`mode_id: "3"`, `agent_mode: 1`) and requires Doubao's separate local runtime.
- * The plugin satisfies that runtime's own bookkeeping (session dirs, board,
- * trajectory log) locally and bridges the real filesystem commands it dispatches
- * onto the DSH tools this request declared, so DSH executes them under the
- * session's permissions. Unmappable operations fail explicitly instead of being
- * reported complete.
- *
- * MEASURED, 2026-10-22: `model_item_key` is forwarded verbatim (the server stores
- * it on the message), but in 对话 mode it does NOT change what answers —
- * 0 / 3 / 5 / seed-lite-7b AND a deliberately bogus key all returned answers of
- * indistinguishable length and latency (12.3–14.0 s). So this list is honest
- * about what the PICKER can offer; it does not claim per-key routing.
- *
- * 「豆包 快速」 leads because it is the app's own chat-mode default, so an
- * unconfigured install reproduces the app rather than something that merely
- * happens to work.
+ * @deprecated Desktop-era entries retained for consumers of the old export.
+ * Never merge these into the CLI catalog or use them as an offline menu.
  */
 export const DOUBAO_MODELS: readonly DoubaoModelInfo[] = [
-  // 「豆包 快速」 is the no-CoT route: measured 2026-11-07 with the 深度思考
-  // switch ON and effort 高, the reply still came back `thinking: false` and the
-  // frames carried no 10040 container, while the same request on 2.1 Pro flipped
-  // to `thinking: true`. Declaring `reasoning: false` is therefore what makes the
-  // picker honest — it stops offering 低/中/高 on a route that cannot think.
   { id: '0', name: '豆包 快速', reasoning: false },
   { id: '3', name: '豆包 2.1 Turbo', badge: '专家', reasoning: true },
   { id: 'seed-lite-7b', name: '豆包 2.1 Lite', badge: '工作任务', reasoning: true, taskMode: true },
   { id: '5', name: '豆包 2.1 Pro', badge: '工作任务', reasoning: true, taskMode: true },
   { id: '9', name: '自动', badge: '工作任务', reasoning: true, taskMode: true },
-  // Not a Doubao model_item_key — a DSH-side capability alias. Selecting it runs
-  // a chat turn under `input_skill: imageGen`, and Doubao answers with real
-  // generated images (Seedream 5.0), verified live 2026-11-02.
-  { id: DOUBAO_IMAGE_MODEL_ID, name: DOUBAO_IMAGE_MODEL_NAME, reasoning: true },
+  { id: DOUBAO_IMAGE_MODEL_ID, name: DOUBAO_IMAGE_MODEL_NAME, reasoning: false },
 ]
 
-/** True when `id` is a 「工作任务」-mode model (`seed-lite-7b`, `5`, `9`). */
-export function isTaskModel(id: string | undefined): boolean {
-  if (id === undefined) return false
-  return DOUBAO_MODELS.some((model) => model.id === id && model.taskMode === true)
-}
-
-/**
- * Entries that exist in the desktop app but are deliberately NOT offered here.
- *
- * Kept as data rather than a comment so the README and any future UI can state
- * the reason from one place — and so re-adding one is a deliberate act that has
- * to confront this note.
- */
+/** @deprecated Historical desktop exclusions; the CLI can and does offer id 4. */
 export const DOUBAO_UNAVAILABLE_MODELS: readonly { id: string; name: string; reason: string }[] = [
   { id: '4', name: '豆包 2.1 Turbo（即将下线）', reason: '客户端已用「即将下线」标注，不引导用户选择' },
 ]
 
-/**
- * The model used when a request names none.
- *
- * 「豆包 快速」 is the app's own chat-mode default — `menuConfV2`'s
- * `default_select_mode_map.chat` points at it — so leaving it unnamed here
- * reproduces what the desktop app would have done. Spelled out rather than
- * taken from `DOUBAO_MODELS[0]`, so reordering the list cannot silently change
- * which model an unconfigured session gets.
- */
-export const DOUBAO_DEFAULT_MODEL_ID = '0'
-
-/**
- * Catalog entry for a model id, falling back to {@link DOUBAO_DEFAULT_MODEL_ID}.
- *
- * An id the catalog does not know resolves to the default rather than throwing:
- * a stale id in a saved session should degrade to a working model, not break
- * the request. `describeRequestedModel` in the shim is what surfaces the miss.
- */
-export function findDoubaoModel(id: string | undefined): DoubaoModelInfo {
-  if (id === undefined) return DOUBAO_MODELS.find((model) => model.id === DOUBAO_DEFAULT_MODEL_ID)!
-  const known = DOUBAO_MODELS.find((model) => model.id === id)
-  if (known !== undefined) return known
-  // A DISCOVERED model: the client menu listed it after this release shipped, so
-  // this catalog has no name or badge for it — but the key is real, and forwarding
-  // it verbatim is the only honest option. Falling back to the default would send
-  // 豆包 快速 instead and make the picker entry a lie.
-  return { id, name: id, reasoning: true }
+export interface RawCliModel {
+  id?: unknown
+  name?: unknown
+  efforts?: unknown
+  default_effort?: unknown
+  is_default?: unknown
 }
 
-/** True when the key is a catalog entry this release knows by name. */
-export function isKnownModelId(id: string | undefined): boolean {
-  return id !== undefined && DOUBAO_MODELS.some((model) => model.id === id)
+/** Minimal static fallback used only before any CLI catalog fetch/cache exists. */
+export const FALLBACK_CLI_MODELS: ReadonlyArray<{ id: string; name: string; efforts: string[] }> = [
+  { id: DOUBAO_DEFAULT_MODEL_ID, name: 'Auto', efforts: ['low', 'medium', 'high'] },
+  { id: 'seed-2-2-preview', name: '豆包 2.2 Turbo', efforts: ['low', 'medium', 'high'] },
+  { id: '4', name: 'Doubao 2.1 Turbo', efforts: ['low', 'medium', 'high'] },
+  { id: 'seed-lite-7b', name: '豆包 2.1 Lite', efforts: ['low', 'medium', 'high'] },
+  { id: 'person-deepseek-v4-1-flash-261017', name: 'DeepSeek V4.1 Flash', efforts: ['low', 'medium', 'high', 'xhigh', 'max'] },
+]
+
+function reasoningOptionsForEfforts(efforts: readonly string[]): DoubaoReasoningOption[] {
+  const out: DoubaoReasoningOption[] = []
+  const seenLevels = new Set<number>()
+  for (const e of efforts) {
+    const mapped = DOUBAO_REASONING_LEVELS.find(level => level.id === (e === 'medium' ? 'mid' : e))
+    if (!mapped || seenLevels.has(mapped.level)) continue
+    seenLevels.add(mapped.level)
+    out.push({ level: mapped.level, name: mapped.name })
+  }
+  return out
+}
+
+/** Resolve per-model upstream context window (`total_window_size`) with rule fallback. */
+export function contextWindowForCliModel(id: string, windowMap?: Record<string, number>): number {
+  const fromMenu = windowMap?.[id]
+  if (typeof fromMenu === 'number' && Number.isFinite(fromMenu) && fromMenu >= 32_000 && fromMenu <= 2_000_000) {
+    return fromMenu
+  }
+  if (id.startsWith('person-')) return DOUBAO_PERSON_MODEL_WINDOW
+  return DOUBAO_CONTEXT_WINDOW
+}
+
+/** Convert raw CLI model list records into plugin `DoubaoModelInfo` entries. */
+export function cliCatalogFromRaw(
+  rawModels: readonly RawCliModel[],
+  windowMap: Record<string, number> = {},
+  rateMap: Record<string, DoubaoModelRate> = {},
+): {
+  models: DoubaoModelInfo[]
+  effortsMap: Record<string, string[]>
+} {
+  const effortsMap: Record<string, string[]> = Object.create(null)
+  const out: DoubaoModelInfo[] = []
+  for (const raw of rawModels) {
+    const id = typeof raw?.id === 'string' ? raw.id.trim() : ''
+    if (id === '' || id === DOUBAO_IMAGE_MODEL_ID || Object.hasOwn(effortsMap, id)) continue
+    const name = typeof raw.name === 'string' && raw.name.trim() !== '' ? raw.name.trim() : id
+    const efforts = Array.isArray(raw.efforts)
+      ? raw.efforts.filter((e): e is string => typeof e === 'string' && e.trim() !== '').map((e) => e.trim())
+      : []
+    effortsMap[id] = efforts
+    const reasoningOptions = reasoningOptionsForEfforts(efforts)
+    out.push({
+      id,
+      name,
+      reasoning: reasoningOptions.length > 0,
+      ...(efforts.includes('none') ? { supportsEffortNone: true } : {}),
+      ...(raw.is_default === true ? { isDefault: true } : {}),
+      reasoningOptions,
+      contextWindow: contextWindowForCliModel(id, windowMap),
+      ...(Object.hasOwn(rateMap, id) ? { rate: rateMap[id]! } : {}),
+    })
+  }
+  // Explicit Seedream alias for users who want a dedicated image model entry.
+  out.push({ id: DOUBAO_IMAGE_MODEL_ID, name: DOUBAO_IMAGE_MODEL_NAME, reasoning: false, contextWindow: contextWindowForCliModel(DOUBAO_IMAGE_MODEL_ID, windowMap) })
+  return { models: out, effortsMap }
+}
+
+// Pure helpers have no profile or process dependency. Runtime callers supply
+// liveCliModels(); without a snapshot use the same CLI rows as cold startup.
+const offlineModels = cliCatalogFromRaw(FALLBACK_CLI_MODELS).models
+
+/** Keep explicit/manual ids intact. Only an omitted model uses the CLI default. */
+export function findDoubaoModel(
+  id: string | undefined,
+  models: readonly DoubaoModelInfo[] = offlineModels,
+): DoubaoModelInfo {
+  if (id !== undefined && id !== '') {
+    return models.find(model => model.id === id) ?? { id, name: id, reasoning: false }
+  }
+  return models.find(model => model.isDefault && model.id !== DOUBAO_IMAGE_MODEL_ID)
+    ?? models.find(model => model.id === DOUBAO_DEFAULT_MODEL_ID)
+    ?? models.find(model => model.id !== DOUBAO_IMAGE_MODEL_ID)
+    ?? offlineModels.find(model => model.id === DOUBAO_DEFAULT_MODEL_ID)!
+}
+
+export function isKnownModelId(id: string | undefined, models: readonly DoubaoModelInfo[] = offlineModels): boolean {
+  return id !== undefined && models.some(model => model.id === id)
+}
+
+/** A CLI id can coincide with a desktop task id without being a task model. */
+export function isTaskModel(id: string | undefined, models: readonly DoubaoModelInfo[] = offlineModels): boolean {
+  return id !== undefined && models.some(model => model.id === id && model.taskMode === true)
 }
 
 /** Entries as pi-ai-shaped descriptors, for model discovery. */
@@ -470,43 +425,34 @@ export interface DiscoveredDoubaoModel {
   reasoning: boolean
 }
 
-/**
- * Model ids measured to never think, whatever the 深度思考 switch says.
- *
- * 「豆包 快速」 is served by a no-CoT agent: with the switch ON and effort 高 the
- * reply still came back `thinking: false` and the frames carried no 10040
- * container, while the identical request on 2.1 Pro flipped to `thinking: true`.
- * Discovered catalogs come from the client's own menu dump, which marks every
- * entry as reasoning-capable, so this set has to be applied AFTER discovery —
- * otherwise the picker would keep advertising a control that does nothing.
- */
-export const NO_THINKING_MODEL_IDS: ReadonlySet<string> = new Set(['0'])
+/** @deprecated Desktop exclusions cannot determine capabilities in a CLI snapshot. */
+export const NO_THINKING_MODEL_IDS: ReadonlySet<string> = new Set(['0', DOUBAO_IMAGE_MODEL_ID])
 
-/** Whether a model can think, by measurement rather than by menu declaration. */
-export function supportsReasoning(id: string): boolean {
-  return !NO_THINKING_MODEL_IDS.has(id)
+export function supportsReasoning(id: string, models: readonly DoubaoModelInfo[] = offlineModels): boolean {
+  const known = models.find(model => model.id === id)
+  return known !== undefined && reasoningOptionsOf(known).length > 0
 }
 
-/**
- * Publish the catalog as pi-ai model descriptors.
- *
- * `models` defaults to the static list but is normally the DISCOVERED one — the
- * caller passes whatever the client cache currently reports, so a model Doubao
- * ships appears without a plugin release.
- */
+/** Share one fallback across discovery, the card and the adapter. An explicit [] has no rungs. */
+export function reasoningOptionsOf(model: DoubaoModelInfo): readonly DoubaoReasoningOption[] {
+  if (!model.reasoning) return []
+  return model.reasoningOptions ?? DOUBAO_REASONING_LEVELS.filter(level => level.verified)
+}
+
+/** Publish a supplied CLI snapshot as pi-ai model descriptors. */
 export function discoverDoubaoModels(
-  models: readonly DoubaoModelInfo[] = DOUBAO_MODELS,
+  models: readonly DoubaoModelInfo[] = offlineModels,
 ): DiscoveredDoubaoModel[] {
   return models.map((model) => ({
     id: model.id,
     name: model.badge === undefined ? model.name : `${model.name} · ${model.badge}`,
-    contextWindow: model.contextWindow ?? DOUBAO_CONTEXT_WINDOW,
+    contextWindow: model.contextWindow ?? contextWindowForCliModel(model.id),
     maxTokens: DOUBAO_MAX_TOKENS,
     // Image parts are staged to disk by the shim: chat models read them via
     // Doubao CLI's multimodal Read tool, and the Seedream image model uploads
     // them via FileBatchUpload -> image_edit for pixel-level reference generation.
     inputModalities: ['text', 'image'] as Array<'text' | 'image'>,
-    reasoning: model.reasoning,
+    reasoning: reasoningOptionsOf(model).length > 0,
   }))
 }
 
@@ -517,22 +463,19 @@ export function discoverDoubaoModels(
  * restriction — but it still only decides WHICH ENTRIES APPEAR IN DSH's MODEL
  * PICKER; the per-request choice is made by the DSH session, not here.
  *
- * `undefined` (never configured) serves the whole catalog: a first-run install
- * must show its models. Ids that no longer exist are dropped.
- *
- * A model DISCOVERED after the user last saved is kept even when it is not in
- * their tick list — otherwise a new Doubao release would be invisible until the
- * user thought to reopen the card and re-save, which is exactly the staleness
- * this path exists to remove.
+ * Missing and legacy empty selections follow the whole catalog. A non-empty
+ * selection is an exact allow-list, even if none of its ids are still present.
+ * New models remain available to tick in the unfiltered settings catalog.
  */
+export function enabledModelsOf(enabledIds: readonly string[] | undefined): DoubaoModelInfo[]
+export function enabledModelsOf<T extends { id: string }>(enabledIds: readonly string[] | undefined, models: readonly T[]): T[]
 export function enabledModelsOf(
-  enabledIds: string[] | undefined,
-  models: readonly DoubaoModelInfo[] = DOUBAO_MODELS,
-): DoubaoModelInfo[] {
+  enabledIds: readonly string[] | undefined,
+  models: readonly { id: string }[] = offlineModels,
+) {
   if (enabledIds === undefined || enabledIds.length === 0) return [...models]
   const wanted = new Set(enabledIds)
-  const known = new Set(DOUBAO_MODELS.map((model) => model.id))
-  return models.filter((model) => wanted.has(model.id) || !known.has(model.id))
+  return models.filter((model) => wanted.has(model.id))
 }
 
 /** One catalog entry as the card's checklist consumes it. */
@@ -555,40 +498,21 @@ export interface DoubaoCatalogEntry {
 }
 
 export function doubaoCatalogEntries(
-  models: readonly DoubaoModelInfo[] = DOUBAO_MODELS,
+  models: readonly DoubaoModelInfo[] = offlineModels,
 ): DoubaoCatalogEntry[] {
   return models.map((model) => ({
     id: model.id,
     name: model.name,
     badge: model.badge ?? null,
     rate: model.rate ?? null,
-    contextWindow: model.contextWindow ?? DOUBAO_CONTEXT_WINDOW,
+    contextWindow: model.contextWindow ?? contextWindowForCliModel(model.id),
     supportsImage: true,
     ...(model.isDefault === true ? { isDefault: true } : {}),
-    // Empty for a no-CoT route. Advertising 低/中/高 here while the DSH picker
-    // hides them would make the card and the picker disagree about the same
-    // model, and the card is the one a user checks first.
-    //
-    // A discovered model states its OWN list, so the card shows that instead of
-    // the catalog-wide default — the two disagree exactly where a user looks.
-    reasoningLevels: model.reasoning
-      ? model.reasoningOptions !== undefined && model.reasoningOptions.length > 0
-        ? model.reasoningOptions.map((option) => ({
-          id: levelIdOf(option.level),
-          name: option.name,
-          level: option.level,
-          verified: reasoningLevelOf(option.level)?.verified ?? false,
-        }))
-        // No per-model list (the static catalog, the IndexedDB source, and the image
-        // alias): offer only the levels MEASURED on a real request. Advertising 极高 /
-        // 最高 here would promise a rung nothing has exercised — the image alias in
-        // particular rides 豆包快速, which cannot think at all.
-        : DOUBAO_REASONING_LEVELS.filter((level) => level.verified).map((level) => ({
-          id: level.id,
-          name: level.name,
-          level: level.level,
-          verified: level.verified,
-        }))
-      : [],
+    reasoningLevels: reasoningOptionsOf(model).map(({ level, name }) => ({
+      id: levelIdOf(level),
+      name,
+      level,
+      verified: reasoningLevelOf(level)?.verified ?? false,
+    })),
   }))
 }

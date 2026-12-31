@@ -37,6 +37,7 @@
 import { readFileSync, readdirSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
+import { dshHomePath } from './dsh-home.ts'
 
 export interface InstalledClientIdentity {
   /** The Doubao app build, e.g. 2.39.21. */
@@ -131,7 +132,7 @@ export function readInstalledClientIdentity(): InstalledClientIdentity {
 
   // The embedded web runtime tracks the web container's own version, which
   // the browser fingerprint already recorded.
-  const fingerprint = readJson(join(homedir(), '.dsh', 'doubao-browser-fingerprint.json')) as
+  const fingerprint = readJson(dshHomePath('doubao-browser-fingerprint.json')) as
     | { query?: Record<string, unknown> }
     | undefined
   const query = fingerprint?.query ?? {}

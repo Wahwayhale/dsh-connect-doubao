@@ -1,76 +1,50 @@
 /**
- * Conversation continuity.
- *
- * WHY. Until now every turn re-flattened the whole transcript into one prompt and
- * sent it as a brand-new conversation. That is stateless and honest, but it
- * degrades long chats: role prefixes blur into prose, and the server's own
- * context handling (memory, attachments, per-conversation state) never applies.
- *
- * Doubao expects the opposite: the client sends ONE new message plus the
- * `conversation_id` it got back on the previous turn. This module decides when a
- * request is a continuation of the previous one and what delta to send.
- *
- * HOW A SESSION IS RECOGNISED. The Harness is stateless — it hands over the full
- * transcript every time — so continuity has to be inferred. The rule: two
- * requests belong to one conversation when the FIRST message is identical and
- * the transcript has GROWN. That is exactly the shape of "the same chat, one
- * more turn". A fresh conversation reuses the same opening only if the user
- * literally starts a new chat with the same first message, in which case the
- * server-side conversation is a harmless extra (and is dropped on TTL).
- *
- * This is a heuristic, so it is deliberately conservative: any doubt (different
- * opening, same length, shorter transcript) starts a NEW conversation, which is
- * the behaviour this plugin had before and is never worse than a wrong reuse.
- *
- * @module dsh-connect-doubao/session
+ * DSH sends a transcript; the CLI keeps a mutable thread. A host session id
+ * selects a candidate, never proof of continuity: only resume if the entire
+ * previously delivered prefix still matches. Keep digests, not user content.
  */
 import { createHash } from 'node:crypto'
+import type { TokenizableMessage as InboundMessage } from './doubao-tokens.ts'
 
-/** Minimal inbound message shape. */
-export interface InboundMessage {
-  role?: string
-  content?: unknown
+export const SESSION_HEADER = 'x-dsh-doubao-session'
+
+/** Only a fixed-size opaque identifier crosses the local HTTP boundary. */
+export function hostSessionKey(id: string): string {
+  return createHash('sha256').update('host\0').update(id).digest('hex').slice(0, 32)
 }
 
 /** What we remember about one Doubao conversation. */
 export interface SessionState {
   /** `conversation_id` the server assigned on the last turn. */
   conversationId: string
-  /** How many inbound messages that turn had. */
+  /** Length of the committed prefix, including the assistant reply. */
   messageCount: number
   /** Epoch ms of the last use, for TTL. */
   at: number
   /** Fingerprint of the tool contract already present in this server-side thread. */
   contractHash?: string
-  /** Fingerprint of the last inbound message already synced to this thread. */
-  tailHash?: string
+  prefixHash?: string
+  /** Only while ACP has returned a local handle: retain the opening turn's account/consent guard. */
+  pendingCloudLink?: ((id: string) => Promise<void>) & { release?: () => void }
 }
 
-function flattenForHash(content: unknown): string {
-  if (typeof content === 'string') return content
-  if (!Array.isArray(content)) return JSON.stringify(content ?? '')
-  return content
-    .map((block) => {
-      if (block !== null && typeof block === 'object') {
-        const b = block as { text?: unknown; content?: unknown }
-        if (typeof b.text === 'string') return b.text
-        if (typeof b.content === 'string') return b.content
+/** Match the OpenAI fields replayed by pi-ai, not ephemeral reasoning metadata. */
+export function transcriptHash(messages: readonly InboundMessage[]): string {
+  const digest = createHash('sha256')
+  for (const message of messages) {
+    let content = message.content ?? ''
+    // pi-ai drops whitespace-only tool-call placeholders and may reserialize JSON arguments.
+    if (message.role === 'assistant' && typeof content === 'string' && !content.trim()) content = ''
+    const calls = message.tool_calls?.map(call => {
+      let args = call.function?.arguments
+      if (typeof args === 'string') {
+        try { args = JSON.parse(args) } catch { /* compare the original text */ }
       }
-      return typeof block === 'string' ? block : JSON.stringify(block)
-    })
-    .join('\n')
-}
-
-/**
- * Deterministic fingerprint of one transcript message (used to detect that the
- * local transcript was compacted, rewound or edited upstream-of-shim, so we do
- * NOT blindly `--resume` a stale cloud thread with mismatched history).
- */
-export function messageTailHash(message: InboundMessage | undefined): string {
-  const s = `${message?.role ?? 'user'}\u0000${flattenForHash(message?.content)}`
-  let h = 2166136261
-  for (let i = 0; i < s.length; i++) h = Math.imul(h ^ s.charCodeAt(i), 16777619)
-  return `${(h >>> 0).toString(16)}:${s.length}`
+      return [call.id, call.function?.name, args]
+    }) ?? []
+    digest.update(JSON.stringify([message.role ?? 'user', message.name, message.tool_call_id, content, calls]))
+  }
+  return digest.digest('hex')
 }
 
 /**
@@ -87,7 +61,7 @@ export const SESSION_TTL_MS = 7 * 24 * 60 * 60 * 1000
 export const SESSION_MAX_ENTRIES = 256
 
 /**
- * Stable key for a transcript's opening HUMAN turn.
+ * Fallback for older hosts without a session id: key by the opening HUMAN turn.
  *
  * Keyed on the first `user` message rather than `messages[0]`: the Harness
  * usually opens with a system prompt that is IDENTICAL across unrelated chats,
@@ -121,15 +95,7 @@ export function isContinuation(
   if (state === undefined) return false
   if (!Array.isArray(messages)) return false
   if (messages.length <= state.messageCount) return false
-  // Verify that the message already synced at our remembered tail position is
-  // still identical. After a local compaction/rewrite the same index points to a
-  // checkpoint or a different turn, and we must start a clean thread instead of
-  // appending only a suffix into a thread whose history diverged.
-  if (state.tailHash !== undefined) {
-    const tailIdx = Math.max(0, state.messageCount - 2)
-    if (messageTailHash(messages[tailIdx]) !== state.tailHash) return false
-  }
-  return true
+  return state.prefixHash !== undefined && transcriptHash(messages.slice(0, state.messageCount)) === state.prefixHash
 }
 
 /**
@@ -167,23 +133,22 @@ export class ConversationStore {
     return state
   }
 
-  remember(key: string | undefined, conversationId: string, messageCount: number, now = Date.now(), contractHash?: string, tailHash?: string): void {
+  remember(
+    key: string | undefined, conversationId: string, messageCount: number, now = Date.now(),
+    contractHash?: string, prefixHash?: string, pendingCloudLink?: SessionState['pendingCloudLink'],
+  ): void {
     if (key === undefined || conversationId === '') return
-    const prev = this.entries.get(key)
     // Re-insert instead of set: Map keeps an existing key's ORIGINAL position,
     // which would make the eviction order insertion-based rather than least-
     // recently-used — evicting a live session while stale ones sit at the end.
     this.entries.delete(key)
-    const hash = contractHash !== undefined ? contractHash : prev?.contractHash
-    const tHash = tailHash !== undefined
-      ? tailHash
-      : prev !== undefined && prev.messageCount === messageCount ? prev.tailHash : undefined
     this.entries.set(key, {
       conversationId,
       messageCount,
       at: now,
-      ...(hash !== undefined ? { contractHash: hash } : {}),
-      ...(tHash !== undefined ? { tailHash: tHash } : {}),
+      ...(contractHash !== undefined ? { contractHash } : {}),
+      ...(prefixHash !== undefined ? { prefixHash } : {}),
+      ...(pendingCloudLink && { pendingCloudLink }),
     })
     if (this.entries.size <= this.maxEntries) return
     // Oldest-first eviction: Map preserves insertion order, and `remember`
@@ -196,6 +161,10 @@ export class ConversationStore {
 
   forget(key: string | undefined): void {
     if (key !== undefined) this.entries.delete(key)
+  }
+
+  clear(): void {
+    this.entries.clear()
   }
 
   get size(): number {

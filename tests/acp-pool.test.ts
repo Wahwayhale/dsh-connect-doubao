@@ -1,13 +1,19 @@
 import { EventEmitter } from 'node:events'
+import { mkdirSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { PassThrough, Writable } from 'node:stream'
 import type { ChildProcess, spawn as SpawnType } from 'node:child_process'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { ACP_POOL_MAX_SESSIONS, ACP_SESSION_IDLE_TTL_MS, ACP_TURN_MAX_MS, DoubaoAcpPool, type AcpChatCallOptions } from '../src/doubao-acp-pool.ts'
+import { CLI_KILL_WAIT_MS, CLI_STDIO_DRAIN_MS } from '../src/doubao-cli-process.ts'
+import { CLI_MAX_FRAME_BYTES } from '../src/doubao-cli-transport.ts'
+import { isRetryableFailure } from '../src/doubao-types.ts'
 import {
   __setAcpChatImplForTests,
   __setCliProcessImplForTests,
+  createCliRuntime,
   cliChat,
+  enqueueCliTurn,
 } from '../src/doubao-cli-upstream.ts'
 import { DoubaoStatsTracker } from '../src/doubao-stats.ts'
 import { createDoubaoShim, type DoubaoShim } from '../src/doubao-shim.ts'
@@ -15,9 +21,12 @@ import type { DoubaoModelInfo } from '../src/doubao-catalog.ts'
 import type { ChatRequestOptions, DoubaoChatResult, StreamCallbacks } from '../src/doubao-types.ts'
 
 interface FakeAcpServerOptions {
+  stallAt?: string
   initialModel?: string
   initialEffort?: string
+  effortAfterModelChange?: string
   failEffortValues?: string[]
+  rejectMode?: boolean
   onPrompt?: (
     srv: FakeAcpServer,
     promptText: string,
@@ -110,6 +119,8 @@ class FakeAcpServer {
     const method = typeof msg['method'] === 'string' ? msg['method'] : ''
     const id = msg['id']
 
+    if (method === this.opts.stallAt) return
+
     // Notification from pool (session/cancel)
     if (method !== '' && id === undefined) {
       if (method === 'session/cancel' && this.activeReply) {
@@ -141,6 +152,10 @@ class FakeAcpServer {
         })
         return
       }
+      case 'session/set_mode':
+        if (this.opts.rejectMode) this.respond(id, undefined, { code: -32601, message: 'Method not found' })
+        else this.respond(id, {})
+        return
       case 'session/set_config_option': {
         const cfgId = String(params['configId'])
         const value = String(params['value'])
@@ -149,6 +164,9 @@ class FakeAcpServer {
           return
         }
         this.settings[cfgId] = value
+        if (cfgId === 'model' && this.opts.effortAfterModelChange) {
+          this.settings['effort'] = this.opts.effortAfterModelChange
+        }
         this.respond(id, {
           configOptions: [
             { id: 'model', currentValue: this.settings['model'] },
@@ -193,7 +211,7 @@ let serverSeq = 0
 
 function makePool(
   opts: FakeAcpServerOptions & { maxSessions?: number; idleTtlMs?: number; timeoutMs?: number; maxTurnMs?: number } = {},
-  hooks: { onSpawn?: (srv: FakeAcpServer) => void } = {},
+  hooks: { onSpawn?: (srv: FakeAcpServer) => void; extraSkillDirs?: () => string[]; enqueue?: typeof enqueueCliTurn } = {},
 ): { pool: DoubaoAcpPool; servers: FakeAcpServer[]; killSpy: ReturnType<typeof vi.fn> } {
   const servers: FakeAcpServer[] = []
   const killSpy = vi.fn()
@@ -206,10 +224,11 @@ function makePool(
 
   const pool = new DoubaoAcpPool({
     spawn: fakeSpawn,
+    ...(hooks.extraSkillDirs ? { extraSkillDirs: hooks.extraSkillDirs } : {}),
     bin: 'fake-doubao',
     cwd: process.cwd(),
     env: () => ({ ...process.env }),
-    enqueue: (fn) => fn(),
+    enqueue: hooks.enqueue ?? (fn => fn()),
     killProcessTree: (c) => {
       killSpy(c)
       try { c.kill('SIGKILL') } catch { /* noop */ }
@@ -248,6 +267,7 @@ function makePool(
 }
 
 afterEach(async () => {
+  vi.useRealTimers()
   __setAcpChatImplForTests(undefined)
   __setCliProcessImplForTests(undefined)
   for (const p of pools.splice(0)) p.dispose()
@@ -255,6 +275,63 @@ afterEach(async () => {
 })
 
 describe('DoubaoAcpPool — warm ACP session reuse & isolation', () => {
+  it('keeps independent warm workers for the same session key in separate plugin mounts', async () => {
+    const servers: FakeAcpServer[] = []
+    const spawn = ((bin: string) => {
+      if (bin === 'taskkill') return Object.assign(new EventEmitter(), { unref() {} })
+      const server = new FakeAcpServer(++serverSeq)
+      servers.push(server)
+      return server.child
+    }) as unknown as typeof SpawnType
+    __setCliProcessImplForTests({ spawn, useAcp: true })
+    const first = createCliRuntime()
+    const second = createCliRuntime()
+    try {
+      expect(first.read().activeCount).toBe(0)
+      expect(servers).toHaveLength(0)
+      await first.chat('a', { sessionKey: 'same' })
+      await second.chat('b', { sessionKey: 'same' })
+      expect(servers).toHaveLength(2)
+      expect(first.read().activeCount).toBe(1)
+      first.dispose()
+      expect(first.read().activeCount).toBe(0)
+      expect(second.read().activeCount).toBe(1)
+      expect(servers.map(s => s.killed)).toEqual([true, false])
+      expect(second.reset(true).activeCount).toBe(0)
+    } finally { first.dispose(); second.dispose() }
+  })
+
+  it('distinguishes verified cloud IDs from local ACP handles across CLI account directories', async () => {
+    const root = join(process.env.LOCALAPPDATA!, 'doubao_cli', 'doubao-cli-pc-login')
+    const write = (user: string, session: string, conversationId: string | number) => {
+      const dir = join(root, user)
+      mkdirSync(dir, { recursive: true })
+      const row = JSON.stringify({ conversationId })
+      writeFileSync(join(dir, 'db_storage.json'), JSON.stringify({ values: { [`acp:session:${session}`]: row } }))
+    }
+    const server = new FakeAcpServer(++serverSeq)
+    const pool = new DoubaoAcpPool({
+      spawn: (() => server.child) as unknown as typeof SpawnType,
+      bin: 'fake', cwd: process.cwd(), env: () => ({}), enqueue: fn => fn(),
+      killProcessTree: child => { child.kill() }, timeoutMs: 5_000,
+    })
+    pools.push(pool)
+    const sessionKey = 'db-lookup'
+    const id = server.acpSessionId
+    const resume = { sessionKey, continueConversation: true, conversationId: id }
+    const local = { conversationId: id, localConversationId: true }
+    write('001', id, '12345678901234567')
+    write('002', id, '12345678901234568')
+    expect(await pool.chat('ambiguous', { sessionKey })).toMatchObject(local)
+    write('001', 'unrelated', '12345678901234567')
+    write('002', id, Number('12345678901234568'))
+    expect(await pool.chat('unsafe numeric ID', resume)).toMatchObject(local)
+    write('002', id, '12345678901234568')
+    const resolved = await pool.chat('correct record', resume)
+    expect(resolved.conversationId).toBe('12345678901234568')
+    expect(resolved.localConversationId).toBeUndefined()
+  })
+
   it('reuses one warm process & session for continuations, sends delta only, and resolves numeric conversationId', async () => {
     const { pool, servers } = makePool()
     const deltas1: string[] = []
@@ -294,6 +371,28 @@ describe('DoubaoAcpPool — warm ACP session reuse & isolation', () => {
     expect(r2.conversationId).toBe(r1.conversationId)
   })
 
+  it('restarts only when effective skill directories change and replays the full transcript', async () => {
+    let dirs = [process.cwd()]
+    const { pool, servers } = makePool({}, { extraSkillDirs: () => dirs })
+    const first = await pool.chat('first', { sessionKey: 'skills' })
+    const next = { sessionKey: 'skills', continueConversation: true, conversationId: first.conversationId, fallbackPrompt: 'full' }
+    dirs = [process.cwd(), '.', 'missing-dir', 'package.json']
+    await pool.chat('delta', next)
+    expect(servers).toHaveLength(1)
+    dirs = []
+    const result = await pool.chat('new delta', next)
+    expect(result.replayedHistory).toBe(true)
+    expect(servers[0]!.killed).toBe(true)
+    expect(servers[1]!.prompts).toEqual(['full'])
+  })
+
+  it('never sends a plan prompt to an ACP session that rejected the mode switch', async () => {
+    const { pool, servers } = makePool({ rejectMode: true })
+    await expect(pool.chat('plan only', { mode: 'plan' })).rejects.toThrow()
+    expect(servers[0]!.prompts).toEqual([])
+    expect(servers[0]!.killed).toBe(true)
+  })
+
   it('updates model on warm session only when changed and tolerates unsupported effort rungs', async () => {
     const { pool, servers } = makePool({ failEffortValues: ['xhigh'] })
     await pool.chat('turn 1', { sessionKey: 'm1', modelId: 'seed-2-2-preview', effort: 'low' })
@@ -306,6 +405,68 @@ describe('DoubaoAcpPool — warm ACP session reuse & isolation', () => {
     expect(servers).toHaveLength(1)
     expect(r2.text).toBe('你好，世界')
     expect(servers[0]!.settings['model']).toBe('person-kimi-k3-2-flash')
+  })
+
+  it('reapplies effort after a model reset and never caches a rejected change as successful', async () => {
+    const rejected = ['xhigh']
+    const { pool, servers } = makePool({ initialEffort: 'high', effortAfterModelChange: 'low', failEffortValues: rejected })
+    const key = { sessionKey: 'switch' }
+    await pool.chat('one', { ...key, effort: 'high' })
+    const warm = { ...key, continueConversation: true, modelId: 'other' }
+    await pool.chat('two', { ...warm, effort: 'high' })
+    expect(servers[0]!.settings['effort']).toBe('high')
+    await pool.chat('three', { ...warm, effort: 'xhigh' })
+    expect(pool.snapshot().sessions[0]?.effort).toBe('high')
+    rejected.length = 0
+    await pool.chat('four', { ...warm, effort: 'xhigh' })
+    expect(servers[0]!.settings['effort']).toBe('xhigh')
+  })
+
+  it('replays full history when the stored thread id no longer matches the warm process', async () => {
+    const { pool, servers } = makePool()
+    await pool.chat('first', { sessionKey: 'branch' })
+    await pool.chat('delta', {
+      sessionKey: 'branch', continueConversation: true, conversationId: 'other-thread', fallbackPrompt: 'full transcript',
+    })
+    expect(servers[0]!.killed).toBe(true)
+    expect(servers[1]!.prompts).toEqual(['full transcript'])
+  })
+
+  it('keeps idle alive across a fragmented standalone ACP tool result', async () => {
+    vi.useFakeTimers()
+    const { pool, killSpy } = makePool({
+      timeoutMs: 30,
+      onPrompt: (srv, _prompt, reply) => {
+        const update = { sessionUpdate: 'tool_call', toolCallId: 'a', status: 'completed', rawOutput: 'x'.repeat(128 * 1024) }
+        const line = JSON.stringify({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: srv.acpSessionId, update } })
+        setTimeout(() => srv.stdout.write(line.slice(0, 65536)), 20)
+        setTimeout(() => srv.stdout.write(line.slice(65536, 131072)), 40)
+        setTimeout(() => {
+          srv.stdout.write(line.slice(131072) + '\n')
+          srv.notify({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'done' } })
+          reply({ stopReason: 'end_turn' })
+        }, 60)
+      },
+    })
+    const result = pool.chat('work', {}).catch(error => error)
+    await vi.advanceTimersByTimeAsync(60)
+    expect(await result).toMatchObject({ text: 'done' })
+    expect(killSpy).not.toHaveBeenCalled()
+    expect(vi.getTimerCount()).toBe(0)
+  })
+
+  it('preserves multi-byte characters split between ACP pipe writes', async () => {
+    const text = '你😀'
+    const { pool } = makePool({ onPrompt: (srv, _p, reply) => {
+      const update = { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text } }
+      const line = JSON.stringify({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: srv.acpSessionId, update } })
+      for (const byte of Buffer.from(line + '\n')) srv.stdout.write(Buffer.from([byte]))
+      reply({ stopReason: 'end_turn' })
+    } })
+    const pieces: string[] = []
+    const result = await pool.chat('hello', { sessionKey: 'split', callbacks: { onText: p => pieces.push(p) } })
+    expect(pieces).toEqual([text])
+    expect(result.text).toBe(text)
   })
 
   it('forwards agent_thought_chunk to onThinking and returns reasoningText', async () => {
@@ -401,6 +562,48 @@ describe('DoubaoAcpPool — warm ACP session reuse & isolation', () => {
     expect((r803?.['result'] as { outcome: { outcome: string } }).outcome.outcome).toBe('cancelled')
   })
 
+  it.each([
+    ['initialize', 'abort'],
+    ['session/new', 'dispose'],
+    ['session/set_mode', 'abort'],
+    ['session/set_config_option', 'dispose'],
+  ])('cleans up a stalled %s on %s without sending a prompt', async (stallAt, action) => {
+    const { pool, servers, killSpy } = makePool({ stallAt })
+    const ac = new AbortController()
+    const pending = pool.chat('never send', { signal: ac.signal, mode: 'plan', effort: 'low' })
+    await new Promise<void>((resolve) => setImmediate(resolve))
+    expect(servers[0]!.received.at(-1)?.['method']).toBe(stallAt)
+    if (action === 'abort') ac.abort()
+    else pool.dispose()
+    await expect(pending).rejects.toMatchObject({ name: 'AbortError' })
+    expect(servers[0]!.prompts).toEqual([])
+    expect(killSpy).toHaveBeenCalledTimes(1)
+    expect(pool.size).toBe(0)
+  })
+
+  it('suspends on a synchronous tool update and restores idle only after the last tool finishes', async () => {
+    vi.useFakeTimers()
+    try {
+      const { pool, servers } = makePool({
+        timeoutMs: 20,
+        onPrompt: (srv) => {
+          srv.notify({ sessionUpdate: 'tool_call_update', toolCallId: 'a', status: 'in_progress' })
+          srv.notify({ sessionUpdate: 'tool_call', toolCallId: 'b', status: 'pending' })
+          srv.notify({ sessionUpdate: 'tool_call_update', toolCallId: 'b', status: 'completed' })
+        },
+      })
+      const pending = expect(pool.chat('tools', {})).rejects.toThrow(/timeout/)
+      await vi.advanceTimersByTimeAsync(100)
+      expect(servers[0]!.killed).toBe(false)
+      servers[0]!.notify({ sessionUpdate: 'tool_call', toolCallId: 'a', status: 'failed' })
+      await vi.advanceTimersByTimeAsync(21)
+      await pending
+      expect(servers[0]!.killed).toBe(true)
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
   it('sends session/cancel on abort and rejects with AbortError', async () => {
     const { pool, servers } = makePool({
       onPrompt: () => { /* never replies unless cancelled */ },
@@ -410,6 +613,27 @@ describe('DoubaoAcpPool — warm ACP session reuse & isolation', () => {
     setTimeout(() => ac.abort(), 30)
     await expect(p).rejects.toMatchObject({ name: 'AbortError' })
     expect(servers[0]!.received.some((m) => m['method'] === 'session/cancel')).toBe(true)
+  })
+
+  it('drains a final ACP reply after exit without reusing the dead process', async () => {
+    vi.useFakeTimers()
+    const { pool, servers } = makePool({
+      timeoutMs: 20,
+      onPrompt: (srv, _prompt, reply) => {
+        srv.child.emit('exit', 0, null)
+        setTimeout(() => {
+          srv.notify({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'late' } })
+          reply({ stopReason: 'end_turn' })
+          srv.child.emit('close', 0, null)
+        }, 40)
+      },
+    })
+    const result = pool.chat('question', { sessionKey: 'one' })
+    await vi.advanceTimersByTimeAsync(40)
+    await expect(result).resolves.toMatchObject({ text: 'late' })
+    expect(servers[0]!.killed).toBe(false)
+    expect(pool.size).toBe(0)
+    expect(vi.getTimerCount()).toBe(0)
   })
 
   it('evicts LRU idle session child when exceeding maxSessions and never reuses evicted session', async () => {
@@ -435,11 +659,12 @@ describe('DoubaoAcpPool — warm ACP session reuse & isolation', () => {
     expect(ACP_POOL_MAX_SESSIONS).toBeGreaterThanOrEqual(8)
     expect(ACP_SESSION_IDLE_TTL_MS).toBeGreaterThanOrEqual(60 * 60 * 1000)
     expect(ACP_TURN_MAX_MS).toBe(0)
+    vi.useFakeTimers()
 
     const { pool } = makePool({
       timeoutMs: 80,
       onPrompt: (srv, _p, reply) => {
-        // Emit 3 chunks spaced 50ms apart (total ~170ms > 80ms idle timeout).
+        // Each gap is under the idle limit, but 150ms in total exceeds it.
         let count = 0
         const iv = setInterval(() => {
           count++
@@ -451,8 +676,10 @@ describe('DoubaoAcpPool — warm ACP session reuse & isolation', () => {
         }, 50)
       },
     })
-    const res = await pool.chat('长流式任务', { sessionKey: 'stream-keepalive' })
-    expect(res.text).toBe('chunk1-chunk2-chunk3-')
+    const result = expect(pool.chat('长流式任务', { sessionKey: 'stream-keepalive' }))
+      .resolves.toMatchObject({ text: 'chunk1-chunk2-chunk3-' })
+    await vi.advanceTimersByTimeAsync(150)
+    await result
   })
 })
 
@@ -493,6 +720,139 @@ describe('cliChat — ACP primary with safe `-p` fallback', () => {
     __setCliProcessImplForTests({ spawn: fakeSpawn })
     return calls
   }
+
+  it('does not replay an RPC failure after a fragmented 9 MiB tool-only notification', async () => {
+    const fallback = installFakePSpawn('unexpected replay')
+    const { pool } = makePool({
+      onPrompt: (srv, _prompt, reply) => {
+        const update = { sessionUpdate: 'tool_call', toolCallId: 'a', status: 'completed', rawOutput: 'x'.repeat(9 * 1024 * 1024) }
+        const frame = JSON.stringify({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: srv.acpSessionId, update } })
+        srv.stdout.write(frame.slice(0, -1))
+        srv.stdout.write(frame.slice(-1) + '\n')
+        reply(undefined, { code: -32001, message: 'failed prompt' })
+      },
+    })
+    __setAcpChatImplForTests((prompt, opts) => pool.chat(prompt, opts))
+    await expect(cliChat('work')).rejects.toThrow(/failed prompt/)
+    expect(fallback).toHaveLength(0)
+  })
+
+  it.each(['fragmented', 'one write'])('rejects oversized ACP records without replay and releases the FIFO (%s)', async mode => {
+    vi.useFakeTimers()
+    const fallback = installFakePSpawn('unexpected replay')
+    const { pool, servers, killSpy } = makePool({
+      timeoutMs: 0,
+      onPrompt: (srv, prompt, reply) => {
+        if (prompt !== 'next') return
+        srv.notify({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'recovered' } })
+        reply({ stopReason: 'end_turn' })
+      },
+    }, { enqueue: enqueueCliTurn })
+    __setAcpChatImplForTests((prompt, opts) => pool.chat(prompt, opts))
+    const first = cliChat('work', { sessionKey: 'same' }).catch(error => error)
+    const next = cliChat('next', { sessionKey: 'same', continueConversation: true })
+    await vi.advanceTimersByTimeAsync(0)
+    const old = servers[0]!
+    if (mode === 'fragmented') {
+      // Multibyte input, no newline and no terminal reply. Reject at limit + 1, not on close.
+      const chunk = Buffer.alloc(64 * 1024, '😀')
+      for (let i = 0; i < CLI_MAX_FRAME_BYTES; i += chunk.length) old.stdout.write(chunk)
+      expect(old.killed).toBe(false)
+      old.stdout.write('x')
+    } else {
+      const frame = Buffer.alloc(CLI_MAX_FRAME_BYTES + 2, 'x')
+      frame[frame.length - 1] = 10
+      old.stdout.write(frame)
+    }
+    expect(killSpy).toHaveBeenCalledOnce()
+    expect(old.stdout.destroyed).toBe(true)
+    await vi.advanceTimersByTimeAsync(5)
+    const failure = await first
+    expect(failure).toMatchObject({ local: true, message: expect.stringMatching(/ACP.*单帧.*上限.*不会自动重放/) })
+    expect(isRetryableFailure(failure)).toBe(false)
+    await expect(next).resolves.toMatchObject({ text: 'recovered' })
+    expect(servers.map(s => s.prompts)).toEqual([['work'], ['next']])
+    expect(fallback).toHaveLength(0)
+    expect(vi.getTimerCount()).toBe(0)
+  })
+
+  it('forbids fallback on an oversized handshake frame before there is an active turn', async () => {
+    const fallback = installFakePSpawn('unexpected replay')
+    const { pool, servers } = makePool({ stallAt: 'initialize' })
+    __setAcpChatImplForTests((prompt, opts) => pool.chat(prompt, opts))
+    const first = cliChat('work')
+    servers[0]!.stdout.write(Buffer.alloc(CLI_MAX_FRAME_BYTES + 1, 'x'))
+    await expect(first).rejects.toMatchObject({ local: true, message: expect.stringMatching(/ACP.*单帧/) })
+    expect(pool.size).toBe(0)
+    expect(fallback).toHaveLength(0)
+  })
+
+  it.each([true, false])('releases the FIFO after exit with inherited pipes, without replay (tool=%s)', async tool => {
+    vi.useFakeTimers()
+    const fallback = installFakePSpawn('unexpected replay')
+    const { pool, servers } = makePool({
+      timeoutMs: tool ? 20 : 0,
+      onPrompt: (srv, prompt, reply) => {
+        if (prompt === 'next') return reply({ stopReason: 'end_turn' })
+        if (tool) srv.notify({ sessionUpdate: 'tool_call', toolCallId: 'a', status: 'in_progress' })
+      },
+    }, { enqueue: enqueueCliTurn })
+    __setAcpChatImplForTests((prompt, opts) => pool.chat(prompt, opts))
+    const interrupted = expect(cliChat('work', { sessionKey: 'one' })).rejects.toThrow(/exit=1/)
+    const next = cliChat('next', { sessionKey: 'one' })
+    await vi.advanceTimersByTimeAsync(60_000)
+    expect(servers).toHaveLength(1)
+    const old = servers[0]!
+    expect(old.killed).toBe(false)
+    old.child.emit('exit', 1, null) // No close, no tool result, no status polling.
+    await vi.advanceTimersByTimeAsync(CLI_STDIO_DRAIN_MS)
+    await interrupted
+    await next
+    expect(fallback).toHaveLength(0)
+    expect(old.killed).toBe(false)
+    expect(old.stdout.destroyed).toBe(true)
+    old.child.emit('close', 1, null)
+    expect(servers[1]!.prompts).toEqual(['next'])
+    expect(pool.size).toBe(1)
+  })
+
+  it.each([false, true])('holds a cancelled warm turn until exit or a bounded wait (ignores cancel=%s)', async ignores => {
+    vi.useFakeTimers()
+    const fallback = installFakePSpawn('unexpected replay')
+    const { pool, servers } = makePool({
+      ...(ignores ? { stallAt: 'session/cancel' } : {}),
+      onPrompt: (srv, prompt, reply) => {
+        if (prompt !== 'delta') return reply({ stopReason: 'end_turn' })
+        srv.notify({ sessionUpdate: 'tool_call', toolCallId: 't', status: 'in_progress' })
+      },
+    }, { enqueue: enqueueCliTurn })
+    __setAcpChatImplForTests((prompt, opts) => pool.chat(prompt, opts))
+    const sessionKey = 'same'
+    const first = await cliChat('first', { sessionKey })
+    const old = servers[0]!
+    vi.mocked(old.child.kill).mockReturnValue(true) // kill requested, not yet exited
+    const ac = new AbortController()
+    const cancelled = expect(cliChat('delta', {
+      sessionKey, conversationId: first.conversationId, continueConversation: true, signal: ac.signal,
+    })).rejects.toMatchObject({ name: 'AbortError' })
+    await vi.advanceTimersByTimeAsync(0)
+    expect(old.prompts).toEqual(['first', 'delta'])
+    ac.abort()
+    const next = cliChat('rebuild', { sessionKey })
+    await vi.advanceTimersByTimeAsync(ignores ? 15_000 : 0)
+    expect(old.child.kill).toHaveBeenCalledOnce()
+    await vi.advanceTimersByTimeAsync(CLI_KILL_WAIT_MS - 1)
+    expect(servers).toHaveLength(1)
+    if (ignores) await vi.advanceTimersByTimeAsync(1)
+    else old.child.emit('exit', null, 'SIGKILL')
+    await cancelled
+    await next
+    expect(old.child.listenerCount('exit') + old.child.listenerCount('close')).toBe(0)
+    expect(old.stdout.destroyed).toBe(true)
+    expect(old.stderr.destroyed).toBe(true)
+    expect(servers[1]!.prompts).toEqual(['rebuild'])
+    expect(fallback).toHaveLength(0)
+  })
 
   it('uses ACP result directly when ACP succeeds and forwards sessionKey / model / clamped effort', async () => {
     const calls = installFakePSpawn('不应走到 -p')
@@ -545,6 +905,274 @@ describe('cliChat — ACP primary with safe `-p` fallback', () => {
     })
     await expect(cliChat('你好', { callbacks: { onText: () => {} } })).rejects.toThrow('半截回复'.length > 0 ? /stream broke|ACP/ : /./)
     expect(calls).toHaveLength(0)
+  })
+
+  describe('DSH PTC native failures', () => {
+    const declaredTools = [{ type: 'function', function: { name: 'run_code' } }]
+    const diagnostic = 'Function(run_code) not found'
+    const failed = { sessionUpdate: 'tool_call_update', toolCallId: 'r', status: 'failed' }
+    const content = [{ type: 'content', content: { type: 'text', text: diagnostic } }]
+    const options = { sessionKey: 'ptc', continueConversation: true, declaredTools, fallbackPrompt: 'full history' }
+
+    it.each(['rawOutput', 'content', 'split', 'title'])('surfaces failed %s without executing input or contaminating the warm turn', async source => {
+      const fallback = installFakePSpawn()
+      const { pool, servers } = makePool({
+        onPrompt(srv, _, reply) {
+          if (srv.prompts.length === 1) {
+            srv.requestFromServer('session/request_permission', {
+              toolCall: { name: 'run_code', kind: 'execute', rawInput: { code: 'PRIVATE_PROGRAM' } },
+              options: [{ optionId: 'allow_once', kind: 'allow_once' }],
+            })
+            srv.notify({ sessionUpdate: 'tool_call', toolCallId: 'r', title: 'run_code', status: 'pending',
+              ...(source === 'split' ? { content } : {}) })
+            srv.notify({ ...failed, rawInput: { code: 'PRIVATE_PROGRAM' },
+              ...(source === 'split' ? {} : { [source]: source === 'content' ? content : diagnostic }) })
+          }
+          reply({ stopReason: 'end_turn' })
+        },
+      })
+      __setAcpChatImplForTests((prompt, opts) => pool.chat(prompt, opts))
+      const first = await cliChat('delta', options)
+      expect(first.text).toContain(diagnostic)
+      expect(first.text.match(/standard/g)).toHaveLength(1)
+      expect(first.text).not.toContain('PRIVATE_PROGRAM')
+      expect(first.toolCalls).toBeUndefined()
+      const warm = await cliChat('[tool result] ok', { ...options, conversationId: first.conversationId })
+      expect(warm.text).not.toContain('standard')
+      expect(servers).toHaveLength(1)
+      const server = servers[0]!
+      expect(server.received).toContainEqual(expect.objectContaining({ id: 99001, result: { outcome: { outcome: 'cancelled' } } }))
+      expect(server.prompts).toEqual([expect.stringMatching(/^full history/), expect.stringMatching(/^\[tool result\] ok/)])
+      for (const prompt of server.prompts) {
+        expect(prompt.match(/【DSH PTC】/g)).toHaveLength(1)
+        expect(prompt).toContain('严禁调用你自带的 Bash')
+      }
+      expect(fallback).toHaveLength(0)
+    })
+
+    it.each(['rpc', 'native', 'stream', 'stderr', 'clipped stderr'])('does not replay %s failures through -p even on a dead-session error', async source => {
+      const fallback = installFakePSpawn()
+      const { pool, servers } = makePool({
+        onPrompt(srv, _, reply) {
+          if (source === 'native') srv.notify({ ...failed, content })
+          if (source === 'stderr' || source === 'clipped stderr') {
+            srv.stderr.write('Function(run_')
+            srv.stderr.write('code) not found' + (source === 'clipped stderr' ? '\n' + 'x'.repeat(110_000) : ''))
+          }
+          if (source === 'stream') for (const text of ['Function(run_', 'code) not found']) {
+            srv.notify({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text } })
+          }
+          reply(undefined, { code: -32001, message: 'session not found ' + 'x'.repeat(600),
+            ...(source === 'rpc' ? { data: { error: { message: diagnostic } } } : {}) })
+        },
+      })
+      __setAcpChatImplForTests((prompt, opts) => pool.chat(prompt, opts))
+      await expect(cliChat('delta', options)).rejects.toMatchObject({ local: true, transport: false, message: expect.stringContaining('standard') })
+      expect(servers[0]!.prompts).toHaveLength(1)
+      expect(fallback).toHaveLength(0)
+    })
+
+    it.each(['rpc', 'stderr'])('marks a %s-only failure unsafe to replay without a tool update or terminal result', async source => {
+      const onNoReplay = vi.fn()
+      const { pool } = makePool({
+        onPrompt(srv, _, reply) {
+          if (source === 'rpc') return reply(undefined, { code: -32001, message: 'session not found', data: diagnostic })
+          srv.stderr.write(diagnostic + '\n' + 'x'.repeat(110_000))
+          srv.child.emit('error', new Error('pipe lost'))
+        },
+      })
+      await expect(pool.chat('question', { ...options, onNoReplay })).rejects.toMatchObject({ local: true, transport: false })
+      expect(onNoReplay).toHaveBeenCalled()
+      expect(pool.size).toBe(0)
+    })
+
+    it('keeps clipped stderr on an empty end_turn, but not on later replies or warm turns', async () => {
+      const { pool, servers } = makePool({
+        onPrompt(srv, _, reply) {
+          if (srv.prompts.length === 1) {
+            srv.stderr.write('Function(run_')
+            srv.stderr.write('code) not found\n' + 'x'.repeat(110_000))
+          } else if (srv.prompts.length === 2) {
+            srv.stderr.write(diagnostic)
+            srv.notify({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'done' } })
+          }
+          reply({ stopReason: 'end_turn' })
+        },
+      })
+      const first = await pool.chat('first', options)
+      expect(first.text.match(/standard/g)).toHaveLength(1)
+      expect(first.text).not.toContain('x'.repeat(100))
+      expect((await pool.chat('recovered', options)).text).toBe('done')
+      expect((await pool.chat('empty', options)).text).not.toContain('standard')
+      expect(servers).toHaveLength(1)
+    })
+
+    it('does not classify a new process error using the previous warm prompt’s stderr', async () => {
+      const fallback = installFakePSpawn('fresh fallback')
+      const { pool, servers } = makePool({
+        onPrompt(srv, _, reply) {
+          if (srv.prompts.length === 1) {
+            srv.stderr.write(diagnostic)
+            srv.notify({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'done' } })
+            reply({ stopReason: 'end_turn' })
+          } else {
+            srv.child.emit('error', new Error('pipe lost'))
+          }
+        },
+      })
+      __setAcpChatImplForTests((prompt, opts) => pool.chat(prompt, opts))
+      expect((await cliChat('first', options)).text).toBe('done')
+      expect((await cliChat('second', options)).text).toBe('fresh fallback')
+      expect(servers).toHaveLength(1)
+      expect(fallback).toHaveLength(1)
+    })
+
+    it.each(['unrelated', 'same', 'multiple'])('correlates native recovery by toolCallId (%s)', async source => {
+      const { pool } = makePool({
+        onPrompt(srv, _, reply) {
+          srv.notify({ ...failed, content })
+          if (source === 'multiple') srv.notify({ ...failed, toolCallId: 'other', content })
+          srv.notify({ ...failed, toolCallId: source === 'same' ? 'r' : 'other', status: 'completed' })
+          reply({ stopReason: 'end_turn' })
+        },
+      })
+      const result = await pool.chat('question', options)
+      expect(result.text.includes('standard')).toBe(source !== 'same')
+    })
+
+    it('does not pair a failed tool with a completion when both lack an ID', async () => {
+      const { pool } = makePool({
+        onPrompt(srv, _, reply) {
+          srv.notify({ sessionUpdate: 'tool_call_update', status: 'failed', content })
+          srv.notify({ sessionUpdate: 'tool_call_update', status: 'completed' })
+          reply({ stopReason: 'end_turn' })
+        },
+      })
+      expect((await pool.chat('question', options)).text).toContain('standard')
+    })
+
+    it.each(['r', 'other'])('never replays an RPC error after tool %s completes, even after recovery', async toolCallId => {
+      const fallback = installFakePSpawn()
+      const { pool, servers } = makePool({
+        onPrompt(srv, _, reply) {
+          srv.notify({ ...failed, content })
+          srv.notify({ ...failed, toolCallId, status: 'completed' })
+          reply(undefined, { code: -32001, message: 'session not found' })
+        },
+      })
+      __setAcpChatImplForTests((prompt, opts) => pool.chat(prompt, opts))
+      await expect(cliChat('delta', options)).rejects.toMatchObject(toolCallId === 'r'
+        ? { message: expect.stringContaining('session not found'), local: false }
+        : { message: expect.stringContaining('standard'), local: true, transport: false })
+      expect(servers[0]!.prompts).toHaveLength(1)
+      expect(fallback).toHaveLength(0)
+    })
+
+    it.each(['completed', 'rawInput', 'other id', 'recovered', 'ordinary'])('ignores %s as evidence of a PTC failure', async source => {
+      const { pool } = makePool({
+        onPrompt(srv, _, reply) {
+          srv.notify({ sessionUpdate: 'agent_thought_chunk', content: { type: 'text', text: diagnostic } })
+          if (source === 'other id') srv.notify({ sessionUpdate: 'tool_call', toolCallId: 'other', status: 'pending', content })
+          if (source === 'completed') srv.notify({ ...failed, status: 'completed', content })
+          else if (source === 'rawInput' || source === 'other id') srv.notify({ ...failed, rawInput: { code: diagnostic } })
+          else srv.notify({ ...failed, content })
+          if (source === 'recovered') srv.notify({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'done' } })
+          reply({ stopReason: 'end_turn' })
+        },
+      })
+      const reply = await pool.chat('question', source === 'ordinary' ? { declaredTools: [{ type: 'function', function: { name: 'read' } }] } : options)
+      expect(reply.text).not.toContain('standard')
+      if (source === 'recovered') expect(reply.text).toBe('done')
+    })
+  })
+
+  it('does not replay partially answered non-streaming requests without external callbacks', async () => {
+    const calls = installFakePSpawn('unwanted replay')
+    __setAcpChatImplForTests(async (_prompt, options) => {
+      options.callbacks?.onText?.('partial answer')
+      throw new Error('stream broke halfway')
+    })
+    await expect(cliChat('question')).rejects.toThrow(/stream broke/)
+    expect(calls).toHaveLength(0)
+  })
+
+  it.each(['thinking', 'tool', 'cancelled'])('never replays a %s turn without visible text', async (phase) => {
+    const calls = installFakePSpawn('unwanted replay')
+    const { pool } = makePool({
+      onPrompt: (srv, _prompt, reply) => {
+        if (phase === 'cancelled') return reply({ stopReason: 'cancelled' })
+        if (phase === 'thinking') {
+          srv.notify({ sessionUpdate: 'agent_thought_chunk', content: { type: 'text', text: 'partial' } })
+        } else {
+          srv.notify({ sessionUpdate: 'tool_call', toolCallId: 'a', status: 'in_progress' })
+          srv.notify({ sessionUpdate: 'tool_call_update', toolCallId: 'a', status: 'completed' })
+        }
+        reply(undefined, { code: -32001, message: 'failed prompt' })
+      },
+    })
+    __setAcpChatImplForTests((prompt, options) => pool.chat(prompt, options))
+    await expect(cliChat('question')).rejects.toThrow(/failed prompt|cancelled/)
+    expect(calls).toHaveLength(0)
+  })
+
+  it.each([
+    ['cancelled', 'partial'], ['refusal', 'partial'], ['refusal', ''],
+  ])('rejects terminal stop %s with output "%s" without a second submission', async (stopReason, text) => {
+    const calls = installFakePSpawn('unwanted replay')
+    const { pool } = makePool({
+      onPrompt: (srv, _prompt, reply) => {
+        if (text) srv.notify({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text } })
+        reply({ stopReason })
+      },
+    })
+    __setAcpChatImplForTests((prompt, options) => pool.chat(prompt, options))
+    await expect(cliChat('question')).rejects.toThrow('stopReason=' + stopReason)
+    expect(calls).toHaveLength(0)
+    expect(pool.snapshot().activeCount).toBe(0)
+  })
+
+  it('retires a live ACP child after an RPC failure and rebuilds from the successful fallback on turn three', async () => {
+    const calls = installFakePSpawn('fallback answer', 'fallback-id')
+    const { pool, servers } = makePool({
+      onPrompt: (srv, prompt, reply) => {
+        if (prompt === 'second') return reply(undefined, { code: -32001, message: 'failed prompt' })
+        srv.notify({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'ok' } })
+        reply({ stopReason: 'end_turn' })
+      },
+    })
+    __setAcpChatImplForTests((prompt, options) => pool.chat(prompt, options))
+    const sessionKey = 'three-turns'
+    const first = await cliChat('first', { sessionKey })
+    const second = await cliChat('second', {
+      sessionKey, conversationId: first.conversationId, continueConversation: true, fallbackPrompt: 'first + second',
+    })
+    expect(second.conversationId).toBe('fallback-id')
+    expect(second.replayedHistory).toBe(true)
+    expect(servers[0]!.killed).toBe(true)
+    const full = 'first + second + fallback answer + third'
+    await cliChat('third', { sessionKey, conversationId: second.conversationId, continueConversation: true, fallbackPrompt: full })
+    expect(calls).toHaveLength(1)
+    expect(servers[1]!.prompts).toEqual([full])
+  })
+
+  it.each([false, true])('keeps the same DSH tool instructions on cold ACP replay and warm delta (images=%s)', async hasImages => {
+    const { pool, servers } = makePool()
+    __setAcpChatImplForTests((prompt, options) => pool.chat(prompt, options))
+    const options = {
+      sessionKey: 'tool-rebuild', continueConversation: true, hasImages,
+      declaredTools: [{ type: 'function', function: { name: 'read_file' } }],
+    }
+    const cold = await cliChat('delta', { ...options, conversationId: 'gone', fallbackPrompt: 'history + delta' })
+    const warm = await cliChat('next', { ...options, conversationId: cold.conversationId, fallbackPrompt: 'history + delta + next' })
+    expect(cold.replayedHistory).toBe(true)
+    expect(warm.replayedHistory).not.toBe(true)
+    const [full, delta] = servers[0]!.prompts
+    expect(full).toMatch(/^history \+ delta/)
+    expect(delta).toMatch(/^next/)
+    const note = full!.slice('history + delta'.length)
+    expect(note).toContain('严禁调用你自带的 Bash/PowerShell')
+    expect(note).toBe(delta!.slice('next'.length))
+    expect(note.includes('图片附件')).toBe(hasImages)
   })
 
   it('propagates user AbortError from ACP without falling back to `-p`', async () => {

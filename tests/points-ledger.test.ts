@@ -1,5 +1,9 @@
-import { afterEach, describe, expect, it, vi } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { mkdtempSync, promises as fs, readdirSync, rmSync } from 'node:fs'
+import { rename, writeFile } from 'node:fs/promises'
 import type { IncomingMessage, ServerResponse } from 'node:http'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import {
   __setPointsUsageLedgerForTests,
   PointsUsageLedger,
@@ -14,6 +18,10 @@ const fetchQuotaMock = vi.fn(async () => ({ exhausted: false, windows: [], fetch
 vi.mock('../src/doubao-quota.ts', async (importOriginal) => {
   const actual = await importOriginal<typeof import('../src/doubao-quota.ts')>()
   return { ...actual, fetchQuota: (...args: unknown[]) => fetchQuotaMock(...args) }
+})
+vi.mock('node:fs/promises', async (original) => {
+  const actual = await original<typeof import('node:fs/promises')>()
+  return { ...actual, rename: vi.fn(actual.rename), writeFile: vi.fn(actual.writeFile) }
 })
 
 const shims: DoubaoShim[] = []
@@ -42,6 +50,121 @@ function makeFakeReq(method: string, body?: unknown, writeHeader = true): Incomi
   }) as unknown as IncomingMessage
 }
 
+describe('PointsUsageLedger persistence', () => {
+  const stats = { inputTokens: 2, outputTokens: 1, durationMs: 10 }
+  let dir: string
+  let storagePath: string
+  beforeEach(() => {
+    dir = mkdtempSync(join(tmpdir(), 'doubao-ledger-'))
+    storagePath = join(dir, 'ledger.json')
+  })
+  afterEach(() => {
+    vi.mocked(rename).mockReset()
+    vi.mocked(writeFile).mockReset()
+    rmSync(dir, { recursive: true, force: true })
+  })
+
+  const open = (read = async () => 100) => new PointsUsageLedger(read, { storagePath })
+  const append = (ledger: PointsUsageLedger, model: string) => ledger.begin({ model, modelName: model }).complete(stats)
+
+  function holdNextRename() {
+    const started = Promise.withResolvers<void>()
+    const release = Promise.withResolvers<void>()
+    vi.mocked(rename).mockImplementationOnce(async (from, to) => {
+      started.resolve()
+      await release.promise
+      await fs.rename(from, to)
+    })
+    return { started: started.promise, release: release.resolve }
+  }
+
+  it('serializes concurrent saves and resolves complete only after publication', async () => {
+    const ledger = open()
+    const gate = holdNextRename()
+    const turn = ledger.begin({ model: 'a', modelName: 'a' })
+    const completed = vi.fn()
+    const first = turn.complete(stats).then(completed)
+    const repeated = turn.complete(stats).then(completed)
+    await gate.started
+    const more = ['b', 'c'].map(model => append(ledger, model))
+    try {
+      await vi.waitFor(() => expect(ledger.view().totalCalls).toBe(3))
+      expect(writeFile).toHaveBeenCalledOnce()
+      expect(completed).not.toHaveBeenCalled()
+      expect(open().view().totalCalls).toBe(0)
+    } finally { gate.release() }
+    await Promise.all([first, repeated, ...more])
+    expect(open().view().entries).toEqual(ledger.view().entries)
+    expect(readdirSync(dir)).toEqual(['ledger.json'])
+  })
+
+  it('preserves an in-flight publication when the next queued write fails', async () => {
+    const ledger = open()
+    const gate = holdNextRename()
+    const first = append(ledger, 'first')
+    await gate.started
+    vi.mocked(writeFile).mockRejectedValueOnce(new Error('disk full'))
+    const next = append(ledger, 'second')
+    try {
+      await vi.waitFor(() => expect(ledger.view().totalCalls).toBe(2))
+    } finally { gate.release() }
+    await Promise.all([first, next])
+    expect(open().view().entries.map(e => e.model)).toEqual(['first'])
+    expect(readdirSync(dir)).toEqual(['ledger.json'])
+  })
+
+  it('clear invalidates a pending rename and queued snapshots synchronously', async () => {
+    const ledger = open()
+    await append(ledger, 'saved')
+    const gate = holdNextRename()
+    const pending = append(ledger, 'publishing')
+    await gate.started
+    const queued = append(ledger, 'queued')
+    try {
+      await vi.waitFor(() => expect(ledger.view().totalCalls).toBe(3))
+      ledger.clear()
+      expect(ledger.view().totalCalls).toBe(0)
+      expect(open().view().totalCalls).toBe(0)
+    } finally { gate.release() }
+    await Promise.all([pending, queued])
+    expect(open().view().totalCalls).toBe(0)
+    expect(readdirSync(dir)).toEqual(['ledger.json'])
+  })
+
+  it('ignores a pre-clear after-read that finishes after a new save', async () => {
+    const after = Promise.withResolvers<number>()
+    const started = Promise.withResolvers<void>()
+    const ledger = open(vi.fn(async () => 100).mockResolvedValueOnce(100).mockImplementationOnce(() => {
+      started.resolve()
+      return after.promise
+    }))
+    const pending = append(ledger, 'old')
+    await started.promise
+    ledger.clear()
+    await append(ledger, 'new')
+    after.resolve(97)
+    await pending
+    expect(ledger.view().entries.map(e => e.model)).toEqual(['new'])
+    expect(open().view().entries).toEqual(ledger.view().entries)
+  })
+
+  it('keeps the last snapshot on partial write or rename failure and recovers on the next save', async () => {
+    const ledger = open()
+    await append(ledger, 'saved')
+    vi.mocked(writeFile).mockImplementationOnce(async (file) => {
+      await fs.writeFile(file, '{')
+      throw new Error('disk full')
+    })
+    await append(ledger, 'partial')
+    vi.mocked(rename).mockRejectedValueOnce(new Error('busy'))
+    await append(ledger, 'busy')
+    expect(open().view().entries.map(e => e.model)).toEqual(['saved'])
+    expect(readdirSync(dir)).toEqual(['ledger.json'])
+    await append(ledger, 'recovered')
+    expect(open().view().entries.map(e => e.model)).toEqual(['recovered', 'busy', 'partial', 'saved'])
+  })
+})
+
 describe('PointsUsageLedger — measured per-call points deduction', () => {
   it('computes integer balance delta per call, aggregates by model and keeps newest first', async () => {
     const readings = [1000, 994, 994, 989] // call 1: 6 pts, call 2: 5 pts
@@ -64,6 +187,54 @@ describe('PointsUsageLedger — measured per-call points deduction', () => {
     expect(v.byModel).toHaveLength(2)
     expect(v.byModel[0]!.model).toBe('m1') // 6 > 5 sorted by points desc
     expect(v.byModel[0]!.points).toBe(6)
+  })
+
+  it('counts measured calls including zeroes using the same server midnight as the daily totals', async () => {
+    const midnight = new Date(2026, 11, 31).getTime()
+    let now = midnight - 1
+    const readings = [100, 94, undefined, 94, 94]
+    const ledger = new PointsUsageLedger(async () => readings.shift(), { now: () => now })
+    const append = (model: string) => ledger.begin({ model, modelName: model })
+      .complete({ inputTokens: 1, outputTokens: 1, durationMs: 1 })
+
+    await append('image') // 6 points yesterday
+    expect(ledger.view()).toMatchObject({ todayCalls: 1, todayMeasuredCount: 1, todayMeasuredPoints: 6 })
+
+    now = midnight
+    await append('image') // unknown at midnight
+    expect(ledger.view()).toMatchObject({ todayCalls: 1, todayMeasuredCount: 0, todayMeasuredPoints: 0 })
+
+    now++
+    await append('flash') // measured zero
+    expect(ledger.view()).toMatchObject({
+      todayCalls: 2, todayMeasuredCount: 1, todayMeasuredPoints: 0,
+      totalCalls: 3, measuredCount: 2, totalMeasuredPoints: 6,
+      byModel: [{ model: 'image', calls: 2, points: 6 }, { model: 'flash', calls: 1, points: 0 }],
+    })
+    expect(ledger.view(new Date(2027, 0, 1).getTime())).toMatchObject({
+      todayCalls: 0, todayMeasuredCount: 0, todayMeasuredPoints: 0, totalCalls: 3,
+    })
+  })
+
+  it('does not count a rising balance as a measured zero with a custom reader', async () => {
+    const readings = [100, 294, 294, 294]
+    const ledger = new PointsUsageLedger(async () => readings.shift())
+    for (let i = 0; i < 2; i++) {
+      await ledger.begin({ model: 'image-gen', modelName: 'Seedream' })
+        .complete({ inputTokens: 2, outputTokens: 1, durationMs: 10 })
+    }
+    expect(ledger.view().entries.map(e => e.points)).toEqual([0, null])
+    expect(ledger.view()).toMatchObject({ totalCalls: 2, measuredCount: 1, totalMeasuredPoints: 0 })
+  })
+
+  it('records one unmeasured success when the after-read throws', async () => {
+    const read = vi.fn<() => Promise<number>>().mockResolvedValueOnce(100).mockRejectedValueOnce(new Error('offline'))
+    const ledger = new PointsUsageLedger(read)
+    const turn = ledger.begin({ model: 'm', modelName: 'M' })
+    const stats = { inputTokens: 1, outputTokens: 1, durationMs: 1 }
+    await Promise.all([turn.complete(stats), turn.complete(stats)])
+    expect(read).toHaveBeenCalledTimes(2)
+    expect(ledger.view().entries.map(e => e.points)).toEqual([null])
   })
 
   it('marks points null when balance unreadable, ignores discarded probes and bounds ring buffer', async () => {

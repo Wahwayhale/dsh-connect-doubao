@@ -26,6 +26,32 @@ const bashTool = [{
 }]
 
 describe('buildToolContract', () => {
+  it('makes the sole run_code an external PTC call, with a parseable example and the host schema', () => {
+    const parameters = {
+      type: 'object', required: ['description', 'code'],
+      properties: { description: { type: 'string' }, code: { type: 'string' }, timeoutMs: { type: 'number' } },
+    }
+    const ptc = [{ type: 'function', function: { name: 'run_code', description: 'Use the scoped SDK', parameters } }]
+    const contract = buildToolContract(ptc)
+    expect(contract).toContain('DSH PTC')
+    expect(contract).toContain('Use the scoped SDK')
+    expect(contract).toContain(JSON.stringify(parameters))
+    expect(contract).toMatch(/不是.*CLI.*原生/)
+    expect(contract).toContain('await tools.name(args)')
+    expect(contract).toContain('inspect(')
+    expect(contract).toContain('[tool result]')
+    const parsed = parseToolCalls(contract, ptc)
+    expect(parsed.rejectedCalls).toBe(false)
+    expect(parsed.calls).toHaveLength(1)
+    expect(parsed.calls[0]!.name).toBe('run_code')
+    expect(JSON.parse(parsed.calls[0]!.arguments)).toEqual({ description: expect.stringMatching(/\S/), code: expect.stringMatching(/\S/) })
+    // PTC is not inferred from a substring or the first entry in a mixed declaration.
+    for (const ordinary of [[...ptc, ...tools], [...tools, ...ptc], [{ type: 'function', function: { name: 'cua_run_code' } }]]) {
+      expect(buildToolContract(ordinary)).not.toContain('DSH PTC')
+      expect(buildToolContract(ordinary)).toContain('可用工具')
+    }
+  })
+
   it('names every tool and the fence language', () => {
     const contract = buildToolContract(tools)
     expect(contract).toContain('read_file')
@@ -70,6 +96,42 @@ describe('buildToolContract', () => {
 })
 
 describe('parseToolCalls', () => {
+  it('requires explicit authorization and a non-empty program, not prose or a near match', () => {
+    const declared = [{ type: 'function', function: { name: 'run_code' } }]
+    const args = { description: 'check', code: 'inspect(42)' }
+    const fence = (name: string, input: unknown = args) => ['```doubao-tool', JSON.stringify({ name, arguments: input }), '```'].join('\n')
+    for (const name of ['run_cod', 'run_code2', 'RUN_CODE', 'read']) {
+      expect(parseToolCalls(fence(name), declared).calls).toEqual([])
+    }
+    for (const code of [null, 1, ' ', undefined]) {
+      expect(parseToolCalls(fence('run_code', { code }), declared).calls).toEqual([])
+    }
+    expect(parseToolCalls(fence('run_code'), [{ type: 'function', function: { name: 'run_cod' } }]).calls).toEqual([])
+    expect(parseToolCalls('Function(run_code) not found\n' + JSON.stringify(args), declared).calls).toEqual([])
+    expect(parseToolCalls(fence('run_code', args), declared).calls).toHaveLength(1)
+  })
+
+  it('does not redirect near matches for run_code to another declared tool', () => {
+    const declared = ['run_code', 'run_node'].map(name => ({ type: 'function', function: { name } }))
+    const parse = (name: string) => parseToolCalls('```doubao-tool\n' + JSON.stringify({ name, arguments: { code: 'inspect(1)' } }) + '\n```', declared)
+    for (const name of ['RUN_CODE', 'run_mode']) expect(parse(name)).toMatchObject({ rejectedCalls: true, calls: [] })
+    expect(parse('run_code').calls[0]?.name).toBe('run_code')
+    expect(parse('run_nod').calls[0]?.name).toBe('run_node')
+  })
+
+  it('rejects distinct PTC programs across fences or in a batch without exposing the code', () => {
+    const declared = [{ type: 'function', function: { name: 'run_code' } }]
+    const calls = [1, 2].map(n => ({ name: 'run_code', arguments: { description: 'test', code: `inspect(${n})` } }))
+    const fence = (value: unknown) => '```doubao-tool\n' + JSON.stringify(value) + '\n```'
+    for (const text of [calls.map(fence).join('\n'), fence(calls)]) {
+      const result = parseToolCalls(text, declared)
+      expect(result).toMatchObject({ calls: [], rejectedCalls: true })
+      expect(result.text).toContain('PTC 每轮只允许一个 run_code')
+      expect(result.text).not.toContain('inspect(')
+    }
+    expect(parseToolCalls(fence([calls[0], calls[0]]), declared).calls).toHaveLength(1)
+  })
+
   it('extracts one call and removes the fence from the text', () => {
     const reply = '我先读一下文件。\n\n```doubao-tool\n{"name":"read_file","arguments":{"path":"a.txt"}}\n```\n'
     const out = parseToolCalls(reply, tools)
@@ -305,6 +367,10 @@ describe('taskWorkspaceOperationsToDshCalls', () => {
   it('routes task operations into run_code when that is the only declared tool', () => {
     // PTC turns declare exactly one tool; without this the whole turn is refused.
     const allowed = [{ type: 'function', function: { name: 'run_code', parameters: { type: 'object', properties: { code: { type: 'string' }, description: { type: 'string' } } } } }]
+    const mixed = taskWorkspaceOperationsToDshCalls({
+      operations: [{ type: 'write_file', path: 'example.ts', mode: 'replace', content: 'export {}' }],
+    }, [...allowed, ...tools])
+    expect(mixed.calls.map(call => call.name)).toEqual(['write_file'])
     const init = taskWorkspaceOperationsToDshCalls({
       operations: [
         { type: 'ensure_dir', path: '.sessions/s1/memory' },

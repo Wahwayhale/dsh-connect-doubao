@@ -19,8 +19,7 @@ import { randomUUID } from 'node:crypto'
 import { absorbSetCookies, browserFingerprint, buildHeaders, currentCookieValue } from './doubao-account-http.ts'
 import { loadDoubaoCredentials } from './doubao-auth.ts'
 
-/** Route path, relative to the plugin mount point. */
-export const DOUBAO_CHECKIN_PATH = '/plugins/dsh-connect-doubao/checkin'
+export { DOUBAO_CHECKIN_PATH } from './shared/api-paths.ts'
 
 /** The campaign group. Changes when Doubao rotates the promotion. */
 export const CAMPAIGN_GROUP = 'pc_incentive_task_mvp_v3'
@@ -119,7 +118,7 @@ interface CampaignDetail {
 }
 
 let cachedDetail: { at: number; value: CampaignDetail } | undefined
-let pendingDetail: Promise<CampaignDetail> | undefined
+let pendingDetail: { date: string; force: boolean; promise: Promise<CampaignDetail> } | undefined
 
 /** Drop the detail cache (after a sign-in, or on an explicit refresh). */
 export function invalidateCheckinCache(): void {
@@ -128,8 +127,21 @@ export function invalidateCheckinCache(): void {
 }
 
 /** Today's date in Beijing, which is the day the campaign counts. */
-function beijingDate(now = Date.now()): string {
+export function beijingDate(now = Date.now()): string {
   return new Date(now + 8 * 3600 * 1000).toISOString().slice(0, 10)
+}
+
+type CampaignFailureReason = 'dpapi_timeout' | 'login_expired' | 'risk_control' | 'client_required' | 'campaign_changed' | 'upstream_error'
+
+class CampaignError extends Error {
+  constructor(readonly reason: CampaignFailureReason) {
+    super(reason)
+  }
+}
+
+// Only expose our own reason codes, never raw fetch errors (which may quote URLs or cookies).
+function failureReason(error: unknown): string {
+  return error instanceof CampaignError ? error.reason : 'network_error'
 }
 
 /**
@@ -139,15 +151,15 @@ function beijingDate(now = Date.now()): string {
  * put a fragment of the session into the browser. The card only needs to know
  * which ACTION to suggest.
  */
-function classify(payload: { code?: unknown; message?: unknown; msg?: unknown }, httpStatus: number): string {
+function classify(payload: { code?: unknown; message?: unknown; msg?: unknown }, httpStatus: number): CampaignFailureReason {
   const text = String(payload.message ?? payload.msg ?? '')
   const code = String(payload.code ?? '').trim()
   // 710012001 is Doubao's session-rejected code (same as doubao-quota.ts).
   if (httpStatus === 401 || ['10001', '10002', '10003', '710012001'].includes(code)) return 'login_expired'
-  if (text.includes('重新登录') || (text.includes('会话') && text.includes('过期'))) return 'login_expired'
   // 710010702 is returned by landing/checkin when called outside the official
   // Doubao client/page runtime context; retrying over plain HTTP cannot fix it.
   if (code === '710010702') return 'client_required'
+  if (text.includes('重新登录') || (text.includes('会话') && text.includes('过期'))) return 'login_expired'
   if (text.includes('campaign') || text.includes('活动')) return 'campaign_changed'
   if (/captcha|verify|验证|风控|滑块/i.test(text)) return 'risk_control'
   return 'upstream_error'
@@ -159,7 +171,8 @@ async function postCampaign(
 ): Promise<{ status: number; payload: Record<string, unknown> }> {
   const credentials = loadDoubaoCredentials()
   if (!credentials.ok) {
-    return { status: 401, payload: { code: 'no_credentials', message: credentials.reason ?? 'no session' } }
+    // A local decryption timeout says nothing about session validity. Keep today's retries open.
+    throw new CampaignError(credentials.errorKind === 'dpapi_timeout' ? 'dpapi_timeout' : 'login_expired')
   }
   // The campaign identity replaces the desktop one wholesale. A browser
   // fingerprint (written by the login flow) supplies the WEB UA and the web
@@ -202,16 +215,19 @@ async function postCampaign(
 
 /** Read the campaign detail, honouring the short cache. */
 async function readDetail(force: boolean): Promise<CampaignDetail> {
-  if (pendingDetail) return pendingDetail
+  const date = beijingDate()
+  // A manual refresh after using the official client cannot reuse an older
+  // background read. Concurrent refreshes still share a single forced request.
+  if (pendingDetail?.date === date && (!force || pendingDetail.force)) return pendingDetail.promise
   if (!force && cachedDetail !== undefined && Date.now() - cachedDetail.at < DETAIL_TTL_MS
-      && beijingDate(cachedDetail.at) === beijingDate()) {
+      && beijingDate(cachedDetail.at) === date) {
     return cachedDetail.value
   }
-  const pending = fetchDetail()
+  const pending = { date, force, promise: fetchDetail() }
   pendingDetail = pending
   try {
-    const value = await pending
-    if (pendingDetail === pending) cachedDetail = { at: Date.now(), value }
+    const value = await pending.promise
+    if (pendingDetail === pending && date === beijingDate()) cachedDetail = { at: Date.now(), value }
     return value
   } finally {
     if (pendingDetail === pending) pendingDetail = undefined
@@ -220,9 +236,9 @@ async function readDetail(force: boolean): Promise<CampaignDetail> {
 
 async function fetchDetail(): Promise<CampaignDetail> {
   const { status, payload } = await postCampaign(DETAIL_ENDPOINT, { campaign_group_code: CAMPAIGN_GROUP })
-  if (status === 401) throw new Error('login_expired')
+  if (status === 401) throw new CampaignError('login_expired')
   if (payload.code !== 0) {
-    throw new Error(classify(payload, status))
+    throw new CampaignError(classify(payload, status))
   }
   return (payload.data ?? {}) as CampaignDetail
 }
@@ -236,7 +252,7 @@ export function checkinViewOf(detail: CampaignDetail, now = Date.now()): DoubaoC
   return {
     ok: true,
     state: checkin?.checked_in_today === true ? 'signed' : checkin === undefined ? 'unknown' : 'unsigned',
-    date: checkin?.last_checkin_date ?? beijingDate(now),
+    date: checkin?.checked_in_today ? checkin.last_checkin_date ?? beijingDate(now) : beijingDate(now),
     continuousDays: checkin?.continuous_days ?? null,
     totalDays: checkin?.total_days ?? null,
     rewardAmount: checkin?.reward?.reward_amount ?? null,
@@ -263,11 +279,7 @@ export async function doubaoCheckinView(options: { force?: boolean } = {}): Prom
     const detail = await readDetail(options.force === true)
     return checkinViewOf(detail)
   } catch (error: unknown) {
-    const reason = (error as Error)?.message ?? 'unknown'
-    // The classifier already produced a coarse word; anything else is a throw
-    // from fetch itself (offline, DNS, TLS) and is reported as such.
-    const known = ['login_expired', 'risk_control', 'client_required', 'campaign_changed', 'upstream_error']
-    return failureView(known.includes(reason) ? reason : 'network_error', null)
+    return failureView(failureReason(error), null)
   }
 }
 
@@ -288,18 +300,17 @@ export interface DoubaoSigninResult {
  * Sign in for today.
  *
  * Idempotent upstream: a repeat call returns `idempotent: true` rather than an
- * error, and the view reports that as `alreadySigned`. The card therefore does
- * not need to guard the button — pressing it twice is harmless.
+ * error, and the view reports that as `alreadySigned`. A client-only rejection
+ * is different: the scheduler and card suppress further attempts for the day.
  */
 export async function doubaoSignin(): Promise<DoubaoSigninResult> {
   let res: { status: number; payload: Record<string, unknown> }
   try {
     res = await postCampaign(CHECKIN_ENDPOINT, { scene: CAMPAIGN_GROUP })
-  } catch {
-    // Network failure / 15s timeout — never forward raw error text (may quote URLs/cookies).
+  } catch (error: unknown) {
     return {
       ok: false, alreadySigned: false, rewardAmount: 0, continuousDays: null,
-      date: null, reason: 'network_error', detail: null,
+      date: null, reason: failureReason(error), detail: null,
     }
   }
   const { status, payload } = res

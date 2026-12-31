@@ -9,7 +9,8 @@ import { mkdtempSync, rmSync } from 'node:fs'
 import type { IncomingMessage, ServerResponse } from 'node:http'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { afterEach, beforeEach, describe, expect, it } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { cliCatalogFromRaw } from '../src/doubao-catalog.ts'
 import { DOUBAO_AUTH_PATH, DOUBAO_SAVE_PATH, registerDoubaoAuthRoute, registerDoubaoSaveRoute } from '../src/doubao-status.ts'
 import { readStoredSettings, writeStoredSetting } from '../src/doubao-store.ts'
 
@@ -105,6 +106,91 @@ describe('registerDoubaoSaveRoute', () => {
     })
     await h.call('POST', { field: 'enabledModelIds', value: ['0', '3'] })
     expect(seen).toEqual([['enabledModelIds', ['0', '3']]])
+  })
+
+  it('applies only explicit cloud deletion booleans and reads back both opt-in and opt-out', async () => {
+    const field = 'syncDeleteCloudSessions'
+    const onApplied = vi.fn()
+    const h = harness({
+      write: (key, value) => writeStoredSetting(key, value, file),
+      read: () => readStoredSettings(file),
+      onApplied,
+    })
+    for (const value of ['true', 1, null]) {
+      expect((await h.call('POST', { field, value })).status).toBe(400)
+    }
+    expect(onApplied).not.toHaveBeenCalled()
+    expect(readStoredSettings(file)).toEqual({})
+    for (const value of [true, false]) {
+      const saved = await h.call('POST', { field, value })
+      expect(saved).toEqual({ status: 200, body: { ok: true, value: { [field]: value } } })
+      expect(onApplied).toHaveBeenLastCalledWith(field, value)
+      expect(await h.call('GET')).toEqual(saved)
+    }
+  })
+
+  describe('imageTextModelId', () => {
+    const field = 'imageTextModelId'
+    const { models } = cliCatalogFromRaw([{ id: '4' }, { id: 'person-A', name: 'Alternate' }])
+
+    it('applies and reads back an exact CLI ID outside the enabled models', async () => {
+      writeStoredSetting('enabledModelIds', ['4'], file)
+      const onApplied = vi.fn()
+      const h = harness({
+        modelsProvider: () => models,
+        write: (key, value) => writeStoredSetting(key, value, file),
+        read: () => readStoredSettings(file),
+        onApplied,
+      })
+      const value = { enabledModelIds: ['4'], imageTextModelId: 'person-A' }
+      const saved = await h.call('POST', { field, value: 'person-A' })
+      expect(saved).toEqual({ status: 200, body: { ok: true, value } })
+      expect(onApplied).toHaveBeenCalledWith(field, 'person-A')
+      expect(await h.call('GET')).toEqual(saved)
+    })
+
+    it.each([
+      ['image-gen'], [' '], ['\t'], [' 4'], ['4 '], ['bad id'], ['-x'], ['--help'],
+      [undefined], [null], [4], [false], [['4']], [{ id: '4' }],
+    ])('rejects invalid input %j before writing or applying it', async value => {
+      const write = vi.fn()
+      const onApplied = vi.fn()
+      const h = harness({ modelsProvider: () => models, write, read: () => ({}), onApplied })
+      expect((await h.call('POST', { field, value })).status).toBe(400)
+      expect(write).not.toHaveBeenCalled()
+      expect(onApplied).not.toHaveBeenCalled()
+    })
+
+    it.each(['3', 'person-a', 'Alternate', 'retired'])('rejects aliases, names and unknown IDs (%s)', async value => {
+      // The legacy alias 3 resolves to 4 for old chats, not for new settings.
+      const write = vi.fn()
+      const onApplied = vi.fn()
+      const h = harness({ modelsProvider: () => models, write, read: () => ({}), onApplied })
+      expect(await h.call('POST', { field, value })).toEqual({
+        status: 409, body: { ok: false, error: 'catalog-changed' },
+      })
+      expect(write).not.toHaveBeenCalled()
+      expect(onApplied).not.toHaveBeenCalled()
+    })
+
+    it('requires a catalog provider for nonempty IDs but always allows an explicit reset', async () => {
+      writeStoredSetting(field, 'retired', file)
+      const onApplied = vi.fn()
+      const h = harness({
+        write: (key, value) => writeStoredSetting(key, value, file),
+        read: () => readStoredSettings(file),
+        onApplied,
+      })
+      expect(await h.call('POST', { field, value: '4' })).toEqual({
+        status: 409, body: { ok: false, error: 'catalog-changed' },
+      })
+      expect(onApplied).not.toHaveBeenCalled()
+      expect((await h.call('GET')).body.value).toEqual({ imageTextModelId: 'retired' })
+      const cleared = await h.call('POST', { field, value: '' })
+      expect(cleared).toEqual({ status: 200, body: { ok: true, value: { imageTextModelId: '' } } })
+      expect(onApplied).toHaveBeenCalledWith(field, '')
+      expect(await h.call('GET')).toEqual(cleared)
+    })
   })
 
   it('includes diagnostics when the caller supplies them', async () => {

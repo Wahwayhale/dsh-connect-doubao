@@ -58,9 +58,10 @@ git fetch upstream
 git checkout -b fix/short-topic upstream/main
 
 # 3. 安装依赖并开发与测试
-npm install --registry=https://registry.npmjs.org
-npm run check
-node scripts/publish-checklist.mjs
+npm ci --ignore-scripts --no-audit --no-fund
+npm run check:compat -- --warm-cache  # 首次准备旧版宿主依赖
+npm run check:release  # 会重建 lib/；桌面端链接本仓库时请在独立副本执行
+git status --short -uall  # 核对新增源码、测试、脚本和 CI 文件
 
 # 4. 提交并推送到你自己的 Fork
 git add <你修改的文件>
@@ -95,5 +96,5 @@ git push -u origin fix/short-topic
   3. **Before/after behavior**: how the plugin behaved before versus after this change.
   4. **Motivation / linked issues**, **verification results**, and **compatibility impact** (`engines.dsh`, peer ranges, config fields, HTTP routes, slots, `cordis.patch.yml`, stored data — write `None` if none).
 - **PRs without a clear description of what changed will not be merged.** The author may close them or ask you to update the PR body first. Small typo fixes are fine too — just describe the change plainly.
-- Before pushing, run `npm run check` and `node scripts/publish-checklist.mjs`.
+- Before pushing, run `npm run check:release` (rebuilds `lib/`). On a cold cache, run `npm run check:compat -- --warm-cache` first. If Desktop links to this folder, verify a separate copy. Review untracked files with `git status --short -uall`.
 - Project rules: official `@deepseek-ai/*` packages belong in `peerDependencies` (never `dependencies`); do not commit `lib/`, `node_modules/`, or `*.tgz` build outputs; keep the browser bundle in the `__ModuleLoader__` CommonJS format; do not bump `package.json` `version` in ordinary PRs; never commit cookies, tokens, DPAPI blobs, or private logs.

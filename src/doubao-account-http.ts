@@ -13,8 +13,7 @@
  */
 import { randomUUID } from 'node:crypto'
 import { readFileSync } from 'node:fs'
-import { homedir } from 'node:os'
-import { join } from 'node:path'
+import { dshHomePath } from './dsh-home.ts'
 import { readInstalledClientIdentity } from './doubao-client-identity.ts'
 import {
   loadDoubaoCredentials,
@@ -72,7 +71,7 @@ let cachedBrowserFingerprint: DoubaoBrowserFingerprint | null | undefined
 export function browserFingerprint(): DoubaoBrowserFingerprint | null {
   if (cachedBrowserFingerprint !== undefined) return cachedBrowserFingerprint
   try {
-    const path = join(homedir(), '.dsh', 'doubao-browser-fingerprint.json')
+    const path = dshHomePath('doubao-browser-fingerprint.json')
     const parsed = JSON.parse(readFileSync(path, 'utf8')) as DoubaoBrowserFingerprint
     cachedBrowserFingerprint = parsed && typeof parsed === 'object' ? parsed : null
   } catch {

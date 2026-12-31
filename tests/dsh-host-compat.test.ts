@@ -21,9 +21,11 @@ vi.mock('../src/doubao-store.ts', () => ({
 describe('DSH 0.3 host integration', () => {
   it('exposes the schema on the Cordis entry and reads volatile settings as plain values', () => {
     expect(plugin.Config).toBe(Config)
-    const raw = { enabledModelIds: ['3'], toolEmulation: false, autoCheckin: true, profileDir: 'fixture' }
+    const raw = { enabledModelIds: ['3'], toolEmulation: false, autoCheckin: true, syncDeleteCloudSessions: true, profileDir: 'fixture' }
     const parsed = plugin.Config(raw)
     expect(parsed.toolEmulation.get()).toBe(false)
+    expect(parsed.syncDeleteCloudSessions.get()).toBe(true)
+    expect(Config().syncDeleteCloudSessions.get()).toBe(false)
     expect(loaderSettings(parsed)).toEqual(raw)
     expect(loaderSettings(raw)).toEqual(raw)
     expect(loaderSettings({})).toEqual(loaderSettings(Config()))

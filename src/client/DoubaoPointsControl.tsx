@@ -6,8 +6,8 @@
  *    with a live ACP warm-pool status dot and subtle unsigned check-in pip.
  *    Hidden completely on non-Doubao models by default (`showNonDoubaoTrigger: false`),
  *    with an opt-in 28x28 mini icon trigger for quick skill templates.
- *  - L2 Floating Mini-Card Popover (portal to `document.body`, right-aligned 8px
- *    above the pill): fixed compact Hero strip with dual-segment bar & contextual
+ *  - L2 Floating Mini-Card Popover (portal to `document.body`, fitted to the
+ *    composer and visible viewport): scrollable balance strip with dual-segment bar & contextual
  *    in-card check-in CTA, Pin toggle, and 3 clean tabs:
  *      1) Quota & per-call points consumption ledger (default)
  *      2) Upstream quick-capability templates (Option A: inserts structured prompt
@@ -20,28 +20,18 @@ import { useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore } fr
 import type { ReactElement } from 'react'
 import { createPortal } from 'react-dom'
 import {
-  DOUBAO_ACP_POOL_PATH,
-  DOUBAO_CHECKIN_PATH,
-  DOUBAO_CLI_PATH,
-  DOUBAO_CLOUD_SESSIONS_PATH,
-  DOUBAO_POINTS_USAGE_PATH,
-  DOUBAO_QUOTA_PATH,
   DOUBAO_SAVE_PATH,
   formatContextWindow,
   lowPointsThresholdOf,
   showNonDoubaoTriggerOf,
-  type AcpPoolStatusView,
-  type CloudSessionEntry,
-  type CloudSessionExportView,
-  type CloudSessionsListView,
   type DoubaoCheckinView,
-  type DoubaoCliView,
   type DoubaoQuotaView,
   type DoubaoQuotaWindowView,
   type DoubaoSignedInView,
-  type PointsUsageView,
 } from './contract.ts'
 import type { Translate } from './locales.ts'
+import { checkinState, getCheckinSnapshot, isCheckinBusy, postCheckin, refreshCheckin, subscribeCheckin } from './DoubaoCheckinStore.ts'
+export { setDoubaoCheckinSnapshotForTests } from './DoubaoCheckinStore.ts'
 import {
   findCatalogModelEntry,
   isDoubaoProviderId,
@@ -53,7 +43,23 @@ import {
   triggerRateText,
   type ComposerRightSlotProps,
 } from './DoubaoRateControls.tsx'
+import {
+  clearPointsUsage,
+  refreshDoubaoPoints,
+  refreshPointsUsage,
+  useDoubaoPoints,
+  usePointsUsage,
+  usePointsUsageClearState,
+} from './DoubaoPointsStore.ts'
+import { importCloudSession, type ImportNotice } from './DoubaoCloudApi.ts'
+import { useMiniStatus } from './DoubaoMiniStatus.ts'
+import { refreshAcpPool as refreshMiniAcpPool, useAcpPool } from './DoubaoAcpPoolStore.ts'
+export {
+  refreshAcpPool as refreshMiniAcpPool, resetAcpPool as resetMiniAcpPool, setDoubaoAcpPoolSnapshotForTests,
+} from './DoubaoAcpPoolStore.ts'
+import { TASK_INPUT_LIMIT, useDoubaoTasks, validTaskInput } from './DoubaoTaskStore.ts'
 import { insertPromptIntoComposer } from './composer-insert.ts'
+import { observeComposerPopover, type ComposerPopoverLayout } from './composer-popover.ts'
 import {
   ChartVisIcon,
   CheckCircleIcon,
@@ -72,149 +78,12 @@ import {
 } from './icons.tsx'
 
 export type { ComposerRightSlotProps }
+export { clearPointsUsage, refreshDoubaoPoints, refreshPointsUsage, useDoubaoPoints, usePointsUsage }
+export { setDoubaoPointsSnapshotForTests, setPointsUsageForTests } from './DoubaoPointsStore.ts'
 
-const MIN_POINTS_CLIENT_GAP_MS = 4 * 60_000
 const AUTO_REFRESH_INTERVAL_MS = 5 * 60_000
-const WRITE_HEADERS = { 'x-dsh-doubao-write': '1' } as const
 
 type MiniTab = 'quota' | 'skills' | 'status'
-
-/* ------------------------------------------------------------------ *
- * Shared points store
- * ------------------------------------------------------------------ */
-
-const pointsListeners = new Set<() => void>()
-let pointsSnapshot: DoubaoQuotaView | undefined
-let pointsInflight: Promise<void> | undefined
-let pointsLastFetchedAt = 0
-
-function emitPoints(): void {
-  for (const l of pointsListeners) l()
-}
-
-function subscribePoints(listener: () => void): () => void {
-  pointsListeners.add(listener)
-  return () => { pointsListeners.delete(listener) }
-}
-
-function getPointsSnapshot(): DoubaoQuotaView | undefined {
-  return pointsSnapshot
-}
-
-/**
- * Load quota from the host route. `force=false` uses GET (host 5-minute cache);
- * `force=true` sends POST with the plugin write header for immediate refresh.
- * Never throws — failures leave the previous snapshot intact.
- */
-export function refreshDoubaoPoints(force = false): Promise<void> {
-  if (typeof fetch !== 'function') return Promise.resolve()
-  if (!force && pointsSnapshot !== undefined && Date.now() - pointsLastFetchedAt < MIN_POINTS_CLIENT_GAP_MS) {
-    return Promise.resolve()
-  }
-  if (pointsInflight !== undefined) return pointsInflight
-  pointsInflight = (async () => {
-    try {
-      const init: RequestInit = force
-        ? { method: 'POST', credentials: 'same-origin', headers: { accept: 'application/json', ...WRITE_HEADERS } }
-        : { method: 'GET', credentials: 'same-origin', headers: { accept: 'application/json' } }
-      const response = await fetch(DOUBAO_QUOTA_PATH, init)
-      if (!response.ok) return
-      const view = (await response.json()) as DoubaoQuotaView
-      pointsSnapshot = view
-      pointsLastFetchedAt = Date.now()
-      emitPoints()
-    } catch {
-      /* Keep previous snapshot on network failure. */
-    } finally {
-      pointsInflight = undefined
-    }
-  })()
-  return pointsInflight
-}
-
-export function useDoubaoPoints(): DoubaoQuotaView | undefined {
-  return useSyncExternalStore(subscribePoints, getPointsSnapshot, getPointsSnapshot)
-}
-
-export function setDoubaoPointsSnapshotForTests(view: DoubaoQuotaView | undefined): void {
-  pointsSnapshot = view
-  pointsInflight = undefined
-  pointsLastFetchedAt = 0
-}
-
-/* ------------------------------------------------------------------ *
- * Points-consumption ledger store (local route — free to poll)
- * ------------------------------------------------------------------ */
-
-const usageListeners = new Set<() => void>()
-let usageSnapshot: PointsUsageView | undefined
-let usageInflight: Promise<void> | undefined
-
-function emitUsage(): void {
-  for (const l of usageListeners) l()
-}
-
-function subscribeUsage(listener: () => void): () => void {
-  usageListeners.add(listener)
-  return () => { usageListeners.delete(listener) }
-}
-
-function getUsageSnapshot(): PointsUsageView | undefined {
-  return usageSnapshot
-}
-
-export function refreshPointsUsage(): Promise<void> {
-  if (typeof fetch !== 'function') return Promise.resolve()
-  if (usageInflight !== undefined) return usageInflight
-  usageInflight = (async () => {
-    try {
-      const response = await fetch(DOUBAO_POINTS_USAGE_PATH, {
-        method: 'GET',
-        credentials: 'same-origin',
-        headers: { accept: 'application/json' },
-      })
-      if (!response.ok) return
-      usageSnapshot = (await response.json()) as PointsUsageView
-      emitUsage()
-    } catch {
-      /* Keep previous ledger view on transient failure. */
-    } finally {
-      usageInflight = undefined
-    }
-  })()
-  return usageInflight
-}
-
-export function clearPointsUsage(): Promise<void> {
-  if (typeof fetch !== 'function') return Promise.resolve()
-  return (async () => {
-    try {
-      const response = await fetch(DOUBAO_POINTS_USAGE_PATH, {
-        method: 'POST',
-        credentials: 'same-origin',
-        headers: { accept: 'application/json', 'content-type': 'application/json', ...WRITE_HEADERS },
-        body: JSON.stringify({ action: 'reset' }),
-      })
-      if (response.ok) {
-        usageSnapshot = (await response.json()) as PointsUsageView
-      } else {
-        usageSnapshot = { ok: true, updatedAt: Date.now(), totalCalls: 0, measuredCount: 0, totalMeasuredPoints: 0, byModel: [], entries: [] }
-      }
-      emitUsage()
-    } catch {
-      /* Ignore reset failure. */
-    }
-  })()
-}
-
-export function usePointsUsage(): PointsUsageView | undefined {
-  return useSyncExternalStore(subscribeUsage, getUsageSnapshot, getUsageSnapshot)
-}
-
-export function setPointsUsageForTests(view: PointsUsageView | undefined): void {
-  usageSnapshot = view
-  usageInflight = undefined
-}
 
 /* ------------------------------------------------------------------ *
  * Shared preferences, check-in & ACP pool stores (lightweight, lazy)
@@ -293,63 +162,18 @@ export function setDoubaoComposerPrefsForTests(next: Partial<DoubaoComposerPrefs
   emitPrefs()
 }
 
-const checkinListeners = new Set<() => void>()
-let checkinSnapshot: DoubaoCheckinView | undefined
-let checkinLastFetchedAt = 0
-let checkinInflight: Promise<void> | undefined
-
-function emitCheckin(): void {
-  for (const l of checkinListeners) l()
-}
-
 export function refreshMiniCheckin(force = false): Promise<void> {
-  if (typeof fetch !== 'function') return Promise.resolve()
-  if (!force && checkinSnapshot !== undefined && Date.now() - checkinLastFetchedAt < 5 * 60_000) {
-    return Promise.resolve()
-  }
-  if (checkinInflight !== undefined) return checkinInflight
-  checkinInflight = (async () => {
-    try {
-      const url = force ? `${DOUBAO_CHECKIN_PATH}?force=1` : DOUBAO_CHECKIN_PATH
-      const response = await fetch(url, {
-        method: 'GET',
-        credentials: 'same-origin',
-        headers: { accept: 'application/json' },
-      })
-      if (!response.ok) return
-      const data = (await response.json()) as DoubaoCheckinView
-      if (typeof data.state !== 'string') return
-      checkinSnapshot = data
-      checkinLastFetchedAt = Date.now()
-      emitCheckin()
-    } catch {
-      /* Best effort. */
-    } finally {
-      checkinInflight = undefined
-    }
-  })()
-  return checkinInflight
+  return refreshCheckin(force, 5 * 60_000)
 }
 
 export async function runMiniCheckin(): Promise<DoubaoSignedInView | undefined> {
   if (typeof fetch !== 'function') return undefined
   try {
-    const response = await fetch(DOUBAO_CHECKIN_PATH, {
-      method: 'POST',
-      credentials: 'same-origin',
-      headers: { 'content-type': 'application/json', accept: 'application/json', ...WRITE_HEADERS },
-      body: JSON.stringify({ action: 'signin' }),
-    })
-    if (!response.ok) return undefined
-    const outcome = (await response.json()) as DoubaoSignedInView
-    if (outcome.view !== undefined) {
-      checkinSnapshot = outcome.view
-      checkinLastFetchedAt = Date.now()
-      emitCheckin()
-    } else if (outcome.ok) {
-      void refreshMiniCheckin(true)
+    const outcome = await postCheckin()
+    if (outcome?.ok) {
+      if (!outcome.view) void refreshMiniCheckin(true)
+      void refreshDoubaoPoints(true)
     }
-    if (outcome.ok) void refreshDoubaoPoints(true)
     return outcome
   } catch {
     return undefined
@@ -357,82 +181,7 @@ export async function runMiniCheckin(): Promise<DoubaoSignedInView | undefined> 
 }
 
 function useMiniCheckin(): DoubaoCheckinView | undefined {
-  return useSyncExternalStore(
-    (l) => { checkinListeners.add(l); return () => { checkinListeners.delete(l) } },
-    () => checkinSnapshot,
-    () => checkinSnapshot,
-  )
-}
-
-export function setDoubaoCheckinSnapshotForTests(view: DoubaoCheckinView | undefined): void {
-  checkinSnapshot = view
-  checkinLastFetchedAt = 0
-  checkinInflight = undefined
-}
-
-const poolListeners = new Set<() => void>()
-let poolSnapshot: AcpPoolStatusView | undefined
-let poolInflight: Promise<void> | undefined
-
-function emitPool(): void {
-  for (const l of poolListeners) l()
-}
-
-export function refreshMiniAcpPool(): Promise<void> {
-  if (typeof fetch !== 'function') return Promise.resolve()
-  if (poolInflight !== undefined) return poolInflight
-  poolInflight = (async () => {
-    try {
-      const response = await fetch(DOUBAO_ACP_POOL_PATH, {
-        method: 'GET',
-        credentials: 'same-origin',
-        headers: { accept: 'application/json' },
-      })
-      if (!response.ok) return
-      const data = (await response.json()) as AcpPoolStatusView
-      if (typeof data.activeCount !== 'number') return
-      poolSnapshot = data
-      emitPool()
-    } catch {
-      /* Older host without route. */
-    } finally {
-      poolInflight = undefined
-    }
-  })()
-  return poolInflight
-}
-
-export async function resetMiniAcpPool(forceAll = false): Promise<void> {
-  if (typeof fetch !== 'function') return
-  try {
-    const response = await fetch(DOUBAO_ACP_POOL_PATH, {
-      method: 'POST',
-      credentials: 'same-origin',
-      headers: { 'content-type': 'application/json', accept: 'application/json', ...WRITE_HEADERS },
-      body: JSON.stringify({ action: 'reset', force: forceAll }),
-    })
-    if (!response.ok) return
-    const data = (await response.json()) as AcpPoolStatusView
-    if (typeof data.activeCount === 'number') {
-      poolSnapshot = data
-      emitPool()
-    }
-  } catch {
-    /* Best effort. */
-  }
-}
-
-function useMiniAcpPool(): AcpPoolStatusView | undefined {
-  return useSyncExternalStore(
-    (l) => { poolListeners.add(l); return () => { poolListeners.delete(l) } },
-    () => poolSnapshot,
-    () => poolSnapshot,
-  )
-}
-
-export function setDoubaoAcpPoolSnapshotForTests(view: AcpPoolStatusView | undefined): void {
-  poolSnapshot = view
-  poolInflight = undefined
+  return useSyncExternalStore(subscribeCheckin, getCheckinSnapshot, getCheckinSnapshot)
 }
 
 /* ------------------------------------------------------------------ *
@@ -441,6 +190,12 @@ export function setDoubaoAcpPoolSnapshotForTests(view: AcpPoolStatusView | undef
 
 export function formatPointsNumber(value: number): string {
   return Math.round(value).toLocaleString('en-US')
+}
+
+function usageCost(t: Translate, count: number, points: number, unknown: number): string {
+  if (unknown === 0) return t('points.unitValue', { value: formatPointsNumber(points) })
+  if (unknown === count) return t('points.costUnmeasured')
+  return t('points.costPartial', { points: formatPointsNumber(points), unknown })
 }
 
 /** Remaining points of one window (`total - used`), or null when amounts are absent. */
@@ -471,21 +226,6 @@ export function computePointsBalance(view: DoubaoQuotaView | undefined): number 
   add(view.windows?.weekly)
   for (const w of view.windows?.incentive ?? []) add(w)
   return saw ? sum : null
-}
-
-interface PopoverCoords {
-  bottom: number
-  right: number
-}
-
-function computePopoverCoords(anchor: HTMLElement | null): PopoverCoords {
-  if (anchor === null || typeof window === 'undefined') return { bottom: 64, right: 16 }
-  const rect = anchor.getBoundingClientRect()
-  const rawRight = Math.round(window.innerWidth - rect.right)
-  const maxRight = Math.max(12, window.innerWidth - 388)
-  const right = Math.max(12, Math.min(maxRight, rawRight))
-  const bottom = Math.max(12, Math.round(window.innerHeight - rect.top + 8))
-  return { bottom, right }
 }
 
 function describeWindowTime(
@@ -595,7 +335,7 @@ function PointsWindowRow({
   return (
     <div className="dbq-points-row" data-window={label}>
       <div className="dbq-points-row-head">
-        <span className="dbq-points-row-label">{label}</span>
+        <span className="dbq-points-row-label" title={label}>{label}</span>
         <span className="dbq-points-row-figure">
           {left !== null && total !== null && total !== undefined
             ? t('points.leftOfTotal', { left: formatPointsNumber(left), total: formatPointsNumber(total) })
@@ -638,21 +378,23 @@ export function DoubaoComposerPointsControl({
   const usage = usePointsUsage()
   const prefs = useDoubaoComposerPrefs()
   const checkin = useMiniCheckin()
-  const pool = useMiniAcpPool()
 
   const [open, setOpen] = useState(false)
   const [pinned, setPinned] = useState(false)
   const [activeTab, setActiveTab] = useState<MiniTab>('quota')
+  const tasks = useDoubaoTasks(sessionId, open && activeTab === 'skills' && (isDoubao || prefs.showNonDoubaoTrigger))
+  const locked = tasks.busy || tasks.cancelling
   const [refreshing, setRefreshing] = useState(false)
   const [usageOpen, setUsageOpen] = useState(true)
-  const [clearing, setClearing] = useState(false)
-  const [checkingIn, setCheckingIn] = useState(false)
-  const [resettingPool, setResettingPool] = useState(false)
-  const [toast, setToast] = useState<string | null>(null)
-  const [cliStatus, setCliStatus] = useState<DoubaoCliView | undefined>(undefined)
-  const [cloudSessions, setCloudSessions] = useState<CloudSessionEntry[] | undefined>(undefined)
-  const [cloudBusyId, setCloudBusyId] = useState<string | null>(null)
-  const [coords, setCoords] = useState<PopoverCoords>({ bottom: 64, right: 16 })
+  const clearState = usePointsUsageClearState()
+  const checkingIn = useSyncExternalStore(subscribeCheckin, isCheckinBusy, isCheckinBusy)
+  const [toast, setToast] = useState<{ message: string; failed: boolean } | ImportNotice | null>(null)
+  const [importBusy, setImportBusy] = useState(false)
+  const activeImport = useRef<AbortController | null>(null)
+  const [coords, setCoords] = useState<ComposerPopoverLayout>()
+  const visible = isDoubao || prefs.showNonDoubaoTrigger
+  const { account, acpPool: pool, poolBusy: resettingPool, onResetAcpPool: onResetPool } = useAcpPool(visible)
+  const { cliStatus, cloudSessions } = useMiniStatus(open && visible && activeTab === 'status', account)
   const rootRef = useRef<HTMLDivElement>(null)
   const panelRef = useRef<HTMLDivElement>(null)
 
@@ -662,7 +404,6 @@ export function DoubaoComposerPointsControl({
     if (!isDoubao) return
     void refreshDoubaoPoints(false)
     void refreshMiniCheckin(false)
-    void refreshMiniAcpPool()
     const timer = setInterval(() => {
       void refreshDoubaoPoints(true)
     }, AUTO_REFRESH_INTERVAL_MS)
@@ -672,6 +413,7 @@ export function DoubaoComposerPointsControl({
   // Poll local in-memory ledger & ACP pool every 5s only while the mini-card is open.
   useEffect(() => {
     if (!open || !isDoubao) return
+    void refreshMiniCheckin()
     void refreshPointsUsage()
     void refreshMiniAcpPool()
     const timer = setInterval(() => {
@@ -681,44 +423,29 @@ export function DoubaoComposerPointsControl({
     return () => clearInterval(timer)
   }, [open, isDoubao])
 
-  // Lazy-fetch CLI status & recent cloud sessions only when Tab 3 ("Pool & Status") opens.
+  // Revoke the old composer's ownership before a late response can target a new chat.
+  useLayoutEffect(() => {
+    if (!open || !visible) return
+    return () => {
+      activeImport.current?.abort()
+      activeImport.current = null
+      setImportBusy(false)
+      setToast(prev => prev && 'key' in prev ? null : prev)
+    }
+  }, [sessionId, open, visible, account])
+
+  // A new import, cancellation or pin must also retire the previous auto-close.
   useEffect(() => {
-    if (!open || activeTab !== 'status' || typeof fetch !== 'function') return
-    void (async () => {
-      try {
-        const res = await fetch(DOUBAO_CLI_PATH, { method: 'GET', credentials: 'same-origin', headers: { accept: 'application/json' } })
-        if (res.ok) {
-          const data = (await res.json()) as DoubaoCliView
-          if (typeof data.loginPending === 'boolean') setCliStatus(data)
-        }
-      } catch {
-        /* Best effort. */
-      }
-    })()
-    void (async () => {
-      try {
-        const res = await fetch(`${DOUBAO_CLOUD_SESSIONS_PATH}?limit=5`, {
-          method: 'GET',
-          credentials: 'same-origin',
-          headers: { accept: 'application/json' },
-        })
-        if (res.ok) {
-          const data = (await res.json()) as CloudSessionsListView
-          if (data.ok && Array.isArray(data.sessions)) setCloudSessions(data.sessions)
-        }
-      } catch {
-        /* Older host without /cloud-sessions route. */
-      }
-    })()
-  }, [open, activeTab])
+    if (!open || pinned || !toast || !('key' in toast) || toast.key !== 'sessions.imported') return
+    const timer = setTimeout(() => setOpen(false), 260)
+    return () => clearTimeout(timer)
+  }, [open, pinned, toast])
 
   useLayoutEffect(() => {
-    if (!open) return
-    setCoords(computePopoverCoords(rootRef.current))
-    const reposition = (): void => setCoords(computePopoverCoords(rootRef.current))
-    window.addEventListener('resize', reposition)
-    return () => window.removeEventListener('resize', reposition)
-  }, [open])
+    const anchor = rootRef.current
+    if (!open || !visible || !anchor) return
+    return observeComposerPopover(anchor, setCoords)
+  }, [open, visible])
 
   useEffect(() => {
     if (!open) return
@@ -744,14 +471,15 @@ export function DoubaoComposerPointsControl({
   }, [open, pinned])
 
   // Default completely hidden on non-Doubao models unless user opted in.
-  if (!isDoubao && !prefs.showNonDoubaoTrigger) return null
+  if (!visible) return null
 
   const balance = computePointsBalance(quota)
   const mainWindow = quota?.windows?.package ?? quota?.windows?.incentive?.[0] ?? quota?.windows?.fiveHour ?? quota?.windows?.weekly ?? null
   const remainPct = mainWindow !== null && mainWindow !== undefined ? mainWindow.remainingPercent : null
   const lowThreshold = prefs.lowPointsThresholdPercent
   const isLow = balance !== null && (balance <= 0 || (remainPct !== null && remainPct <= lowThreshold) || quota?.exhausted === true)
-  const isUnsigned = checkin?.state === 'unsigned'
+  const dailyState = checkinState(checkin)
+  const isUnsigned = dailyState === 'unsigned'
   const isWarm = (pool?.activeCount ?? 0) > 0
 
   const pillText = quota === undefined
@@ -763,44 +491,33 @@ export function DoubaoComposerPointsControl({
     ? t('points.pillAria', { value: balance !== null ? formatPointsNumber(balance) : '--' })
     : t('mini.nonDoubaoAria')
 
-  const showBriefToast = (message: string): void => {
-    setToast(message)
+  const showBriefToast = (message: string | ImportNotice, error = false): void => {
+    const next = typeof message === 'string' ? { message, failed: error } : message
+    setToast(next)
     setTimeout(() => {
-      setToast((curr) => (curr === message ? null : curr))
+      setToast((curr) => (curr === next ? null : curr))
     }, 2_600)
   }
 
   const onRefresh = async (): Promise<void> => {
     setRefreshing(true)
     try {
-      await Promise.all([refreshDoubaoPoints(true), refreshPointsUsage()])
+      await Promise.all([refreshDoubaoPoints(true), refreshPointsUsage(), isDoubao && refreshMiniCheckin(true)])
     } finally {
       setRefreshing(false)
     }
   }
 
-  const onClearUsage = async (): Promise<void> => {
-    setClearing(true)
-    try {
-      await clearPointsUsage()
-    } finally {
-      setClearing(false)
-    }
-  }
-
   const onQuickCheckin = async (): Promise<void> => {
-    setCheckingIn(true)
-    try {
-      const outcome = await runMiniCheckin()
-      if (outcome?.ok) {
-        showBriefToast(
-          outcome.alreadySigned
-            ? t('checkin.already')
-            : t('checkin.success', { amount: outcome.rewardAmount }),
-        )
-      }
-    } finally {
-      setCheckingIn(false)
+    const outcome = await runMiniCheckin()
+    if (outcome?.ok) {
+      showBriefToast(
+        outcome.alreadySigned
+          ? t('checkin.already')
+          : t('checkin.success', { amount: outcome.rewardAmount }),
+      )
+    } else if (outcome?.reason === 'dpapi_timeout') {
+      showBriefToast(t('checkin.reason.dpapi_timeout'), true)
     }
   }
 
@@ -818,52 +535,33 @@ export function DoubaoComposerPointsControl({
     }
   }
 
-  const onResetPool = async (forceAll: boolean): Promise<void> => {
-    setResettingPool(true)
-    try {
-      await resetMiniAcpPool(forceAll)
-    } finally {
-      setResettingPool(false)
-    }
-  }
-
   const onImportCloudSession = async (id: string): Promise<void> => {
-    if (typeof fetch !== 'function') return
-    setCloudBusyId(id)
+    // A ref also blocks clicks dispatched before React disables all rows.
+    if (activeImport.current || account.pending || account.signal.aborted) return
+    const controller = new AbortController()
+    const signal = AbortSignal.any([controller.signal, account.signal])
+    activeImport.current = controller
+    setImportBusy(true)
+    setToast(null)
     try {
-      const res = await fetch(DOUBAO_CLOUD_SESSIONS_PATH, {
-        method: 'POST',
-        credentials: 'same-origin',
-        headers: { 'content-type': 'application/json', accept: 'application/json', ...WRITE_HEADERS },
-        body: JSON.stringify({ action: 'export', sessionId: id }),
-      })
-      if (!res.ok) return
-      const data = (await res.json()) as CloudSessionExportView
-      if (data.ok && data.markdown) {
-        const inserted = await insertPromptIntoComposer(data.markdown, { anchorEl: rootRef.current })
-        showBriefToast(
-          inserted === 'inserted'
-            ? t('mini.skillInserted')
-            : inserted === 'copied'
-              ? t('mini.skillCopied')
-              : t('mini.skillFailed'),
-        )
-        if (inserted === 'inserted' && !pinned) {
-          setTimeout(() => { setOpen(false) }, 260)
-        }
-      }
+      const outcome = await importCloudSession(id, signal, rootRef.current)
+      if (!signal.aborted) showBriefToast(outcome)
     } catch {
-      /* Ignore transient export failure. */
+      if (!signal.aborted) showBriefToast({ key: 'sessions.exportFailed', failed: true })
     } finally {
-      setCloudBusyId(null)
+      if (activeImport.current === controller) {
+        activeImport.current = null
+        setImportBusy(false)
+      }
     }
   }
 
   const onCopyCloudSessionId = async (id: string): Promise<void> => {
+    if (account.pending || account.signal.aborted) return
     try {
       if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
         await navigator.clipboard.writeText(id)
-        showBriefToast(t('mini.cloudCopiedId'))
+        if (!account.signal.aborted) showBriefToast(t('mini.cloudCopiedId'))
       }
     } catch {
       /* Clipboard unavailable. */
@@ -893,6 +591,7 @@ export function DoubaoComposerPointsControl({
   const activeRateText = activeEntry?.rate != null ? triggerRateText(activeEntry.rate) : null
   const isZhLocale = t('points.popoverTitle') === '积分余额'
 
+  const headerTag = activeTab === 'quota' || balance === null ? quota?.plan : pillText
   const openToggle = (): void => {
     setOpen((was) => {
       const next = !was
@@ -901,13 +600,31 @@ export function DoubaoComposerPointsControl({
     })
   }
 
+  const todayCalls = usage?.todayCalls ?? 0
+  const todayPoints = usage?.todayMeasuredPoints ?? 0
+  const unknownCalls = usage ? usage.totalCalls - usage.measuredCount : 0
+  const unknownByModel = new Map<string, number>()
+  let unknownToday = 0
+  if (open && usage && unknownCalls > 0) {
+    // Only older snapshots need a client-local approximation of server midnight.
+    let legacyMidnight: number | undefined
+    if (usage.todayMeasuredCount !== undefined) unknownToday = todayCalls - usage.todayMeasuredCount
+    else legacyMidnight = new Date(usage.updatedAt).setHours(0, 0, 0, 0)
+    for (const entry of usage.entries) {
+      if (entry.points !== null) continue
+      unknownByModel.set(entry.model, (unknownByModel.get(entry.model) ?? 0) + 1)
+      if (legacyMidnight !== undefined && entry.at >= legacyMidnight) unknownToday++
+    }
+  }
+
   const popover = open ? (
     <div
       ref={panelRef}
       className="dbq-rate-popover dbq-points-popover"
       role="dialog"
       aria-label={t('points.popoverTitle')}
-      style={{ bottom: `${coords.bottom}px`, right: `${coords.right}px` }}
+      style={coords}
+      data-compact={coords !== undefined && coords.maxHeight < 240 ? '' : undefined}
       onMouseDown={(event) => {
         if (event.target instanceof Element && event.target.closest('button') !== null) {
           event.preventDefault()
@@ -919,8 +636,8 @@ export function DoubaoComposerPointsControl({
         <div className="dbq-mini-head-left">
           <DoubaoBrandIcon size={15} />
           <span className="dbq-rate-popover-title">{t('points.popoverTitle')}</span>
-          {quota?.plan != null && quota.plan !== '' && (
-            <span className="dbq-mini-plan-tag">{quota.plan}</span>
+          {headerTag && (
+            <span className="dbq-mini-plan-tag" title={headerTag}>{headerTag}</span>
           )}
         </div>
         <div className="dbq-mini-head-actions">
@@ -944,64 +661,6 @@ export function DoubaoComposerPointsControl({
           </button>
         </div>
       </div>
-
-      {/* Fixed compact Hero strip (only when on Doubao or quota already loaded) */}
-      {(isDoubao || quota !== undefined) && (
-        <div className="dbq-points-hero">
-          <div className="dbq-points-hero-top">
-            <div className="dbq-points-hero-left">
-              <span className="dbq-points-hero-label">{t('points.availableTitle')}</span>
-              <span className={`dbq-points-hero-figure${isLow ? ' dbq-points-low-text' : ''}`}>
-                {balance !== null ? t('points.unitValue', { value: formatPointsNumber(balance) }) : t('points.pillUnknown')}
-              </span>
-            </div>
-            {isUnsigned ? (
-              <button
-                type="button"
-                className="dbq-mini-cta"
-                onClick={() => void onQuickCheckin()}
-                disabled={checkingIn}
-              >
-                <GiftCheckinIcon size={12} />
-                <span>{checkingIn ? t('checkin.signing') : t('mini.checkinNow')}</span>
-              </button>
-            ) : checkin?.state === 'signed' && checkin.continuousDays !== null ? (
-              <span className="dbq-mini-signed-badge">
-                <CheckCircleIcon size={12} />
-                <span>{t('mini.checkedInDays', { days: checkin.continuousDays })}</span>
-              </span>
-            ) : null}
-          </div>
-
-          {overallPct !== null && (
-            <div className="dbq-bar dbq-bar-thin" role="progressbar" aria-valuenow={overallPct} aria-valuemin={0} aria-valuemax={100}>
-              {hasDualSplit ? (
-                <>
-                  <div className="dbq-fill" style={{ width: `${pkgSharePct}%` }} />
-                  <div className="dbq-fill-bonus" style={{ width: `${bonusSharePct}%` }} />
-                </>
-              ) : (
-                <div className={`dbq-fill${overallPct <= lowThreshold ? ' dbq-full' : overallPct <= 20 ? ' dbq-warn' : ''}`} style={{ width: `${overallPct}%` }} />
-              )}
-            </div>
-          )}
-
-          <div className="dbq-points-hero-meta">
-            <span>
-              {quota?.plan ? t('points.planLabel', { plan: quota.plan }) : ''}
-              {overallPct !== null ? `${quota?.plan ? ' · ' : ''}${t('points.leftPercent', { percent: overallPct })}` : ''}
-            </span>
-            {(usage?.todayCalls ?? 0) > 0 && (
-              <span>
-                {t('mini.todaySummary', {
-                  count: usage?.todayCalls ?? 0,
-                  points: formatPointsNumber(usage?.todayMeasuredPoints ?? 0),
-                })}
-              </span>
-            )}
-          </div>
-        </div>
-      )}
 
       {/* 3-Tab Segmented Navigation */}
       <div className="dbq-tabs" role="tablist">
@@ -1035,13 +694,75 @@ export function DoubaoComposerPointsControl({
       </div>
 
       {toast !== null && (
-        <div className="dbq-mini-toast" role="status">
-          <CheckCircleIcon size={13} />
-          <span>{toast}</span>
+        <div className={toast.failed ? 'dbq-error' : 'dbq-mini-toast'} role={toast.failed ? 'alert' : 'status'}>
+          {!toast.failed && <CheckCircleIcon size={13} />}
+          <span>{'key' in toast ? t(toast.key) : toast.message}</span>
         </div>
       )}
 
-      <div className="dbq-mini-body">
+      <div className="dbq-mini-body" key={activeTab}>
+        {activeTab === 'quota' && (isDoubao || quota !== undefined) && (
+          <div className="dbq-points-hero">
+            <div className="dbq-points-hero-top">
+              <div className="dbq-points-hero-left">
+                <span className="dbq-points-hero-label">{t('points.availableTitle')}</span>
+                <span className={`dbq-points-hero-figure${isLow ? ' dbq-points-low-text' : ''}`}>
+                  {balance !== null ? t('points.unitValue', { value: formatPointsNumber(balance) }) : t('points.pillUnknown')}
+                </span>
+              </div>
+              {isUnsigned ? (
+                <button
+                  type="button"
+                  className="dbq-mini-cta"
+                  onClick={() => void onQuickCheckin()}
+                  disabled={checkingIn}
+                >
+                  <GiftCheckinIcon size={12} />
+                  <span>{checkingIn ? t('checkin.signing') : t('mini.checkinNow')}</span>
+                </button>
+              ) : dailyState === 'signed' && checkin?.continuousDays != null ? (
+                <span className="dbq-mini-signed-badge">
+                  <CheckCircleIcon size={12} />
+                  <span>{t('mini.checkedInDays', { days: checkin.continuousDays })}</span>
+                </span>
+              ) : null}
+            </div>
+
+            {dailyState === 'client_required' && (
+              <div className="dbq-note" role="status">{t('checkin.reason.client_required')}</div>
+            )}
+            {overallPct !== null && (
+              <div className="dbq-bar dbq-bar-thin" role="progressbar" aria-valuenow={overallPct} aria-valuemin={0} aria-valuemax={100}>
+                {hasDualSplit ? (
+                  <>
+                    <div className="dbq-fill" style={{ width: `${pkgSharePct}%` }} />
+                    <div className="dbq-fill-bonus" style={{ width: `${bonusSharePct}%` }} />
+                  </>
+                ) : (
+                  <div className={`dbq-fill${overallPct <= lowThreshold ? ' dbq-full' : overallPct <= 20 ? ' dbq-warn' : ''}`} style={{ width: `${overallPct}%` }} />
+                )}
+              </div>
+            )}
+
+            <div className="dbq-points-hero-meta">
+              <span>
+                {quota?.plan && <span title={quota.plan}>{t('points.planLabel', { plan: quota.plan })}</span>}
+                {overallPct !== null ? `${quota?.plan ? '· ' : ''}${t('points.leftPercent', { percent: overallPct })}` : ''}
+              </span>
+              {todayCalls > 0 && (
+                <span>
+                  {t('mini.todaySummary', {
+                    count: todayCalls,
+                    cost: unknownToday === 0 && todayPoints > 0
+                      ? t('points.costValue', { value: formatPointsNumber(todayPoints) })
+                      : usageCost(t, todayCalls, todayPoints, unknownToday),
+                  })}
+                </span>
+              )}
+            </div>
+          </div>
+        )}
+
         {activeTab === 'quota' && (
           <>
             {rows.length === 0 ? (
@@ -1058,7 +779,7 @@ export function DoubaoComposerPointsControl({
               <div className="dbq-balance-split" aria-label={t('mini.balanceSplit')}>
                 {(quota?.balanceUsage ?? []).map((b, idx) => (
                   <span key={`${b.title}-${idx}`} className="dbq-balance-pill">
-                    <span>{b.title}</span>
+                    <span title={b.title}>{b.title}</span>
                     {b.usedAmount !== undefined && b.totalAmount !== undefined && (
                       <span>{`${formatPointsNumber(Math.max(0, b.totalAmount - b.usedAmount))}/${formatPointsNumber(b.totalAmount)}`}</span>
                     )}
@@ -1082,10 +803,15 @@ export function DoubaoComposerPointsControl({
                   <span>{t('points.usageTitle')}</span>
                 </span>
                 <span className="dbq-points-usage-summary">
-                  {t('points.usageSummary', {
-                    count: usage?.totalCalls ?? 0,
-                    points: formatPointsNumber(usage?.totalMeasuredPoints ?? 0),
-                  })}
+                  {usage === undefined ? t('points.pillUnknown') : unknownCalls > 0
+                    ? t('points.usageIncomplete', {
+                        count: usage.totalCalls,
+                        cost: usageCost(t, usage.totalCalls, usage.totalMeasuredPoints, unknownCalls),
+                      })
+                    : t('points.usageSummary', {
+                        count: usage.totalCalls,
+                        points: formatPointsNumber(usage.totalMeasuredPoints),
+                      })}
                 </span>
               </button>
 
@@ -1095,16 +821,17 @@ export function DoubaoComposerPointsControl({
                     <div className="dbq-points-usage-models">
                       {(usage?.byModel ?? []).map((m) => (
                         <span key={m.model} className="dbq-points-usage-chip">
-                          {m.calls > 1
-                            ? t('points.modelChip', { model: m.modelName, count: m.calls, points: formatPointsNumber(m.points) })
-                            : t('points.modelChipOne', { model: m.modelName, points: formatPointsNumber(m.points) })}
+                          {t(m.calls > 1 ? 'points.modelChip' : 'points.modelChipOne', {
+                            model: m.modelName, count: m.calls,
+                            cost: usageCost(t, m.calls, m.points, unknownByModel.get(m.model) ?? 0),
+                          })}
                         </span>
                       ))}
                     </div>
                   )}
 
                   {usage === undefined || usage.entries.length === 0 ? (
-                    <div className="dbq-points-usage-empty">{t('points.usageEmpty')}</div>
+                    <div className="dbq-points-usage-empty">{t(usage ? 'points.usageEmpty' : 'points.usageUnavailable')}</div>
                   ) : (
                     <div className="dbq-points-usage-scroll" role="log" aria-label={t('points.usageTitle')}>
                       {usage.entries.map((entry) => {
@@ -1117,7 +844,7 @@ export function DoubaoComposerPointsControl({
                         return (
                           <div key={entry.id} className="dbq-points-usage-item" data-model={entry.model}>
                             <div className="dbq-points-usage-item-top">
-                              <span className="dbq-points-usage-model">{entry.modelName || entry.model}</span>
+                              <span className="dbq-points-usage-model" title={entry.modelName || entry.model}>{entry.modelName || entry.model}</span>
                               <span className={entry.points !== null && entry.points > 0 ? 'dbq-points-cost-num' : 'dbq-points-cost-zero'}>
                                 {costText}
                               </span>
@@ -1136,14 +863,17 @@ export function DoubaoComposerPointsControl({
                     </div>
                   )}
 
+                  {clearState === 'failed' && (usage?.totalCalls ?? 0) > 0 && (
+                    <span className="dbq-error" role="alert">{t('points.clearFailed')}</span>
+                  )}
                   {(usage?.totalCalls ?? 0) > 0 && (
                     <div className="dbq-points-usage-actions">
                       <span className="dbq-rate-popover-note">{t('points.usageNote')}</span>
                       <button
                         type="button"
                         className="dbq-points-usage-clear"
-                        onClick={() => void onClearUsage()}
-                        disabled={clearing}
+                        onClick={() => void clearPointsUsage()}
+                        disabled={clearState === 'clearing'}
                       >
                         {t('points.clearHistory')}
                       </button>
@@ -1157,6 +887,45 @@ export function DoubaoComposerPointsControl({
 
         {activeTab === 'skills' && (
           <>
+            <section className="dbq-workflows" aria-label={t('banner.workflowTitle')}>
+              <strong>{t('banner.workflowTitle')}</strong>
+              <div className="dbq-workflow-note">{t('banner.workflowNote')}</div>
+              {(['prompt', 'objective'] as const).map(field => {
+                const isPlan = field === 'prompt'
+                const exists = isPlan ? tasks.snapshot?.pendingPlan : tasks.snapshot?.activeGoal
+                const value = tasks[field]
+                const label = t(isPlan ? 'banner.prompt' : 'banner.objective')
+                return (
+                  <div className="dbq-workflow-field" key={field}>
+                    <textarea
+                      className="dbq-banner-input" rows={2} maxLength={TASK_INPUT_LIMIT}
+                      aria-label={label} placeholder={label} value={value} disabled={locked}
+                      onChange={event => tasks.store.draft({ [field]: event.currentTarget.value })}
+                      onKeyDown={event => event.stopPropagation()}
+                    />
+                    <div className="dbq-banner-row">
+                      <span className="dbq-workflow-note">{value.length}/{TASK_INPUT_LIMIT}</span>
+                      <button
+                        type="button" className="dbq-banner-btn dbq-banner-btn-primary"
+                        disabled={locked || !!exists || !validTaskInput(value)}
+                        onClick={() => void tasks.store.post(isPlan
+                          ? { action: 'start-plan', prompt: value.trim() }
+                          : { action: 'set-goal', objective: value.trim() })}
+                      >
+                        {t(isPlan ? 'banner.startPlan' : 'banner.setGoal')}
+                      </button>
+                    </div>
+                    {exists && <div className="dbq-workflow-note">{t(isPlan ? 'banner.planExists' : 'banner.goalExists')}</div>}
+                  </div>
+                )
+              })}
+              {tasks.busy && <div role="status">{t('banner.working')}</div>}
+              {tasks.result && (
+                <div className="dbq-workflow-output" role={tasks.result.ok ? 'status' : 'alert'}>
+                  {tasks.result.text || t(tasks.result.ok ? 'banner.actionDone' : 'banner.actionFailed')}
+                </div>
+              )}
+            </section>
             <div className="dbq-rate-popover-note">{t('mini.skillsHint')}</div>
             <div className="dbq-mini-grid">
               {QUICK_SKILL_CARDS.map((card) => (
@@ -1199,7 +968,7 @@ export function DoubaoComposerPointsControl({
                         key={slash}
                         type="button"
                         className="dbq-mini-cmd-btn"
-                        title={cmd.description}
+                        title={cmd.description ? `${slash} · ${cmd.description}` : slash}
                         onClick={() => void onInsertSkill(`${slash} `)}
                       >
                         {slash}
@@ -1217,7 +986,7 @@ export function DoubaoComposerPointsControl({
               <div className="dbq-points-row-head">
                 <span className="dbq-points-row-label">{t('mini.statusCliLabel')}</span>
                 <span className="dbq-points-row-meta">
-                  {cliStatus === undefined
+                  {account.pending ? t('cli.logging') : cliStatus === undefined
                     ? t('cli.unknown')
                     : cliStatus.loggedIn
                       ? `${t('cli.loggedIn')}${cliStatus.version ? ` · ${cliStatus.version}` : ''}`
@@ -1241,7 +1010,7 @@ export function DoubaoComposerPointsControl({
                 {pool.sessions.map((s) => (
                   <div key={s.key} className="dbq-points-usage-item">
                     <div className="dbq-points-usage-item-top">
-                      <span className="dbq-points-usage-model">{s.modelId ?? 'Auto'}</span>
+                      <span className="dbq-points-usage-model" title={s.modelId ?? 'Auto'}>{s.modelId ?? 'Auto'}</span>
                       <span className="dbq-points-cost-zero">
                         {s.busy ? t('system.poolBusy') : t('system.poolIdle', { time: formatIdleShort(s.idleMs) })}
                       </span>
@@ -1290,7 +1059,7 @@ export function DoubaoComposerPointsControl({
                       <button
                         type="button"
                         className="dbq-mini-cmd-btn"
-                        disabled={cloudBusyId === cs.sessionId}
+                        disabled={importBusy}
                         onClick={() => void onImportCloudSession(cs.sessionId)}
                       >
                         {t('mini.cloudImport')}
@@ -1316,7 +1085,7 @@ export function DoubaoComposerPointsControl({
         <span className="dbq-mini-footer-left">
           {activeEntry !== undefined ? (
             <>
-              <span>{activeEntry.name}</span>
+              <span title={activeEntry.name}>{activeEntry.name}</span>
               {activeCtx !== null && <span>{`· ${activeCtx}`}</span>}
               {activeRateText !== null && <span>{`· ${activeRateText}`}</span>}
             </>
@@ -1378,7 +1147,7 @@ export function DoubaoComposerPointsControl({
       >
         <span className={dotClass} aria-hidden="true" />
         <SparkPointsIcon size={13} className="dbq-spark-gold" />
-        <span className="dbq-rate-trigger-text">{pillText}</span>
+        <span className="dbq-rate-trigger-text" title={pillText}>{pillText}</span>
         {isUnsigned && <span className="dbq-unsigned-pip" aria-hidden="true" />}
         <span className="dbq-rate-trigger-caret" aria-hidden="true">
           <ChevronDownIcon size={11} />

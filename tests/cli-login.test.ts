@@ -31,6 +31,7 @@ vi.mock('react', async () => {
           : next
       }]
     },
+    useRef: (current: unknown) => ({ current }),
     useEffect: (fn: () => unknown) => {
       if (collectEffects) effectQueue.push(fn)
     },
@@ -86,13 +87,16 @@ interface FakeCliRig {
   spawnOpts: Array<{ stdin?: unknown; cwd?: string }>
   /** Control what `auth status --verify` reports on each call. */
   verifyResults: Array<{ ok: boolean; text: string }>
+  verifications: number
 }
 
 function installFakeCli(hooks: {
   onSpawn?: (callIndex: number, handle: SpawnHandle) => void
   onLogout?: () => void
+  logoutError?: Error
+  onVerify?: () => void
 } = {}): FakeCliRig {
-  const rig: FakeCliRig = { spawns: [], execCalls: [], spawnOpts: [], verifyResults: [] }
+  const rig: FakeCliRig = { spawns: [], execCalls: [], spawnOpts: [], verifyResults: [], verifications: 0 }
 
   const fakeSpawn = ((bin: string, args: string[], opts?: Record<string, unknown>) => {
     const stdout = new PassThrough()
@@ -139,10 +143,12 @@ function installFakeCli(hooks: {
       }
       if (callArgs[0] === 'logout') {
         hooks.onLogout?.()
-        cb(null, '已退出登录\n', '')
+        cb(hooks.logoutError ?? null, '已退出登录\n', '')
         return
       }
       if (callArgs[0] === 'auth' && callArgs[1] === 'status') {
+        rig.verifications++
+        hooks.onVerify?.()
         const next = rig.verifyResults.length > 1 ? rig.verifyResults.shift()! : (rig.verifyResults[0] ?? { ok: false, text: '当前未登录' })
         if (next.ok) cb(null, '登录成功，账号已通过验证\n', '')
         else cb(new Error('exit 1'), '', next.text)
@@ -216,7 +222,8 @@ describe('CLI QR login manager', () => {
     rig.verifyResults.push({ ok: false, text: '当前未登录' })
 
     startCliLogin()
-    expect(await cliLoginSnapshot()).toMatchObject({ loginPending: true, qrDataUrl: null })
+    const started = await cliLoginSnapshot()
+    expect(started).toMatchObject({ loginPending: true, qrDataUrl: null })
     await waitFor(() => rig.spawns.length === 1)
     const opts0 = rig.spawnOpts[0] as { stdio?: unknown[] } | undefined
     expect(opts0?.stdio?.[0]).toBe('pipe')
@@ -237,6 +244,7 @@ describe('CLI QR login manager', () => {
     }
     expect(view.qrDataUrl).toBe(`data:image/png;base64,${pngBytes(0x22).toString('base64')}`)
     expect(view.stage).toBe('qr_ready')
+    expect(view.loginGeneration).toBe(started.loginGeneration)
     expect(view.loginPending).toBe(true)
     // Process still waiting for scan — stdin must remain open (not ended).
     expect(rig.spawns[0]!.stdinEnded).toBe(false)
@@ -245,7 +253,7 @@ describe('CLI QR login manager', () => {
     rig.spawns[0]!.stderr.write('已扫描二维码，正在等待手机确认...\n')
     await waitFor(() => false, 20).catch(() => undefined)
     await new Promise((r) => setTimeout(r, 30))
-    expect((await cliLoginSnapshot()).stage).toBe('scanned')
+    expect(await cliLoginSnapshot()).toMatchObject({ stage: 'scanned', loginGeneration: started.loginGeneration })
 
     // Complete sign-in on phone -> CLI exits 0 -> manager verifies online status.
     rig.verifyResults[0] = { ok: true, text: 'ok' }
@@ -253,6 +261,7 @@ describe('CLI QR login manager', () => {
     await waitFor(() => false, 80).catch(() => undefined)
     await sleep(80)
     const done = await cliLoginSnapshot()
+    expect(done.loginGeneration).toBe(started.loginGeneration)
     expect(done.loginPending).toBe(false)
     expect(done.loggedIn).toBe(true)
     expect(done.qrDataUrl).toBeNull()
@@ -343,6 +352,155 @@ describe('CLI QR login manager', () => {
     expect(view.qrDataUrl).toBeNull()
   })
 
+  it.each(['ETIMEDOUT', 'unexpected failure'])('does not log out a valid local session on verification error: %s', async detail => {
+    const rig = installFakeCli({ onSpawn: (_, handle) => {
+      handle.stdout.write('已登录，保留当前会话')
+      handle.emitClose(0)
+    } })
+    rig.verifyResults.push({ ok: false, text: detail })
+    startCliLogin()
+    await waitFor(() => rig.verifications > 0)
+    const view = await cliLoginSnapshot()
+    expect(rig.execCalls.some(args => args[0] === 'logout')).toBe(false)
+    expect(view).toMatchObject({ loginPending: false, detail: expect.stringContaining(detail === 'ETIMEDOUT' ? '网络' : '无法验证') })
+  })
+
+  it('does not report a successful switch if logout failed and login only verified the old session', async () => {
+    const onSignedIn = vi.fn()
+    const rig = installFakeCli({ logoutError: new Error('logout timeout'), onSpawn: (_, h) => h.emitClose(0) })
+    rig.verifyResults.push({ ok: true, text: 'existing session' })
+    startCliLogin({ relogin: true, onSignedIn })
+    await waitFor(() => rig.verifications > 0)
+    expect(await cliLoginSnapshot()).toMatchObject({ loginPending: false, detail: expect.stringContaining('切换') })
+    expect(onSignedIn).not.toHaveBeenCalled()
+    expect(rig.execCalls.some(args => args[0] === 'model')).toBe(false)
+  })
+
+  it('discards the former identity when a QR login is cancelled during verification', async () => {
+    const onSignedIn = vi.fn()
+    const onRelogin = vi.fn()
+    const png = join(tempDir, 'confirmed.png')
+    writeFileSync(png, pngBytes(0x33))
+    const rig = installFakeCli({
+      onSpawn: (_, h) => { h.stdout.write('QR_IMAGE=' + png + '\n'); h.emitClose(0) },
+      onVerify: () => cancelCliLogin(),
+    })
+    rig.verifyResults.push({ ok: true, text: 'changed' })
+    startCliLogin({ onRelogin, onSignedIn })
+    await waitFor(() => rig.verifications > 0)
+    expect(onRelogin).toHaveBeenCalledOnce()
+    expect(onSignedIn).not.toHaveBeenCalled()
+  })
+
+  it('invalidates the previous account on cancellation after phone confirmation, before CLI exit', () => {
+    const rig = installFakeCli()
+    const onRelogin = vi.fn()
+    startCliLogin({ onRelogin })
+    rig.spawns[0]!.stdout.write('手机已确认')
+    cancelCliLogin()
+    expect(onRelogin).toHaveBeenCalledOnce()
+    expect(rig.execCalls).toEqual([])
+  })
+
+  it('does not let a slow pre-login poll hide a newer pending scan', async () => {
+    const rig = installFakeCli()
+    const pending = cliLoginSnapshot({ force: true })
+    startCliLogin()
+    const current = await cliLoginSnapshot()
+    expect(await pending).toMatchObject({
+      loginPending: true, loggedIn: false, stage: 'preparing', loginGeneration: current.loginGeneration,
+    })
+    expect(rig.execCalls).toEqual([['--version']])
+  })
+
+  it('never labels a cached signed-in result with a newer cancelled generation', async () => {
+    const rig = installFakeCli()
+    rig.verifyResults.push({ ok: true, text: '' }, { ok: false, text: 'not logged in' })
+    expect((await cliLoginSnapshot()).loggedIn).toBe(true)
+    // The cached read resumes only after both transitions have occurred.
+    const stale = cliLoginSnapshot()
+    startCliLogin()
+    cancelCliLogin()
+    const result = await stale
+    const current = await cliLoginSnapshot()
+    expect(result).toMatchObject({ loginGeneration: current.loginGeneration, loginPending: false, loggedIn: false })
+  })
+
+  it('cancels the pending logout with the login flow instead of leaving it running', async () => {
+    let signal: AbortSignal | undefined
+    let finish!: () => void
+    const spawn = vi.fn()
+    __setCliProcessImplForTests({
+      spawn: spawn as unknown as typeof import('node:child_process').spawn,
+      execFile: ((_bin, _args, opts, cb) => {
+        signal = opts.signal
+        finish = () => cb(null, '', '')
+      }) as typeof import('node:child_process').execFile,
+    })
+    startCliLogin({ relogin: true })
+    cancelCliLogin()
+    finish()
+    await new Promise(resolve => setImmediate(resolve))
+    expect(spawn).not.toHaveBeenCalled()
+    expect(signal?.aborted).toBe(true)
+  })
+
+  it('ends the entire scan at the deadline, even if the QR child never closes', async () => {
+    vi.useFakeTimers()
+    try {
+      const rig = installFakeCli()
+      startCliLogin()
+      await vi.advanceTimersByTimeAsync(5 * 60_000)
+      // Timeout itself must not launch a fresh verification or recovery logout.
+      expect(rig.execCalls).toEqual([])
+      const snapshot = cliLoginSnapshot()
+      await vi.advanceTimersByTimeAsync(10)
+      expect(await snapshot).toMatchObject({ loginPending: false, stage: null, detail: expect.stringContaining('超时') })
+      expect(rig.execCalls.map(args => args[0])).toEqual(['--version', 'auth'])
+    } finally { vi.useRealTimers() }
+  })
+
+  it('does not launch a second process after a status read has been invalidated', async () => {
+    const rig = installFakeCli()
+    const stale = cliAuthStatus({ force: true })
+    expect(rig.execCalls).toEqual([['--version']])
+    cancelCliLogin()
+    expect((await stale).loggedIn).toBe(false)
+    expect(rig.execCalls).toEqual([['--version']])
+  })
+
+  it('ignores late progress and stops polling immediately on cancellation, even before process close', async () => {
+    const rig = installFakeCli()
+    const clear = vi.spyOn(globalThis, 'clearInterval')
+    startCliLogin()
+    const previous = rig.spawns[0]!
+    cancelCliLogin()
+    const stopped = clear.mock.calls.length
+    startCliLogin()
+    previous.stderr.write('已扫描二维码，正在等待手机确认...\n')
+    previous.emitClose(1)
+    expect((await cliLoginSnapshot()).stage).toBe('preparing')
+    expect(stopped).toBeGreaterThan(0)
+    rig.spawns.find((h, i) => i > 0 && h.args[0] === 'login')!.emitClose(1)
+  })
+
+  it('announces verified login once without a status poll, ignoring duplicate starts', async () => {
+    const rig = installFakeCli({ onSpawn: (_, handle) => handle.emitClose(0) })
+    rig.verifyResults.push({ ok: true, text: '' })
+    const onLoginStart = vi.fn()
+    const onSignedIn = vi.fn()
+    const onRelogin = vi.fn()
+    startCliLogin({ onLoginStart, onSignedIn })
+    startCliLogin({ relogin: true, onLoginStart, onRelogin, onSignedIn })
+    await waitFor(() => onSignedIn.mock.calls.length === 1)
+    expect(onLoginStart).toHaveBeenCalledTimes(1)
+    expect(onRelogin).not.toHaveBeenCalled()
+    expect((await cliLoginSnapshot()).loggedIn).toBe(true)
+    expect((await cliLoginSnapshot()).loginPending).toBe(false)
+    expect(onSignedIn).toHaveBeenCalledTimes(1)
+    expect(rig.execCalls.filter(args => args[0] === 'model')).toHaveLength(1)
+  })
+
   it('relogin:true logs out first; cancelCliLogin stops pending cleanly and ignores late process close', async () => {
     const events: string[] = []
     const rig = installFakeCli({
@@ -355,9 +513,10 @@ describe('CLI QR login manager', () => {
     rig.verifyResults.push({ ok: false, text: '当前未登录' })
 
     startCliLogin({ relogin: true })
-    await waitFor(() => rig.spawns.length === 1)
-    expect(events[0]).toBe('logout')
-    expect(events[1]).toBe('login')
+    // The rig registers its child before the asynchronous onSpawn hook runs.
+    await waitFor(() => events.includes('login'))
+    expect(rig.spawns).toHaveLength(1)
+    expect(events).toEqual(['logout', 'login'])
     expect((await cliLoginSnapshot()).loginPending).toBe(true)
 
     cancelCliLogin()
@@ -369,9 +528,27 @@ describe('CLI QR login manager', () => {
     expect(after.stage).toBeNull()
   })
 
-  it('guards CLI route actions (login, relogin, cancel-login, unknown action) with write header', async () => {
-    const rig = installFakeCli({ onSpawn: () => undefined })
-    rig.verifyResults.push({ ok: false, text: '当前未登录' })
+  it('keeps the generation stable on reads but distinguishes two signed-in accounts even if polling missed the switch', async () => {
+    const rig = installFakeCli({ onSpawn: (_, h) => {
+      h.stdout.write('手机已确认\n')
+      h.emitClose(0)
+    } })
+    rig.verifyResults.push({ ok: true, text: '' })
+    const before = await cliLoginSnapshot()
+    expect(before.loggedIn).toBe(true)
+    expect((await cliLoginSnapshot()).loginGeneration).toBe(before.loginGeneration)
+    expect((await cliLoginSnapshot({ force: true })).loginGeneration).toBe(before.loginGeneration)
+
+    const onSignedIn = vi.fn()
+    startCliLogin({ relogin: true, onSignedIn })
+    await waitFor(() => onSignedIn.mock.calls.length === 1)
+    const after = await cliLoginSnapshot()
+    expect(after).toMatchObject({ loggedIn: true, loginPending: false })
+    expect(after.loginGeneration).toBeGreaterThan(before.loginGeneration)
+  })
+
+  it('guards CLI writes and returns the current login generation on GET and every successful action', async () => {
+    installFakeCli()
 
     let handler: ((req: IncomingMessage, res: ServerResponse) => void | Promise<void>) | undefined
     const ctx = {
@@ -401,15 +578,31 @@ describe('CLI QR login manager', () => {
       return { status, body: parsed }
     }
 
+    const initial = (await cliLoginSnapshot()).loginGeneration
     expect((await call('POST', { action: 'relogin' }, false)).status).toBe(403)
-    const started = await call('POST', { action: 'relogin' })
+    expect((await call('GET')).body.loginGeneration).toBe(initial)
+    expect((await call('POST', { action: 'refresh' })).body.loginGeneration).toBe(initial)
+
+    const started = await call('POST', { action: 'login' })
     expect(started.status).toBe(200)
     expect(started.body.loginPending).toBe(true)
     expect(started.body.stage).toBe('preparing')
+    const scanning = (await cliLoginSnapshot()).loginGeneration
+    expect(scanning).toBeGreaterThan(initial)
+    expect(started.body.loginGeneration).toBe(scanning)
+    expect((await call('GET')).body.loginGeneration).toBe(scanning)
+    expect((await call('POST', { action: 'login' })).body.loginGeneration).toBe(scanning)
 
     const cancelled = await call('POST', { action: 'cancel-login' })
     expect(cancelled.status).toBe(200)
     expect(cancelled.body.loginPending).toBe(false)
+    const stopped = (await cliLoginSnapshot()).loginGeneration
+    expect(stopped).toBeGreaterThan(scanning)
+    expect(cancelled.body.loginGeneration).toBe(stopped)
+
+    const switching = await call('POST', { action: 'relogin' })
+    expect(switching.body.loginGeneration).toBeGreaterThan(stopped)
+    expect(switching.body.loginGeneration).toBe((await cliLoginSnapshot()).loginGeneration)
 
     expect((await call('POST', { action: 'bogus' })).status).toBe(400)
     cancelCliLogin()

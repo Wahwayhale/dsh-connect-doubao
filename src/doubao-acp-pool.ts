@@ -12,7 +12,7 @@
  *
  * DESIGN INVARIANTS:
  *   - One ACP child process per warm conversation (`sessionOnly` model/effort via
- *     `session/set_config_option`). LRU eviction (default 3) and idle TTL (20 min)
+ *     `session/set_config_option`). LRU eviction (default 8) and idle TTL (60 min)
  *     kill the whole child process tree so memory/session state can never pile up.
  *   - Prompts execute on a shared serialized runner (default: CLI `enqueueCliTurn`)
  *     because parallel ACP turns on one Doubao account measured slower upstream
@@ -29,11 +29,16 @@ import { spawn, type ChildProcess } from 'node:child_process'
 import { existsSync, readFileSync, readdirSync } from 'node:fs'
 import { isAbsolute, join, resolve, sep } from 'node:path'
 import type { ChatRequestOptions, DoubaoChatResult, StreamCallbacks } from './doubao-types.ts'
+import { PendingCliTools } from './doubao-tool-deadlines.ts'
+import { waitForCliExit, watchCliClose } from './doubao-cli-process.ts'
+import { CliFrameReader, isRunCodeNotFound, ptcReplyText, PtcStderr, ptcUnavailableError } from './doubao-cli-transport.ts'
+import { isPtcToolSet } from './doubao-tools.ts'
+import { buildSkillDirArgs } from './doubao-skill-dirs.ts'
 import { DoubaoUpstreamError } from './doubao-types.ts'
 
 export const ACP_POOL_MAX_SESSIONS = 8
 export const ACP_SESSION_IDLE_TTL_MS = 60 * 60 * 1000
-/** Hard wall-clock cap per turn (`0` = unlimited; governed only by idle timeout & AbortSignal). */
+/** Hard wall-clock cap per turn (`0` = unlimited; idle/tool timeouts and cancellation still apply). */
 export const ACP_TURN_MAX_MS = 0
 const ACP_HANDSHAKE_TIMEOUT_MS = 45_000
 const ACP_ABORT_GRACE_MS = 15_000
@@ -44,7 +49,7 @@ export interface AcpPoolDependencies {
   spawn?: SpawnFn
   killTree?: (child: ChildProcess) => void
   /** Read CLI `db_storage.json` `values` map (used to map ACP uuid -> numeric conversationId). */
-  readDbValues?: () => Record<string, unknown> | undefined
+  readDbValues?: (acpSessionId: string) => Record<string, unknown> | undefined
   /** Resolve numeric cloud conversation id from raw db values for an ACP uuid. */
   resolveConversationId?: (acpSessionId: string) => string | undefined
   bin: string
@@ -53,7 +58,7 @@ export interface AcpPoolDependencies {
   /** Optional extra `--skill-dir` paths forwarded to `doubao acp serve`. */
   extraSkillDirs?: () => readonly string[]
   /** Serialized execution runner (same queue as `-p` turns). */
-  enqueue: <T>(fn: () => Promise<T>, signal?: AbortSignal) => Promise<T>
+  enqueue: <T>(fn: () => Promise<T>, signal?: AbortSignal, onQueueWait?: StreamCallbacks['onQueueWait']) => Promise<T>
   killProcessTree: (child: ChildProcess) => void
   /** Idle timeout (reset whenever ACP emits text/thinking/update chunks). */
   timeoutMs: number
@@ -69,6 +74,8 @@ export interface AcpChatCallOptions extends ChatRequestOptions {
   /** Optional ACP execution mode (`default` isolated or `plan` plan-first). */
   mode?: 'default' | 'plan'
   fallbackPrompt?: string
+  /** A tool invocation or terminal prompt reply makes a second submission unsafe. */
+  onNoReplay?: () => void
 }
 
 export interface AcpPoolSessionView {
@@ -102,18 +109,27 @@ interface PendingRpc {
 }
 
 interface ActiveTurnState {
+  ptc: {
+    /** ACP can send the diagnostic and terminal status in separate updates. */
+    diagnostics: Set<string>
+    /** An unkeyed failure cannot be cleared by another unkeyed tool. */
+    failedTools: Set<string | undefined>
+    stderr: PtcStderr
+  } | undefined
   textParts: string[]
   thoughtParts: string[]
   onText?: ((delta: string) => void) | undefined
   onThinking?: ((delta: string) => void) | undefined
   onExternalActivity?: (() => void) | undefined
+  onNoReplay?: (() => void) | undefined
   onActivity?: (() => void) | undefined
   /** Tool calls currently executing inside the CLI (idle timeout is suspended while non-empty). */
-  pendingTools: Set<string>
+  pendingTools: PendingCliTools
 }
 
 interface PoolSession {
   key: string
+  skillArgs: readonly string[]
   child: ChildProcess
   acpSessionId: string
   conversationId: string | undefined
@@ -123,9 +139,12 @@ interface PoolSession {
   lastUsedAt: number
   busy: boolean
   closed: boolean
+  exited: boolean
+  detachProcess?: () => void
+  exitWait?: Promise<void> | undefined
   closingForReplace: boolean
   nextRpcId: number
-  buf: string
+  frames: CliFrameReader
   stderr: string
   pending: Map<number, PendingRpc>
   activeTurn: ActiveTurnState | undefined
@@ -177,13 +196,14 @@ function unwrapJson(value: unknown): unknown {
 
 /**
  * Default reader for `db_storage.json` `values` across logged-in uid folders.
- * Pure local JSON read — only invoked once per newly created warm ACP session.
+ * Retry on later warm turns if the CLI has not finished persisting the row.
  */
-function defaultReadDbValues(): Record<string, unknown> | undefined {
+function defaultReadDbValues(acpSessionId: string): Record<string, unknown> | undefined {
   const localAppData = process.env.LOCALAPPDATA
   if (!localAppData) return undefined
   const root = join(localAppData, 'doubao_cli', 'doubao-cli-pc-login')
   if (!existsSync(root)) return undefined
+  let match: Record<string, unknown> | undefined
   try {
     for (const ent of readdirSync(root, { withFileTypes: true })) {
       if (!ent.isDirectory()) continue
@@ -191,15 +211,20 @@ function defaultReadDbValues(): Record<string, unknown> | undefined {
       if (!existsSync(file)) continue
       try {
         const parsed: unknown = JSON.parse(readFileSync(file, 'utf8'))
-        if (isRecord(parsed) && isRecord(parsed['values'])) return parsed['values']
+        // The first directory can belong to a different, previously logged-in user.
+        if (isRecord(parsed) && isRecord(parsed['values']) && Object.hasOwn(parsed['values'], `acp:session:${acpSessionId}`)) {
+          // Never choose a deletion target by account directory iteration order.
+          if (match) return undefined
+          match = parsed['values']
+        }
       } catch {
         // Partial write while CLI persists — try other uid folders or return undefined.
       }
     }
   } catch {
-    // Best effort.
+    return undefined
   }
-  return undefined
+  return match
 }
 
 function extractConversationIdFromValues(values: Record<string, unknown> | undefined, acpSessionId: string): string | undefined {
@@ -208,7 +233,8 @@ function extractConversationIdFromValues(values: Record<string, unknown> | undef
   if (!isRecord(row)) return undefined
   const cid = row['conversationId']
   if (typeof cid === 'string' && /^\d{6,}$/.test(cid)) return cid
-  if (typeof cid === 'number' && Number.isInteger(cid) && cid > 0) return String(cid)
+  // Never target a different cloud conversation due to JSON number rounding.
+  if (typeof cid === 'number' && Number.isSafeInteger(cid) && cid > 0) return String(cid)
   return undefined
 }
 
@@ -217,9 +243,9 @@ export class DoubaoAcpPool {
   private readonly maxSessions: number
   private readonly idleTtlMs: number
   private readonly spawnImpl: SpawnFn
-  private readonly readDbValues: () => Record<string, unknown> | undefined
+  private readonly readDbValues: (acpSessionId: string) => Record<string, unknown> | undefined
   private availableCommands: AcpAvailableCommandView[] = []
-  private disposed = false
+  private readonly shutdown = new AbortController()
   private readonly onProcessExit = (): void => {
     for (const s of this.sessions.values()) {
       try { s.child.kill('SIGKILL') } catch { /* already gone */ }
@@ -286,7 +312,7 @@ export class DoubaoAcpPool {
   }
 
   private writeLine(session: PoolSession, payload: Record<string, unknown>): boolean {
-    if (session.closed || session.child.stdin === null || session.child.stdin.writableEnded) return false
+    if (session.closed || session.exited || session.child.stdin === null || session.child.stdin.writableEnded) return false
     try {
       session.child.stdin.write(`${JSON.stringify(payload)}\n`, 'utf8')
       return true
@@ -339,15 +365,16 @@ export class DoubaoAcpPool {
     session.pending.clear()
   }
 
-  private retireSession(session: PoolSession, killChild = true): void {
-    if (!session.closed) {
-      session.closed = true
-      this.rejectAllPending(session, new DoubaoUpstreamError('ACP 会话已关闭', undefined, false, { kind: 'network', transport: true }))
-    }
+  private retireSession(session: PoolSession, killChild = true, error?: Error): void {
+    if (session.closed) return
+    session.closed = true
+    session.detachProcess?.()
+    this.rejectAllPending(session, error ?? new DoubaoUpstreamError('ACP 会话已关闭', undefined, false, { kind: 'network', transport: true }))
     if (this.sessions.get(session.key) === session) {
       this.sessions.delete(session.key)
     }
-    if (killChild) {
+    if (killChild && !session.exited) {
+      if (session.busy) session.exitWait = waitForCliExit(session.child)
       try { this.deps.killProcessTree(session.child) } catch {
         try { session.child.kill('SIGKILL') } catch { /* already gone */ }
       }
@@ -355,6 +382,7 @@ export class DoubaoAcpPool {
   }
 
   private handleLine(session: PoolSession, line: string): void {
+    if (session.closed) return
     const trimmed = line.trim()
     if (!trimmed) return
     let msg: Record<string, unknown>
@@ -373,6 +401,7 @@ export class DoubaoAcpPool {
     if (hasId && method !== '') {
       const id = msg['id']
       if (method === 'session/request_permission') {
+        session.activeTurn?.onNoReplay?.()
         // Keep declining local mutations / shell commands. Exception: allow
         // read-only `Read` calls inside this workspace so staged user images can
         // be loaded by Doubao CLI's multimodal Read pipeline.
@@ -409,6 +438,12 @@ export class DoubaoAcpPool {
       if (p.timer !== undefined) clearTimeout(p.timer)
       if (msg['error'] !== undefined && msg['error'] !== null) {
         const err = msg['error'] as AcpRpcErrorShape
+        // Some servers put the diagnostic in error.data, or past the display cap.
+        if (session.activeTurn?.ptc && isRunCodeNotFound(err)) {
+          session.activeTurn.onNoReplay?.()
+          p.reject(ptcUnavailableError())
+          return
+        }
         p.reject(new DoubaoUpstreamError(
           `ACP 请求失败：${err.message ?? JSON.stringify(msg['error'])}`.slice(0, 500),
           err.code,
@@ -445,29 +480,43 @@ export class DoubaoAcpPool {
       if (sid !== session.acpSessionId) return
       const turn = session.activeTurn
       if (!turn) return
+      if (kind === 'tool_call' || kind === 'tool_call_update') {
+        turn.onNoReplay?.()
+        const id = update['toolCallId']
+        const status = update['status']
+        // Only an actual failed notification is evidence. The input can contain
+        // arbitrary example code and this warm child can serve many later turns.
+        if (turn.ptc) {
+          const keyed = typeof id === 'string' && id !== ''
+          const missing = isRunCodeNotFound(update) || isRunCodeNotFound(update['title'])
+          if (keyed && missing) turn.ptc.diagnostics.add(id)
+          if (status === 'failed' && (missing || (keyed && turn.ptc.diagnostics.has(id)))) {
+            turn.ptc.failedTools.add(keyed ? id : undefined)
+          } else if (status === 'completed' && keyed) {
+            turn.ptc.failedTools.delete(id)
+          }
+        }
+        if (status === 'completed' || status === 'failed' || status === 'cancelled' || status === 'canceled') {
+          if (typeof id === 'string') turn.ptc?.diagnostics.delete(id)
+          turn.pendingTools.complete(id)
+        } else if (kind === 'tool_call' || status === 'pending' || status === 'in_progress') {
+          // An unkeyed progress update is not another invocation.
+          if (kind === 'tool_call' || (typeof id === 'string' && id) || !turn.pendingTools.size) {
+            turn.pendingTools.start(id)
+          }
+        }
+      }
+      // Re-arm once, against the new state (including the last tool finishing).
       turn.onActivity?.()
       turn.onExternalActivity?.()
-      if (kind === 'tool_call' && typeof update['toolCallId'] === 'string') {
-        const status = update['status']
-        if (status !== 'completed' && status !== 'failed') {
-          turn.pendingTools.add(update['toolCallId'])
-          turn.onActivity?.()
-        }
-        return
-      }
-      if (kind === 'tool_call_update' && typeof update['toolCallId'] === 'string') {
-        const status = update['status']
-        if (status === 'completed' || status === 'failed') {
-          turn.pendingTools.delete(update['toolCallId'])
-          turn.onActivity?.()
-        }
-        return
-      }
       const content = update['content']
       if (!isRecord(content) || content['type'] !== 'text' || typeof content['text'] !== 'string') return
       const piece = content['text']
       if (piece === '') return
       if (kind === 'agent_message_chunk') {
+        // A later answer can recover from the native attempt. Explicit errors
+        // in the answer itself are checked on the assembled text, not per token.
+        if (turn.ptc?.failedTools.size && piece.trim()) turn.ptc.failedTools.clear()
         turn.textParts.push(piece)
         turn.onText?.(piece)
       } else if (kind === 'agent_thought_chunk') {
@@ -516,41 +565,51 @@ export class DoubaoAcpPool {
   }
 
   private attachProcessHandlers(session: PoolSession): void {
-    session.child.stdout?.on('data', (chunk: Buffer | string) => {
-      session.buf += typeof chunk === 'string' ? chunk : chunk.toString('utf8')
-      let nl = session.buf.indexOf('\n')
-      while (nl !== -1) {
-        const line = session.buf.slice(0, nl)
-        session.buf = session.buf.slice(nl + 1)
-        this.handleLine(session, line)
-        nl = session.buf.indexOf('\n')
+    const onLine = (line: string) => this.handleLine(session, line)
+    session.child.stdout?.on('data', (chunk: Buffer) => {
+      if (session.closed) return
+      session.frames.push(chunk, onLine)
+      if (session.frames.error) this.retireSession(session, true, session.frames.error)
+      else if (session.frames.hasPartial) {
+        // A large update may span several idle windows before its newline.
+        // These heartbeats never extend an individual tool's deadline.
+        session.activeTurn?.onActivity?.()
+        session.activeTurn?.onExternalActivity?.()
       }
-      if (session.buf.length > 8 * 1024 * 1024) session.buf = session.buf.slice(-1_048_576)
     })
-    session.child.stderr?.on('data', (chunk: Buffer | string) => {
-      session.stderr += typeof chunk === 'string' ? chunk : chunk.toString('utf8')
+    session.child.stderr?.setEncoding('utf8').on('data', (chunk: string) => {
+      // Only this prompt's stderr may explain a failed RPC or an abrupt exit.
+      session.activeTurn?.ptc?.stderr.push(chunk)
+      session.stderr += chunk
       if (session.stderr.length > 100_000) session.stderr = session.stderr.slice(-50_000)
     })
-    const onDead = (reason: string): void => {
-      const wasReplace = session.closingForReplace
-      if (!session.closed) {
-        session.closed = true
-        const err = new DoubaoUpstreamError(
-          reason === 'error' && session.stderr.trim() !== ''
-            ? `ACP 子进程异常：${session.stderr.trim().slice(-300)}`
-            : `ACP 子进程已退出（exit=${String(session.child.exitCode)}）`,
-          undefined,
-          false,
-          { kind: 'network', transport: true },
-        )
-        this.rejectAllPending(session, err)
-      }
-      if (!wasReplace && this.sessions.get(session.key) === session) {
-        this.sessions.delete(session.key)
-      }
+    const onDead = (reason: 'error' | 'close', code = session.child.exitCode): void => {
+      if (session.closed) return
+      const err = new DoubaoUpstreamError(
+        reason === 'error' && session.stderr.trim() !== ''
+          ? `ACP 子进程异常：${session.stderr.trim().slice(-300)}`
+          : `ACP 子进程已退出（exit=${String(code)}）`,
+        undefined,
+        false,
+        { kind: 'network', transport: true },
+      )
+      // An error (including EPIPE) need not mean the child actually exited.
+      this.retireSession(session, reason === 'error', err)
     }
+    session.child.stdin?.on('error', () => { if (!session.exited) onDead('error') })
     session.child.on('error', () => onDead('error'))
-    session.child.on('close', () => onDead('close'))
+    session.detachProcess = watchCliClose(session.child, () => {
+      session.exited = true
+      // Keep parsing this turn's buffered reply, but never reuse the dead child.
+      if (this.sessions.get(session.key) === session) this.sessions.delete(session.key)
+      session.activeTurn?.pendingTools.disarm()
+      session.activeTurn?.onActivity?.()
+    }, (code, drainExpired) => {
+      onLine(session.frames.takeTail())
+      // A stuck pipe leaves the prompt's outcome uncertain even with no visible text.
+      if (drainExpired) session.activeTurn?.onNoReplay?.()
+      onDead('close', code)
+    })
   }
 
   private sweepIdle(): void {
@@ -582,15 +641,11 @@ export class DoubaoAcpPool {
     return !s.closed && s.child.exitCode === null && s.child.signalCode === null
   }
 
-  private async createWarmSession(key: string): Promise<PoolSession> {
+  private spawnSession(key: string, skillArgs: string[]): PoolSession {
     this.evictLruIfFull()
     const workdir = this.deps.cwd
     const env = this.deps.env()
-    const spawnArgs = ['acp', 'serve', '-C', workdir]
-    for (const dir of this.deps.extraSkillDirs?.() ?? []) {
-      const trimmed = dir.trim()
-      if (trimmed !== '' && existsSync(trimmed)) spawnArgs.push('--skill-dir', resolve(trimmed))
-    }
+    const spawnArgs = ['acp', 'serve', '-C', workdir, ...skillArgs]
     const child = this.spawnImpl(this.deps.bin, spawnArgs, {
       cwd: workdir,
       env,
@@ -599,7 +654,7 @@ export class DoubaoAcpPool {
     })
 
     const placeholder: PoolSession = {
-      key,
+      key, skillArgs,
       child,
       acpSessionId: '',
       conversationId: undefined,
@@ -609,45 +664,44 @@ export class DoubaoAcpPool {
       lastUsedAt: Date.now(),
       busy: false,
       closed: false,
+      exited: false,
       closingForReplace: false,
       nextRpcId: 1,
-      buf: '',
+      frames: new CliFrameReader('ACP'),
       stderr: '',
       pending: new Map(),
       activeTurn: undefined,
     }
     this.attachProcessHandlers(placeholder)
-    try {
-      await this.sendRequest(placeholder, 'initialize', {
-        protocolVersion: 1,
-        clientInfo: { name: 'dsh-connect-doubao', version: '0.9.0' },
-        clientCapabilities: { fs: { readTextFile: false, writeTextFile: false }, terminal: false },
-      }, ACP_HANDSHAKE_TIMEOUT_MS)
+    // Own the child before the first RPC so dispose/exit also cover a stuck handshake.
+    this.sessions.set(key, placeholder)
+    return placeholder
+  }
 
-      const sn = await this.sendRequest<SessionNewResult>(placeholder, 'session/new', {
-        cwd: workdir,
-        mcpServers: [],
-      }, ACP_HANDSHAKE_TIMEOUT_MS)
-      if (typeof sn?.sessionId !== 'string' || sn.sessionId === '') {
-        throw new DoubaoUpstreamError('ACP session/new 未返回 sessionId', undefined, false, { kind: 'upstream' })
-      }
-      placeholder.acpSessionId = sn.sessionId
+  private async initializeSession(session: PoolSession): Promise<void> {
+    await this.sendRequest(session, 'initialize', {
+      protocolVersion: 1,
+      clientInfo: { name: 'dsh-connect-doubao', version: '0.9.0' },
+      clientCapabilities: { fs: { readTextFile: false, writeTextFile: false }, terminal: false },
+    }, ACP_HANDSHAKE_TIMEOUT_MS)
 
-      // Track server-reported initial model & effort so we only call set_config_option on change.
-      const modelOpt = Array.isArray(sn.configOptions) ? sn.configOptions.find((c) => c?.id === 'model') : undefined
-      const effortOpt = Array.isArray(sn.configOptions) ? sn.configOptions.find((c) => c?.id === 'effort') : undefined
-      placeholder.modelId = typeof modelOpt?.currentValue === 'string'
-        ? modelOpt.currentValue
-        : (typeof sn.models?.currentModelId === 'string' ? sn.models.currentModelId : undefined)
-      placeholder.effort = typeof effortOpt?.currentValue === 'string' ? effortOpt.currentValue : undefined
-      placeholder.mode = typeof sn.modes?.currentModeId === 'string' ? sn.modes.currentModeId : 'default'
-
-      this.sessions.set(key, placeholder)
-      return placeholder
-    } catch (error) {
-      this.retireSession(placeholder)
-      throw error
+    const sn = await this.sendRequest<SessionNewResult>(session, 'session/new', {
+      cwd: this.deps.cwd,
+      mcpServers: [],
+    }, ACP_HANDSHAKE_TIMEOUT_MS)
+    if (typeof sn?.sessionId !== 'string' || sn.sessionId === '') {
+      throw new DoubaoUpstreamError('ACP session/new 未返回 sessionId', undefined, false, { kind: 'upstream' })
     }
+    session.acpSessionId = sn.sessionId
+
+    // Track server-reported initial model & effort so we only call set_config_option on change.
+    const modelOpt = Array.isArray(sn.configOptions) ? sn.configOptions.find((c) => c?.id === 'model') : undefined
+    const effortOpt = Array.isArray(sn.configOptions) ? sn.configOptions.find((c) => c?.id === 'effort') : undefined
+    session.modelId = typeof modelOpt?.currentValue === 'string'
+      ? modelOpt.currentValue
+      : (typeof sn.models?.currentModelId === 'string' ? sn.models.currentModelId : undefined)
+    session.effort = typeof effortOpt?.currentValue === 'string' ? effortOpt.currentValue : undefined
+    session.mode = typeof sn.modes?.currentModeId === 'string' ? sn.modes.currentModeId : 'default'
   }
 
   private async applySessionOptions(
@@ -657,15 +711,14 @@ export class DoubaoAcpPool {
     mode: 'default' | 'plan' | undefined,
   ): Promise<void> {
     if (mode !== undefined && session.mode !== mode) {
-      try {
-        await this.sendRequest(session, 'session/set_mode', {
-          sessionId: session.acpSessionId,
-          modeId: mode,
-        }, 20_000)
-        session.mode = mode
-      } catch {
-        // Older CLI builds without session/set_mode still work cleanly in default mode.
-      }
+      // Older servers start in default mode and need no RPC. If an actual
+      // switch fails, retire this child before sending the prompt: cliChat can
+      // still use the corresponding non-interactive CLI mode.
+      await this.sendRequest(session, 'session/set_mode', {
+        sessionId: session.acpSessionId,
+        modeId: mode,
+      }, 20_000)
+      session.mode = mode
     }
     if (modelId !== undefined && modelId !== '' && session.modelId !== modelId) {
       const res = await this.sendRequest<{ configOptions?: SessionConfigOption[] }>(session, 'session/set_config_option', {
@@ -675,6 +728,9 @@ export class DoubaoAcpPool {
       }, 30_000)
       const opt = Array.isArray(res?.configOptions) ? res.configOptions.find((c) => c?.id === 'model') : undefined
       session.modelId = typeof opt?.currentValue === 'string' ? opt.currentValue : modelId
+      // A model change can reset effort. Never reuse the previous model's cached value.
+      const nextEffort = Array.isArray(res?.configOptions) ? res.configOptions.find(c => c?.id === 'effort') : undefined
+      session.effort = typeof nextEffort?.currentValue === 'string' ? nextEffort.currentValue : undefined
     }
     if (effort !== undefined && effort !== '' && session.effort !== effort) {
       try {
@@ -685,22 +741,16 @@ export class DoubaoAcpPool {
         }, 30_000)
         const opt = Array.isArray(res?.configOptions) ? res.configOptions.find((c) => c?.id === 'effort') : undefined
         session.effort = typeof opt?.currentValue === 'string' ? opt.currentValue : effort
-      } catch {
-        // Effort availability varies by model (`Unknown configuration` on a rung a model lacks).
-        // Never fail a whole turn for effort — keep session's current effort and move on.
-        session.effort = effort
+      } catch (error) {
+        if (session.closed) throw error
+        // An unsupported rung is non-fatal. Keep the last confirmed value so a
+        // later turn can retry the setting rather than silently skipping it.
       }
     }
   }
 
-  /**
-   * Run one chat turn on a warm ACP session. Caller (`cliChat`) handles fallback
-   * to `-p` if this rejects before any text was emitted to the caller.
-   */
-  async chat(prompt: string, options: AcpChatCallOptions): Promise<DoubaoChatResult> {
-    if (this.disposed) throw new DoubaoUpstreamError('ACP 会话池已销毁', undefined, false, { kind: 'upstream', local: true })
-    if (options.signal?.aborted) throw abortError()
-
+  /** Select the process inside the queue: a queued turn must never replace a busy child. */
+  private acquire(options: AcpChatCallOptions): { session: PoolSession; warm: boolean } {
     this.sweepIdle()
     const key = options.sessionKey && options.sessionKey !== ''
       ? `sk:${options.sessionKey}`
@@ -708,50 +758,60 @@ export class DoubaoAcpPool {
         ? `conv:${options.conversationId}`
         : `turn:${Date.now()}:${Math.random().toString(36).slice(2)}`
 
-    let session: PoolSession | undefined
+    // --skill-dir is a process option, not a per-session RPC. Only the next
+    // turn with changed directories has to rebuild its full context.
+    const skillArgs = buildSkillDirArgs(this.deps.extraSkillDirs?.())
     const existing = this.sessions.get(key)
-    if (existing !== undefined && this.isReusable(existing) && options.continueConversation === true) {
-      session = existing
+    if (existing !== undefined && existing.skillArgs.length === skillArgs.length
+      && existing.skillArgs.every((arg, i) => arg === skillArgs[i]) && !existing.busy && this.isReusable(existing) && options.continueConversation === true
+      && (options.conversationId === undefined || options.conversationId === (existing.conversationId ?? existing.acpSessionId))) {
       // Keep LRU ordering fresh: re-insert.
       this.sessions.delete(key)
       this.sessions.set(key, existing)
-    } else if (existing !== undefined) {
+      return { session: existing, warm: true }
+    }
+    if (existing !== undefined) {
       // Either dead, busy on another turn, or caller says this is a NEW conversation
       // (e.g. after DSH compaction): retire old warm session so we never mix histories.
       existing.closingForReplace = true
       this.retireSession(existing)
     }
 
-    const isWarmContinuation = session !== undefined
-    // Warm continuation sends only the delta; a cold session (even on a continuation
-    // turn where pool lost the warm process after restart/eviction) gets full history.
-    const promptToSend = isWarmContinuation
-      ? prompt
-      : (options.fallbackPrompt !== undefined && options.fallbackPrompt.trim() !== '' ? options.fallbackPrompt : prompt)
+    return { session: this.spawnSession(key, skillArgs), warm: false }
+  }
 
-    if (session === undefined) {
-      session = await this.createWarmSession(key)
-    }
-    const s: PoolSession = session
-
+  async chat(prompt: string, options: AcpChatCallOptions): Promise<DoubaoChatResult> {
+    const signal = options.signal ? AbortSignal.any([options.signal, this.shutdown.signal]) : this.shutdown.signal
     return this.deps.enqueue(async () => {
-      if (options.signal?.aborted) throw abortError()
-      if (!this.isReusable(s)) {
-        throw new DoubaoUpstreamError('ACP 热会话子进程已退出', undefined, false, { kind: 'network', transport: true })
-      }
-
+      if (signal.aborted) throw abortError()
+      const { session: s, warm } = this.acquire(options)
+      const replayedHistory = !warm && !!options.fallbackPrompt?.trim()
+      const promptToSend = replayedHistory ? options.fallbackPrompt : prompt
       s.busy = true
+      // Process errors include this buffer, so reset it before even the warm config RPCs.
+      s.stderr = ''
       const textParts: string[] = []
       const thoughtParts: string[] = []
+      const timeout = Promise.withResolvers<never>()
+      const expire = (error: DoubaoUpstreamError): void => {
+        // Settle FIRST: the CLI may synchronously reply 'cancelled' on notification.
+        timeout.reject(error)
+        s.activeTurn = undefined
+        this.sendNotification(s, 'session/cancel', { sessionId: s.acpSessionId })
+        this.retireSession(s)
+      }
       const turn: ActiveTurnState = {
+        ptc: isPtcToolSet(options.declaredTools)
+          ? { diagnostics: new Set(), failedTools: new Set(), stderr: new PtcStderr() }
+          : undefined,
         textParts,
         thoughtParts,
         onText: options.callbacks?.onText,
         onThinking: options.callbacks?.onThinking,
         onExternalActivity: options.callbacks?.onActivity,
-        pendingTools: new Set<string>(),
+        onNoReplay: options.onNoReplay,
+        pendingTools: new PendingCliTools(expire),
       }
-      s.activeTurn = turn
 
       const idleTimeoutMs = this.deps.timeoutMs
       const maxTurnMs = this.deps.maxTurnMs ?? ACP_TURN_MAX_MS
@@ -760,18 +820,50 @@ export class DoubaoAcpPool {
       let maxTimer: ReturnType<typeof setTimeout> | undefined
       let abortGraceTimer: ReturnType<typeof setTimeout> | undefined
 
-      try {
-        if (options.signal?.aborted) throw abortError()
-        await this.applySessionOptions(s, options.modelId, options.effort, options.mode)
+      const onAbort = (): void => {
+        // No prompt exists to cancel during initialize/new/configuration.
+        if (!s.activeTurn || s.exited) {
+          this.retireSession(s)
+          return
+        }
+        s.activeTurn = undefined
+        turn.pendingTools.clear()
+        if (idleTimer !== undefined) clearTimeout(idleTimer)
+        if (maxTimer !== undefined) clearTimeout(maxTimer)
+        this.sendNotification(s, 'session/cancel', { sessionId: s.acpSessionId })
+        abortGraceTimer = setTimeout(() => {
+          if (!s.closed) this.retireSession(s)
+        }, ACP_ABORT_GRACE_MS)
+        abortGraceTimer.unref?.()
+      }
 
-        const onAbort = (): void => {
-          // Best-effort graceful cancel; if CLI ignores it, force-kill after grace period
-          // so the HTTP caller is never held hostage by a stuck session.
-          this.sendNotification(s, 'session/cancel', { sessionId: s.acpSessionId })
-          abortGraceTimer = setTimeout(() => {
-            if (!s.closed) this.retireSession(s)
-          }, ACP_ABORT_GRACE_MS)
-          abortGraceTimer.unref?.()
+      signal.addEventListener('abort', onAbort, { once: true })
+      try {
+        if (signal.aborted) throw abortError()
+        if (!warm) await this.initializeSession(s)
+        if (signal.aborted) throw abortError()
+        await this.applySessionOptions(s, options.modelId, options.effort, options.mode)
+        if (signal.aborted) throw abortError()
+
+        // stdin.write can synchronously deliver the first tool call.
+        s.activeTurn = turn
+        const timedOut = (label: string, ms: number): void => {
+          expire(new DoubaoUpstreamError(`timeout: 豆包 ACP ${label}（${Math.round(ms / 1000)} 秒）`, undefined, false, {
+            kind: 'upstream',
+          }))
+        }
+        turn.onActivity = () => {
+          if (idleTimer !== undefined) clearTimeout(idleTimer)
+          // Tools own independent deadlines. Normal idle time resumes only
+          // after the last one finishes; a long series has no shared cap.
+          if (s.exited || idleTimeoutMs <= 0 || turn.pendingTools.size > 0) return
+          idleTimer = setTimeout(() => timedOut('长时间无新输出', idleTimeoutMs), idleTimeoutMs)
+          idleTimer.unref?.()
+        }
+        turn.onActivity()
+        if (hasMaxTurnCap) {
+          maxTimer = setTimeout(() => timedOut('单轮总时长超出上限', maxTurnMs), maxTurnMs)
+          maxTimer.unref?.()
         }
 
         const promptPromise = this.sendRequest<PromptResult>(
@@ -784,83 +876,72 @@ export class DoubaoAcpPool {
           hasMaxTurnCap ? maxTurnMs + ACP_ABORT_GRACE_MS : undefined,
         )
 
-        const timeoutPromise = new Promise<never>((_resolve, reject) => {
-          const expire = (label: string, ms: number): void => {
-            // Settle the race FIRST so a fast `cancelled` reply from the CLI
-            // cannot overwrite the timeout diagnostic in Promise.race.
-            reject(new DoubaoUpstreamError(`timeout: 豆包 ACP ${label}（${Math.round(ms / 1000)} 秒）`, undefined, false, {
-              kind: 'upstream',
-            }))
-            this.sendNotification(s, 'session/cancel', { sessionId: s.acpSessionId })
-            // Retire the child so its desynchronized state can never poison the next turn.
-            this.retireSession(s)
-          }
-          const armIdle = (): void => {
-            if (idleTimer !== undefined) clearTimeout(idleTimer)
-            // Never kill a turn while CLI is executing a long tool (test/build suite)
-            // or when idle timeout is configured as 0 (unlimited).
-            if (idleTimeoutMs <= 0 || turn.pendingTools.size > 0) return
-            idleTimer = setTimeout(() => expire('长时间无新输出', idleTimeoutMs), idleTimeoutMs)
-            idleTimer.unref?.()
-          }
-          turn.onActivity = armIdle
-          armIdle()
-          if (hasMaxTurnCap) {
-            maxTimer = setTimeout(() => expire('单轮总时长超出上限', maxTurnMs), maxTurnMs)
-            maxTimer.unref?.()
-          }
-        })
-
-        if (options.signal !== undefined) {
-          if (options.signal.aborted) onAbort()
-          else options.signal.addEventListener('abort', onAbort, { once: true })
+        const res = await Promise.race([promptPromise, timeout.promise])
+        if (signal.aborted) throw abortError()
+        if (s.frames.error) throw s.frames.error
+        // A terminal result is not a transport failure, even if no text arrived.
+        turn.onNoReplay?.()
+        const stopReason = res?.stopReason ?? 'end_turn'
+        if (stopReason !== 'end_turn' && stopReason !== 'max_tokens') {
+          throw new DoubaoUpstreamError(`ACP 回合异常结束（stopReason=${stopReason}）`, undefined, false, {
+            kind: 'upstream',
+          })
         }
 
-        try {
-          const res = await Promise.race([promptPromise, timeoutPromise])
-          if (options.signal?.aborted) throw abortError()
-
-          const text = textParts.join('')
-          const reasoningText = thoughtParts.join('')
-          if (s.conversationId === undefined) {
-            s.conversationId = this.deps.resolveConversationId !== undefined
-              ? this.deps.resolveConversationId(s.acpSessionId)
-              : extractConversationIdFromValues(this.readDbValues(), s.acpSessionId)
-          }
-          const conversationId = s.conversationId ?? s.acpSessionId
-          const stopReason = res?.stopReason ?? 'end_turn'
-
-          if (stopReason !== 'end_turn' && stopReason !== 'max_tokens' && text === '') {
-            throw new DoubaoUpstreamError(`ACP 回合异常结束（stopReason=${stopReason}）`, undefined, false, {
-              kind: stopReason === 'cancelled' ? 'upstream' : 'upstream',
-            })
-          }
-
-          return {
-            text: text !== '' ? text : '（豆包 CLI 返回了空回复）',
-            conversationId,
-            thinking: reasoningText.length > 0,
-            ...(reasoningText !== '' ? { reasoningText } : {}),
-            images: [],
-          }
-        } finally {
-          turn.onActivity = undefined
-          if (idleTimer !== undefined) clearTimeout(idleTimer)
-          if (maxTimer !== undefined) clearTimeout(maxTimer)
-          if (abortGraceTimer !== undefined) clearTimeout(abortGraceTimer)
-          options.signal?.removeEventListener('abort', onAbort)
+        // Stderr can describe an earlier attempt; only use it for unanswered turns.
+        const answer = textParts.join('')
+        const ptcFailure = turn.ptc && (turn.ptc.failedTools.size > 0 || (!answer.trim() && turn.ptc.stderr.hasFailure()))
+        const text = ptcReplyText(answer, options.declaredTools, ptcFailure)
+        const reasoningText = thoughtParts.join('')
+        if (s.conversationId === undefined) {
+          s.conversationId = this.deps.resolveConversationId !== undefined
+            ? this.deps.resolveConversationId(s.acpSessionId)
+            : extractConversationIdFromValues(this.readDbValues(s.acpSessionId), s.acpSessionId)
         }
+        const conversationId = s.conversationId ?? s.acpSessionId
+
+        return {
+          text: text !== '' ? text : '（豆包 CLI 返回了空回复）',
+          conversationId,
+          ...(s.conversationId === undefined ? { localConversationId: true as const } : {}),
+          ...(replayedHistory ? { replayedHistory: true } : {}),
+          thinking: reasoningText.length > 0,
+          ...(reasoningText !== '' ? { reasoningText } : {}),
+          images: [],
+        }
+      } catch (error) {
+        // A failed prompt may already have mutated the child, even if no text
+        // arrived. Never resume it after cancellation or a successful -p replay.
+        this.retireSession(s)
+        if (signal.aborted || s.closingForReplace) throw abortError()
+        // This also covers oversized handshake/config replies before activeTurn exists.
+        if (s.frames.error) {
+          turn.onNoReplay?.()
+          throw s.frames.error
+        }
+        if (turn.ptc && (turn.ptc.failedTools.size || turn.ptc.stderr.hasFailure() || isRunCodeNotFound(textParts.join('')))) {
+          turn.onNoReplay?.()
+          throw ptcUnavailableError()
+        }
+        throw error
       } finally {
+        signal.removeEventListener('abort', onAbort)
+        turn.pendingTools.clear()
+        if (idleTimer !== undefined) clearTimeout(idleTimer)
+        if (maxTimer !== undefined) clearTimeout(maxTimer)
+        if (abortGraceTimer !== undefined) clearTimeout(abortGraceTimer)
         s.activeTurn = undefined
         s.busy = false
         s.lastUsedAt = Date.now()
+        // Keep the FIFO slot through termination, not through pipe closure.
+        if (s.exitWait) await s.exitWait
       }
-    }, options.signal)
+    }, signal, options.callbacks?.onQueueWait)
   }
 
   dispose(): void {
-    if (this.disposed) return
-    this.disposed = true
+    if (this.shutdown.signal.aborted) return
+    this.shutdown.abort()
     for (const s of [...this.sessions.values()]) {
       s.closingForReplace = true
       this.retireSession(s)

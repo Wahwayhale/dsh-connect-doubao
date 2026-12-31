@@ -7,6 +7,6 @@
     "moduleResolution": "bundler",
     "noEmit": true
   },
-  "include": ["src/client"],
+  "include": ["src/client", "tests/shared-*.test.ts"],
   "exclude": ["node_modules", "lib", "dist"]
 }

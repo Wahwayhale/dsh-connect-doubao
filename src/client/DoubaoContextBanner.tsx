@@ -1,112 +1,12 @@
-/**
- * L3 Conditional Context Banner (`conversation.input.above`).
- *
- * Renders ZERO DOM (`null`) when idle so it adds zero height or visual clutter
- * to the DSH composer. Appears as a slim 32px rounded strip ONLY when:
- *   1. An upstream long-running skill task (Seedance 2.5 / SeedMusic / Seedream / Office) is running
- *   2. A Doubao Plan is waiting for approval or revision
- *   3. A Doubao Goal session is active
- *   4. Doubao points balance drops into the critical danger zone (<= 5%)
- *
- * @module dsh-connect-doubao/client-context-banner
- */
-import { useEffect, useState, useSyncExternalStore } from 'react'
-import {
-  DOUBAO_TASKS_PATH,
-  type DoubaoTasksSnapshotView,
-} from './contract.ts'
-import {
-  isDoubaoProviderId,
-  useObservedTriggerModel,
-} from './DoubaoCatalogStore.ts'
-import {
-  computePointsBalance,
-  useDoubaoPoints,
-} from './DoubaoPointsControl.tsx'
-import {
-  ensureDoubaoStyles,
-  type ComposerRightSlotProps,
-} from './DoubaoRateControls.tsx'
+/** L3 composer slot: discover native tasks on every provider; render nothing when idle. */
+import { useEffect, useState } from 'react'
+import { isDoubaoProviderId, useObservedTriggerModel } from './DoubaoCatalogStore.ts'
+import { computePointsBalance, useDoubaoPoints } from './DoubaoPointsControl.tsx'
+import { ensureDoubaoStyles, type ComposerRightSlotProps } from './DoubaoRateControls.tsx'
+import { TASK_INPUT_LIMIT, useDoubaoTasks, validTaskInput } from './DoubaoTaskStore.ts'
 import { SparkPointsIcon } from './icons.tsx'
 
-const WRITE_HEADERS = { 'x-dsh-doubao-write': '1' } as const
-const ACTIVE_POLL_MS = 4_000
-const IDLE_POLL_MS = 15_000
-
-const tasksListeners = new Set<() => void>()
-let tasksSnapshot: DoubaoTasksSnapshotView | undefined
-let tasksInflight: Promise<void> | undefined
-
-function emitTasks(): void {
-  for (const l of tasksListeners) l()
-}
-
-function subscribeTasks(listener: () => void): () => void {
-  tasksListeners.add(listener)
-  return () => { tasksListeners.delete(listener) }
-}
-
-function getTasksSnapshot(): DoubaoTasksSnapshotView | undefined {
-  return tasksSnapshot
-}
-
-export function refreshDoubaoTasks(): Promise<void> {
-  if (typeof fetch !== 'function') return Promise.resolve()
-  if (tasksInflight !== undefined) return tasksInflight
-  tasksInflight = (async () => {
-    try {
-      const response = await fetch(DOUBAO_TASKS_PATH, {
-        method: 'GET',
-        credentials: 'same-origin',
-        headers: { accept: 'application/json' },
-      })
-      if (!response.ok) return
-      const data = (await response.json()) as DoubaoTasksSnapshotView
-      if (data.ok === true && Array.isArray(data.activeTasks)) {
-        tasksSnapshot = data
-        emitTasks()
-      }
-    } catch {
-      /* Host without /tasks route — remain silent. */
-    } finally {
-      tasksInflight = undefined
-    }
-  })()
-  return tasksInflight
-}
-
-async function postTaskAction(body: Record<string, unknown>): Promise<boolean> {
-  if (typeof fetch !== 'function') return false
-  try {
-    const response = await fetch(DOUBAO_TASKS_PATH, {
-      method: 'POST',
-      credentials: 'same-origin',
-      headers: {
-        'content-type': 'application/json',
-        accept: 'application/json',
-        ...WRITE_HEADERS,
-      },
-      body: JSON.stringify(body),
-    })
-    if (!response.ok) return false
-    const data = (await response.json()) as { ok?: boolean; snapshot?: DoubaoTasksSnapshotView }
-    if (data.snapshot !== undefined) {
-      tasksSnapshot = data.snapshot
-      emitTasks()
-    } else {
-      void refreshDoubaoTasks()
-    }
-    return data.ok !== false
-  } catch {
-    return false
-  }
-}
-
-export function setDoubaoTasksSnapshotForTests(view: DoubaoTasksSnapshotView | undefined): void {
-  tasksSnapshot = view
-  tasksInflight = undefined
-  emitTasks()
-}
+export { refreshDoubaoTasks, setDoubaoTasksSnapshotForTests } from './DoubaoTaskStore.ts'
 
 function formatElapsedShort(ms: number): string {
   const sec = Math.max(1, Math.round(ms / 1000))
@@ -114,233 +14,185 @@ function formatElapsedShort(ms: number): string {
   return `${Math.floor(sec / 60)}m ${sec % 60}s`
 }
 
-export function DoubaoContextBanner({
-  sessionId,
-  useProjection,
-  t,
-}: ComposerRightSlotProps) {
+export function DoubaoContextBanner({ sessionId, useProjection, t }: ComposerRightSlotProps) {
   const projected = useProjection?.('modelSelection')
   const observed = useObservedTriggerModel(sessionId)
   const selection = projected?.next ?? projected?.lastUsed ?? observed
   const isDoubao = isDoubaoProviderId(selection?.provider)
-
-  const tasks = useSyncExternalStore(subscribeTasks, getTasksSnapshot, getTasksSnapshot)
   const quota = useDoubaoPoints()
+  const [dismissedLow, setDismissedLow] = useState<string | null>(null)
+  useEffect(ensureDoubaoStyles, [])
 
-  const [busy, setBusy] = useState(false)
-  const [revising, setRevising] = useState(false)
-  const [reviseInput, setReviseInput] = useState('')
-  const [dismissedLow, setDismissedLow] = useState(false)
+  // Native skills can be invoked by other models even with the L2 trigger hidden.
+  const { store, snapshot, busy, cancelling, result, review, edit } = useDoubaoTasks(sessionId)
+  const active = snapshot?.activeTasks ?? []
+  const plan = snapshot?.pendingPlan
+  const goal = snapshot?.activeGoal
+  const locked = busy || cancelling
+  const editingPlan = edit?.kind === 'plan'
+  const stale = edit && (editingPlan
+    ? edit.sessionId !== plan?.sessionId || edit.version !== plan.updatedAt
+    : edit.sessionId !== goal?.sessionId || edit.version !== goal.startedAt)
 
-  const hasActive = (tasks?.activeTasks.length ?? 0) > 0
-  const hasAnyBannerState = hasActive || tasks?.pendingPlan !== null && tasks?.pendingPlan !== undefined || tasks?.activeGoal !== null && tasks?.activeGoal !== undefined
+  const submitEdit = () => {
+    if (!edit || stale || locked || !validTaskInput(edit.text)) return
+    const { sessionId, version, text } = edit
+    void store.post(edit.kind === 'plan'
+      ? { action: 'revise-plan', sessionId, updatedAt: version, feedback: text.trim() }
+      : { action: 'set-goal', sessionId, startedAt: version, objective: text.trim() })
+  }
 
-  useEffect(() => {
-    ensureDoubaoStyles()
-    if (!isDoubao && !hasAnyBannerState) return
-    void refreshDoubaoTasks()
-    const timer = setInterval(() => {
-      void refreshDoubaoTasks()
-    }, hasActive ? ACTIVE_POLL_MS : IDLE_POLL_MS)
-    return () => clearInterval(timer)
-  }, [isDoubao, hasActive, hasAnyBannerState])
-
-  // Priority 1: Active long-running upstream task
-  const activeTask = tasks?.activeTasks[0]
-  if (activeTask !== undefined) {
-    const onCancel = async (): Promise<void> => {
-      setBusy(true)
-      try {
-        await postTaskAction({ action: 'cancel', id: activeTask.id })
-      } finally {
-        setBusy(false)
-      }
-    }
+  if (active.length || plan || goal || edit || locked || result) {
+    const kind = active.length ? 'task' : plan ? 'plan' : goal ? 'goal' : 'result'
     return (
-      <div className="dbq-banner dbq-banner-info" role="status" data-banner-kind="task">
-        <div className="dbq-banner-row">
-          <span className="dbq-banner-main">
-            <span className="dbq-dot dbq-dot-pulse" aria-hidden="true" />
-            <span className="dbq-banner-text">
-              {t('banner.taskRunning', {
-                label: activeTask.label,
-                elapsed: formatElapsedShort(activeTask.elapsedMs),
-              })}
+      <div className="dbq-banner dbq-banner-info" role="region" data-banner-kind={kind}>
+        {active.map(task => (
+          <div className="dbq-banner-row" key={task.id}>
+            <span className="dbq-banner-main">
+              <span className="dbq-dot dbq-dot-pulse" aria-hidden="true" />
+              <span className="dbq-banner-text">
+                {t('banner.taskRunning', { label: task.label, elapsed: formatElapsedShort(task.elapsedMs) })}
+              </span>
             </span>
-          </span>
-          <span className="dbq-banner-actions">
             <button
-              type="button"
-              className="dbq-banner-btn dbq-banner-btn-danger"
-              disabled={busy}
-              onClick={() => void onCancel()}
+              type="button" className="dbq-banner-btn dbq-banner-btn-danger" disabled={cancelling}
+              onClick={() => void store.post({ action: 'cancel', id: task.id })}
             >
               {t('banner.cancelTask')}
             </button>
-          </span>
-        </div>
-      </div>
-    )
-  }
-
-  // Priority 2: Pending Plan waiting for user approval/revision
-  const plan = tasks?.pendingPlan ?? null
-  if (plan !== null) {
-    const onApprove = async (): Promise<void> => {
-      setBusy(true)
-      try {
-        await postTaskAction({ action: 'approve-plan', sessionId: plan.sessionId })
-        setRevising(false)
-      } finally {
-        setBusy(false)
-      }
-    }
-    const onDismiss = async (): Promise<void> => {
-      setBusy(true)
-      try {
-        await postTaskAction({ action: 'dismiss-plan' })
-        setRevising(false)
-      } finally {
-        setBusy(false)
-      }
-    }
-    const onSubmitRevise = async (): Promise<void> => {
-      const text = reviseInput.trim()
-      if (text === '') return
-      setBusy(true)
-      try {
-        await postTaskAction({ action: 'revise-plan', sessionId: plan.sessionId, feedback: text })
-        setReviseInput('')
-        setRevising(false)
-      } finally {
-        setBusy(false)
-      }
-    }
-    return (
-      <div className="dbq-banner dbq-banner-info" role="region" data-banner-kind="plan">
-        <div className="dbq-banner-row">
-          <span className="dbq-banner-main">
-            <span className="dbq-dot" aria-hidden="true" />
-            <span className="dbq-banner-text">
-              {t('banner.planReady', { summary: plan.summary })}
+          </div>
+        ))}
+        {busy && active.length === 0 && <div role="status">{t('banner.working')}</div>}
+        {result && (
+          <div className="dbq-banner-row">
+            <div className="dbq-workflow-output" role={result.ok ? 'status' : 'alert'}>
+              {result.text || t(result.ok ? 'banner.actionDone' : 'banner.actionFailed')}
+            </div>
+            <button type="button" className="dbq-banner-btn" onClick={() => store.closeResult()}>
+              {t('banner.closeResult')}
+            </button>
+          </div>
+        )}
+        {plan && (
+          <>
+            <div className="dbq-banner-row">
+              <span className="dbq-banner-main">
+                <span className="dbq-dot" aria-hidden="true" />
+                <span className="dbq-banner-text">
+                  {plan.summary.trim() === plan.text?.trim()
+                    ? t('banner.planTitle')
+                    : t('banner.planReady', { summary: plan.summary })}
+                </span>
+              </span>
+              <span className="dbq-banner-actions">
+                {review ? (
+                  <button type="button" className="dbq-banner-btn" onClick={() => store.closeReview()}>
+                    {t(result ? 'banner.hidePlan' : 'banner.closeResult')}
+                  </button>
+                ) : (
+                  <button
+                    type="button" className="dbq-banner-btn" disabled={!plan.text?.trim()}
+                    onClick={() => store.viewPlan(plan)}
+                  >
+                    {t('banner.viewPlan')}
+                  </button>
+                )}
+                <button
+                  type="button" className="dbq-banner-btn" disabled={locked || !!edit}
+                  onClick={() => store.draft({ edit: { kind: 'plan', sessionId: plan.sessionId, version: plan.updatedAt, text: '' } })}
+                >
+                  {t('banner.revisePlan')}
+                </button>
+                <button
+                  type="button" className="dbq-banner-btn" disabled={locked}
+                  onClick={() => void store.post({ action: 'dismiss-plan', sessionId: plan.sessionId, updatedAt: plan.updatedAt })}
+                >
+                  {t('banner.dismissPlan')}
+                </button>
+              </span>
+            </div>
+            {review && <div className="dbq-workflow-output" tabIndex={0}>{review.text}</div>}
+            <div className="dbq-banner-row">
+              <span className="dbq-workflow-note">{t(review || plan.text?.trim() ? 'banner.reviewNote' : 'banner.noPlanText')}</span>
+              <button
+                type="button" className="dbq-banner-btn dbq-banner-btn-primary"
+                disabled={locked || !review || editingPlan}
+                onClick={() => void store.post({ action: 'approve-plan', sessionId: plan.sessionId, updatedAt: plan.updatedAt })}
+              >
+                {t('banner.approvePlan')}
+              </button>
+            </div>
+          </>
+        )}
+        {goal && (
+          <div className="dbq-banner-row">
+            <span className="dbq-banner-main">
+              <span className="dbq-dot dbq-ok" aria-hidden="true" />
+              <span className="dbq-banner-text" title={goal.objective}>{t('banner.goalActive', { objective: goal.objective })}</span>
             </span>
-          </span>
-          <span className="dbq-banner-actions">
-            <button
-              type="button"
-              className="dbq-banner-btn dbq-banner-btn-primary"
-              disabled={busy}
-              onClick={() => void onApprove()}
-            >
-              {t('banner.approvePlan')}
-            </button>
-            <button
-              type="button"
-              className="dbq-banner-btn"
-              disabled={busy}
-              onClick={() => setRevising((v) => !v)}
-            >
-              {t('banner.revisePlan')}
-            </button>
-            <button
-              type="button"
-              className="dbq-banner-btn"
-              disabled={busy}
-              onClick={() => void onDismiss()}
-            >
-              {t('banner.dismiss')}
-            </button>
-          </span>
-        </div>
-        {revising && (
-          <div className="dbq-banner-revise">
-            <input
-              type="text"
-              className="dbq-banner-input"
-              value={reviseInput}
-              placeholder={t('banner.revisePlaceholder')}
-              onChange={(e) => setReviseInput(e.currentTarget.value)}
-              onKeyDown={(e) => {
-                if (e.key === 'Enter') void onSubmitRevise()
-              }}
+            <span className="dbq-banner-actions">
+              <button
+                type="button" className="dbq-banner-btn" disabled={locked || !!edit}
+                onClick={() => store.draft({ edit: { kind: 'goal', sessionId: goal.sessionId, version: goal.startedAt, text: goal.objective } })}
+              >
+                {t('banner.editGoal')}
+              </button>
+              <button
+                type="button" className="dbq-banner-btn dbq-banner-btn-danger" disabled={locked}
+                onClick={() => void store.post({ action: 'delete-goal', sessionId: goal.sessionId, startedAt: goal.startedAt })}
+              >
+                {t('banner.deleteGoal')}
+              </button>
+            </span>
+          </div>
+        )}
+        {/* The composer insertion helper excludes .dbq-card editors from template targets. */}
+        {edit && (
+          <div className="dbq-card dbq-banner-revise">
+            <textarea
+              className="dbq-banner-input" rows={2} maxLength={TASK_INPUT_LIMIT}
+              aria-label={t(editingPlan ? 'banner.revisePlan' : 'banner.editGoal')}
+              placeholder={t(editingPlan ? 'banner.revisePlaceholder' : 'banner.objective')}
+              value={edit.text} disabled={locked} readOnly={!!stale}
+              onChange={event => store.draft({ edit: { ...edit, text: event.currentTarget.value } })}
+              onKeyDown={event => event.stopPropagation()}
             />
-            <button
-              type="button"
-              className="dbq-banner-btn dbq-banner-btn-primary"
-              disabled={busy || reviseInput.trim() === ''}
-              onClick={() => void onSubmitRevise()}
-            >
-              {t('banner.submitRevise')}
-            </button>
+            {stale && <div role="alert">{t('banner.staleEdit')}</div>}
+            {!editingPlan && <span className="dbq-workflow-note">{t('banner.updateNote')}</span>}
+            <div className="dbq-banner-row">
+              <span className="dbq-workflow-note">{edit.text.length}/{TASK_INPUT_LIMIT}</span>
+              <span className="dbq-banner-actions">
+                <button type="button" className="dbq-banner-btn" disabled={locked} onClick={() => store.draft({ edit: null })}>
+                  {t('banner.cancelEdit')}
+                </button>
+                <button
+                  type="button" className="dbq-banner-btn dbq-banner-btn-primary"
+                  disabled={locked || !!stale || !validTaskInput(edit.text)} onClick={submitEdit}
+                >
+                  {t(editingPlan ? 'banner.submitRevise' : 'banner.updateGoal')}
+                </button>
+              </span>
+            </div>
           </div>
         )}
       </div>
     )
   }
 
-  // Priority 3: Active Goal session
-  const goal = tasks?.activeGoal ?? null
-  if (goal !== null) {
-    const onDeleteGoal = async (): Promise<void> => {
-      setBusy(true)
-      try {
-        await postTaskAction({ action: 'delete-goal', sessionId: goal.sessionId })
-      } finally {
-        setBusy(false)
-      }
-    }
-    return (
-      <div className="dbq-banner dbq-banner-info" role="status" data-banner-kind="goal">
-        <div className="dbq-banner-row">
-          <span className="dbq-banner-main">
-            <span className="dbq-dot dbq-ok" aria-hidden="true" />
-            <span className="dbq-banner-text">
-              {t('banner.goalActive', { objective: goal.objective })}
-            </span>
-          </span>
-          <span className="dbq-banner-actions">
-            <button
-              type="button"
-              className="dbq-banner-btn dbq-banner-btn-danger"
-              disabled={busy}
-              onClick={() => void onDeleteGoal()}
-            >
-              {t('banner.deleteGoal')}
-            </button>
-          </span>
-        </div>
+  const mainWindow = quota?.windows?.package ?? quota?.windows?.incentive?.[0] ?? quota?.windows?.fiveHour ?? quota?.windows?.weekly
+  const remainPct = mainWindow?.remainingPercent
+  if (!isDoubao || dismissedLow === (sessionId ?? '') || computePointsBalance(quota) === null || remainPct == null || remainPct > 5) return null
+  return (
+    <div className="dbq-banner dbq-banner-warn" role="alert" data-banner-kind="low-points">
+      <div className="dbq-banner-row">
+        <span className="dbq-banner-main">
+          <SparkPointsIcon size={13} className="dbq-spark-gold" />
+          <span className="dbq-banner-text">{t('banner.lowPoints', { percent: Math.max(0, Math.round(remainPct)) })}</span>
+        </span>
+        <button type="button" className="dbq-banner-btn" onClick={() => setDismissedLow(sessionId ?? '')}>
+          {t('banner.dismiss')}
+        </button>
       </div>
-    )
-  }
-
-  // Priority 4: Critical low balance alert (<= 5% remaining, Doubao sessions only, dismissible)
-  const balance = computePointsBalance(quota)
-  const mainWindow = quota?.windows?.package ?? quota?.windows?.incentive?.[0] ?? quota?.windows?.fiveHour ?? quota?.windows?.weekly ?? null
-  const remainPct = mainWindow !== null && mainWindow !== undefined ? mainWindow.remainingPercent : null
-  if (isDoubao && !dismissedLow && balance !== null && remainPct !== null && remainPct <= 5) {
-    return (
-      <div className="dbq-banner dbq-banner-warn" role="alert" data-banner-kind="low-points">
-        <div className="dbq-banner-row">
-          <span className="dbq-banner-main">
-            <SparkPointsIcon size={13} className="dbq-spark-gold" />
-            <span className="dbq-banner-text">
-              {t('banner.lowPoints', { percent: Math.max(0, Math.round(remainPct)) })}
-            </span>
-          </span>
-          <span className="dbq-banner-actions">
-            <button
-              type="button"
-              className="dbq-banner-btn"
-              onClick={() => setDismissedLow(true)}
-            >
-              {t('banner.dismiss')}
-            </button>
-          </span>
-        </div>
-      </div>
-    )
-  }
-
-  // Completely idle -> zero DOM / zero height.
-  return null
+    </div>
+  )
 }

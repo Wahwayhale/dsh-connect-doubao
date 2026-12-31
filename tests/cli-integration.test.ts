@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { DOUBAO_PROVIDER, type DoubaoModelInfo } from '../src/doubao-catalog.ts'
 import { createDoubaoAdapter } from '../src/doubao-adapter.ts'
+import { __setAcpChatImplForTests, toCliModelInfoList } from '../src/doubao-cli-upstream.ts'
 import { createDoubaoShim, buildImagePrompt, type DoubaoShim } from '../src/doubao-shim.ts'
 import { TOOL_FENCE_LANGUAGE } from '../src/doubao-tools.ts'
 import type { ChatRequestOptions, DoubaoChatResult, StreamCallbacks } from '../src/doubao-types.ts'
@@ -18,6 +19,8 @@ vi.mock('../src/doubao-quota.ts', async (importOriginal) => {
 const shims: DoubaoShim[] = []
 
 afterEach(async () => {
+  __setAcpChatImplForTests(undefined)
+  vi.unstubAllEnvs()
   fetchQuotaMock.mockReset()
   vi.restoreAllMocks()
   for (const s of shims.splice(0)) await s.close()
@@ -64,6 +67,193 @@ describe('CLI-only shim behavior (no cookie session required)', () => {
     const stats = shim.stats()
     expect(stats.totals.requests).toBe(1)
     expect(stats.totals.succeeded).toBe(1)
+  })
+
+  it('isolates two real adapter sessions with the same opening and continues each independently', async () => {
+    fetchQuotaMock.mockResolvedValue(quotaHealthy())
+    const seen: ChatRequestOptions[] = []
+    const shim = createDoubaoShim({ modelsProvider: () => catalog, chatImpl: async (_prompt, opts = {}) => {
+      seen.push(opts)
+      return { text: 'ok', conversationId: opts.conversationId ?? 'thread-' + seen.length, thinking: false, images: [] }
+    } })
+    shims.push(shim)
+    await shim.baseUrl()
+    const { adapter, setEnabledModelIds } = createDoubaoAdapter({ shim, modelsProvider: () => catalog })
+    const send = async (sessionId: string, next: boolean) => {
+      const user = (text: string) => ({ role: 'user' as const, content: [{ type: 'text' as const, text }] })
+      const answer = {
+        role: 'assistant' as const, content: [{ type: 'text' as const, text: 'ok' }],
+        source: { kind: 'model' as const, provider: DOUBAO_PROVIDER, model: catalog[0]!.id },
+      }
+      const messages = next ? [user('same opening'), answer, user('continue')] : [user('same opening')]
+      const chunks = []
+      for await (const c of adapter.stream({ provider: DOUBAO_PROVIDER, model: catalog[0]!.id, sessionId, messages })) chunks.push(c)
+      expect(chunks.some(c => c.type === 'finish' && c.reason.kind === 'stop')).toBe(true)
+    }
+    await send('host-A', false)
+    await send('host-B', false)
+    // Hiding a picker entry should not break either existing session.
+    setEnabledModelIds(['image-gen'])
+    expect((await adapter.listModels(DOUBAO_PROVIDER)).map(m => m.id)).toEqual(['image-gen'])
+    await send('host-A', true)
+    await send('host-B', true)
+    expect(seen[0]!.sessionKey).not.toBe(seen[1]!.sessionKey)
+    expect(seen[0]!.sessionKey).not.toContain('host-A')
+    expect(seen.map(s => s.conversationId)).toEqual([undefined, undefined, 'thread-1', 'thread-2'])
+  })
+
+  it('preserves each declared effort across pi-ai, HTTP and the CLI entry point', async () => {
+    fetchQuotaMock.mockResolvedValue(quotaHealthy())
+    const efforts: Array<string | undefined> = []
+    __setAcpChatImplForTests(async (_prompt, opts) => {
+      efforts.push(opts.effort)
+      return { text: 'ok', thinking: false, images: [] }
+    })
+    const model = 'person-effort-test'
+    const levels = ['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max']
+    const { models } = toCliModelInfoList([{ id: model, efforts: levels }], {}, {})
+    const modelsProvider = () => models
+    const shim = createDoubaoShim({ modelsProvider })
+    shims.push(shim)
+    await shim.baseUrl()
+    const { adapter } = createDoubaoAdapter({ shim, modelsProvider })
+    for (const reasoningEffort of ['off', ...levels.slice(1)]) {
+      const chunks = []
+      for await (const chunk of adapter.stream({
+        provider: DOUBAO_PROVIDER, model, reasoningEffort,
+        messages: [{ role: 'user', content: [{ type: 'text', text: 'check level' }] }],
+      })) chunks.push(chunk)
+      expect(chunks.some(c => c.type === 'finish' && c.reason.kind === 'stop')).toBe(true)
+    }
+    expect(efforts).toEqual(levels)
+  })
+
+  it('replays the full history on assistant edits and after a failed continuation', async () => {
+    fetchQuotaMock.mockResolvedValue(quotaHealthy())
+    const seen: Array<{ prompt: string; thread?: string }> = []
+    const shim = createDoubaoShim({ modelsProvider: () => catalog, chatImpl: async (prompt, opts = {}) => {
+      seen.push({ prompt, thread: opts.conversationId })
+      if (seen.length === 3) throw new Error('uncertain upstream state')
+      return { text: 'ok', conversationId: 'thread-' + seen.length, thinking: false, images: [] }
+    } })
+    shims.push(shim)
+    const base = await shim.baseUrl()
+    const send = async (history: string[]) => {
+      const messages = history.map((content, i) => ({ role: i % 2 ? 'assistant' : 'user', content }))
+      const res = await fetch(base + '/v1/chat/completions', {
+        method: 'POST', headers: { 'content-type': 'application/json', authorization: 'Bearer ' + shim.token() },
+        body: JSON.stringify({ messages, stream: false }),
+      })
+      await res.text()
+      return res.ok
+    }
+    expect(await send(['u'])).toBe(true)
+    expect(await send(['u', 'edited', 'question'])).toBe(true)
+    const full = ['u', 'edited', 'question', 'ok', 'follow-up']
+    expect(await send(full)).toBe(false)
+    expect(await send(full)).toBe(true)
+    expect(seen.map(s => s.thread)).toEqual([undefined, undefined, 'thread-2', undefined])
+    expect(seen[1]!.prompt).toContain('edited')
+    expect(seen[3]!.prompt).toContain('question')
+  })
+
+  it('keeps arrival order even when a much older quota preflight returns last', async () => {
+    const started = Promise.withResolvers<void>()
+    const release = Promise.withResolvers<void>()
+    fetchQuotaMock.mockImplementationOnce(async () => {
+      started.resolve()
+      await release.promise
+      return quotaHealthy()
+    }).mockResolvedValue(quotaHealthy())
+    const threads: Array<string | undefined> = []
+    const shim = createDoubaoShim({ modelsProvider: () => catalog, chatImpl: async (prompt, opts) => {
+      threads.push(opts.conversationId)
+      return { text: 'reply', conversationId: prompt.endsWith('old') ? 'old' : 'new', thinking: false, images: [] }
+    } })
+    shims.push(shim)
+    const base = await shim.baseUrl()
+    const post = async (history: string[]) => {
+      const response = await fetch(base + '/v1/chat/completions', {
+        method: 'POST', headers: { 'content-type': 'application/json', authorization: 'Bearer ' + shim.token() },
+        body: JSON.stringify({ stream: false, messages: history.map((content, i) => ({ role: i % 2 ? 'assistant' : 'user', content })) }),
+      })
+      await response.text()
+      expect(response.status).toBe(200)
+    }
+    const early = post(['same', 'answer', 'old'])
+    await started.promise
+    try { await post(['same', 'answer', 'new']) } finally { release.resolve() }
+    await early
+    await post(['same', 'answer', 'new', 'reply', 'next'])
+    expect(threads).toEqual([undefined, undefined, 'new'])
+  })
+
+  it('does not let a late response overwrite a newer branch of the same conversation', async () => {
+    fetchQuotaMock.mockResolvedValue(quotaHealthy())
+    const started = Promise.withResolvers<void>()
+    const finish = Promise.withResolvers<void>()
+    const threads: Array<string | undefined> = []
+    const shim = createDoubaoShim({ modelsProvider: () => catalog, chatImpl: async (_prompt, opts) => {
+      const turn = threads.push(opts.conversationId)
+      if (turn === 1) {
+        started.resolve()
+        await finish.promise
+      }
+      return { text: 'same', conversationId: 'thread-' + turn, thinking: false, images: [] }
+    } })
+    shims.push(shim)
+    const base = await shim.baseUrl()
+    const send = async (history: string[]) => {
+      const res = await fetch(base + '/v1/chat/completions', {
+        method: 'POST', headers: { 'content-type': 'application/json', authorization: 'Bearer ' + shim.token() },
+        body: JSON.stringify({ stream: false, messages: history.map((content, i) => ({ role: i % 2 ? 'assistant' : 'user', content })) }),
+      })
+      await res.text()
+      expect(res.status).toBe(200)
+    }
+    const first = send(['question'])
+    await started.promise
+    try { await send(['question']) } finally { finish.resolve() }
+    await first
+    await send(['question', 'same', 'follow-up'])
+    expect(threads).toEqual([undefined, undefined, 'thread-2'])
+  })
+
+  it.each([false, true])('does not impose a second idle timer on a busy CLI (stream=%s)', async (stream) => {
+    vi.stubEnv('DSH_DOUBAO_IDLE_TIMEOUT_MS', '20')
+    fetchQuotaMock.mockResolvedValue(quotaHealthy())
+    const acp = vi.fn(async (_prompt: string, opts: { signal?: AbortSignal }) => {
+      // The real ACP pool suspends its own timer during a silent tool call.
+      await new Promise(resolve => setTimeout(resolve, 80))
+      opts.signal?.throwIfAborted()
+      return { text: 'tool finished', conversationId: 'busy', thinking: false, images: [] }
+    })
+    __setAcpChatImplForTests(acp)
+    const shim = createDoubaoShim({ modelsProvider: () => catalog })
+    shims.push(shim)
+    const res = await fetch(await shim.baseUrl() + '/v1/chat/completions', {
+      method: 'POST', headers: { 'content-type': 'application/json', authorization: 'Bearer ' + shim.token() },
+      body: JSON.stringify({ stream, messages: [{ role: 'user', content: 'do work' }] }),
+    })
+    expect(await res.text()).toContain('tool finished')
+    expect(acp).toHaveBeenCalledTimes(1)
+  })
+
+  it.each([false, true])('closes a stalled injected upstream even if it ignores abort (stream=%s)', async (stream) => {
+    vi.stubEnv('DSH_DOUBAO_IDLE_TIMEOUT_MS', '20')
+    fetchQuotaMock.mockResolvedValue(quotaHealthy())
+    const chat = vi.fn(() => new Promise<DoubaoChatResult>(() => {}))
+    const shim = createDoubaoShim({ modelsProvider: () => catalog, chatImpl: chat })
+    shims.push(shim)
+    const res = await fetch(await shim.baseUrl() + '/v1/chat/completions', {
+      method: 'POST', headers: { 'content-type': 'application/json', authorization: 'Bearer ' + shim.token() },
+      signal: AbortSignal.timeout(2_000),
+      body: JSON.stringify({ stream, messages: [{ role: 'user', content: 'hello' }] }),
+    })
+    expect(await res.text()).toContain('没有返回任何数据')
+    if (!stream) expect(res.headers.get('x-should-retry')).toBe('false')
+    expect(chat).toHaveBeenCalledTimes(1)
+    expect(shim.stats().totals.succeeded).toBe(0)
   })
 
   it('blocks request pre-emptively with 429 when cookie quota preflight confirms exhaustion', async () => {
@@ -136,7 +326,7 @@ describe('CLI-only shim behavior (no cookie session required)', () => {
 
   it('routes image-gen model through chatImpl with imageGen skill and embeds local image file', async () => {
     fetchQuotaMock.mockResolvedValue(quotaHealthy())
-    const png = Buffer.alloc(16, 0x42)
+    const png = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=', 'base64')
     const dataUrl = 'data:image/png;base64,' + png.toString('base64')
     const chatImpl = vi.fn(async (_prompt: string, options: ChatRequestOptions = {}) => ({
       text: '已画好',
@@ -151,14 +341,18 @@ describe('CLI-only shim behavior (no cookie session required)', () => {
       headers: { 'content-type': 'application/json', authorization: `Bearer ${shim.token()}` },
       body: JSON.stringify({ model: 'image-gen', messages: [{ role: 'user', content: '画一只橘猫' }], stream: false }),
     })
+    expect(res.status).toBe(200)
     const body = await res.json() as { choices: Array<{ message: { content: string } }> }
     expect(chatImpl.mock.calls[0]?.[1]?.skill).toBe('imageGen')
-    expect(body.choices[0]!.message.content).toContain('![豆包生图 1](')
-    expect(body.choices[0]!.message.content).toContain('.dsh/doubao-images/')
-    const m = body.choices[0]!.message.content.match(/!\[[^\]]*\]\(([^)]+)\)/)
-    if (m?.[1]) {
-      const fs = await import('node:fs')
-      if (fs.existsSync(m[1])) fs.unlinkSync(m[1])
+    const content = body.choices[0]!.message.content
+    const file = content.match(/!\[豆包生图 1\]\((.+)\)/)?.[1] ?? ''
+    expect(file).toMatch(/\/\.dsh\/doubao-images\/[^/]+\.png$/)
+    const { readFile, rm } = await import('node:fs/promises')
+    try {
+      expect(content).not.toContain(dataUrl)
+      expect(await readFile(file)).toEqual(png)
+    } finally {
+      await rm(file, { force: true })
     }
   })
 

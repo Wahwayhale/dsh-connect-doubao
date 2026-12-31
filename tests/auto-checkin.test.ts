@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from 'vitest'
-import { mkdtempSync, rmSync } from 'node:fs'
-import { tmpdir } from 'node:os'
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { homedir, tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { MAX_ATTEMPTS, registerAutoCheckin } from '../src/doubao-auto-checkin.ts'
 
@@ -129,6 +129,176 @@ describe('auto checkin scheduler', () => {
     handle.dispose()
   })
 
+  it('persists a manual client-only refusal while disabled, then resets before the first tick of a new day', async () => {
+    const stateFile = join(homedir(), 'test-client-only.json') // isolated by setup-env
+    let now = BEIJING_10AM
+    const signin = okSignin()
+    const options = { stateFile, signin, now: () => now, initialDelayMs: 0 }
+    const first = registerAutoCheckin({ ...options, enabled: () => false })
+    first.markClientRequired()
+    first.dispose()
+    const next = registerAutoCheckin({ ...options, enabled: () => true })
+    try {
+      expect(await next.tick()).toMatchObject({ done: true, attempts: 0, lastAttemptAt: 0, outcome: 'failed', reason: 'client_required' })
+      expect(signin).not.toHaveBeenCalled()
+      now += 14 * HOUR // 00:00 in Beijing
+      expect(next.state()).toMatchObject({ date: '2026-12-12', done: false, attempts: 0, outcome: null, reason: null })
+      await next.tick()
+      expect(signin).not.toHaveBeenCalled()
+      now += 9 * HOUR
+      expect(await next.tick()).toMatchObject({ outcome: 'signed', attempts: 1 })
+      expect(signin).toHaveBeenCalledTimes(1)
+    } finally {
+      next.dispose()
+    }
+  })
+
+  it('shares a client-only stop across live schedulers and does not let late failures undo it', async () => {
+    const pending = Promise.withResolvers<never>()
+    const signin = vi.fn(() => pending.promise)
+    const options = {
+      signin, enabled: () => true, now: () => BEIJING_10AM, initialDelayMs: 0,
+      stateFile: join(homedir(), 'multi-mount.json'),
+    }
+    const first = registerAutoCheckin(options)
+    const second = registerAutoCheckin(options)
+    try {
+      const running = first.tick()
+      expect(await second.tick()).toMatchObject({ attempts: 1, done: false })
+      second.markClientRequired()
+      pending.reject(new Error('offline'))
+      expect(await running).toMatchObject({ done: true, reason: 'client_required' })
+      expect(await first.tick()).toMatchObject({ done: true, reason: 'client_required' })
+      first.markSigned('already')
+      expect(second.state()).toMatchObject({ done: true, outcome: 'already', reason: null })
+      expect(signin).toHaveBeenCalledTimes(1)
+    } finally { first.dispose(); second.dispose() }
+  })
+
+  it.each([true, false])('rechecks the real account after a startup DPAPI timeout (client-only: %s)', async (blocked) => {
+    let now = BEIJING_10AM
+    const stateFile = join(homedir(), `timed-out-${blocked}.json`)
+    const options = { enabled: () => true, now: () => now, initialDelayMs: 0, stateFile }
+    const expired = registerAutoCheckin({ ...options, signin: vi.fn().mockResolvedValue({ ok: false, reason: 'login_expired' }) })
+    try { await expired.tick() } finally { expired.dispose() }
+    if (blocked) {
+      const previous = registerAutoCheckin({ ...options, accountId: () => 'web-user', signin: okSignin() })
+      try { previous.markClientRequired() } finally { previous.dispose() }
+    }
+    const saved = readFileSync(stateFile, 'utf8')
+    const accountId = vi.fn<() => string | null>().mockReturnValueOnce(null).mockReturnValue('web-user')
+    const signin = okSignin()
+    const handle = registerAutoCheckin({ ...options, accountId, signin })
+    try {
+      expect(await handle.tick()).toMatchObject({ done: false, reason: 'dpapi_timeout', attempts: 1 })
+      now += HOUR / 2
+      await handle.tick()
+      expect(accountId).toHaveBeenCalledTimes(1)
+      expect(signin).not.toHaveBeenCalled()
+      expect(readFileSync(stateFile, 'utf8')).toBe(saved)
+      now += HOUR / 2
+      const result = await handle.tick()
+      expect(result).toMatchObject(blocked ? { done: true, reason: 'client_required' } : { outcome: 'signed' })
+      expect(signin).toHaveBeenCalledTimes(blocked ? 0 : 1)
+      const { accounts } = JSON.parse(readFileSync(stateFile, 'utf8'))
+      expect(accounts.default.reason).toBe('login_expired')
+      expect(Object.keys(accounts)).toHaveLength(2)
+    } finally { handle.dispose() }
+  })
+
+  it('migrates the current day’s flat record only once, before a web account switch', async () => {
+    let user = 'first'
+    const stateFile = join(homedir(), 'flat-day.json')
+    writeFileSync(stateFile, JSON.stringify({
+      date: '2026-12-11', attempts: 1, lastAttemptAt: BEIJING_10AM, done: true,
+      outcome: 'failed', reason: 'client_required',
+    }))
+    const signin = okSignin()
+    const handle = registerAutoCheckin({
+      enabled: () => true, accountId: () => user, now: () => BEIJING_10AM, stateFile, signin,
+    })
+    try {
+      expect((await handle.tick()).reason).toBe('client_required')
+      user = 'second'
+      handle.resetAccount()
+      expect((await handle.tick()).outcome).toBe('signed')
+      user = 'first'
+      handle.resetAccount()
+      expect(handle.state().reason).toBe('client_required')
+      expect(signin).toHaveBeenCalledTimes(1)
+    } finally { handle.dispose() }
+  })
+
+  it('keeps today’s refusal after the same web user signs in again without blocking another account', async () => {
+    let user = 'private-user-A'
+    let now = BEIJING_10AM
+    const signin = okSignin()
+    const accountId = vi.fn(() => user)
+    const stateFile = join(homedir(), 'account-day.json')
+    const options = { signin, accountId, stateFile, now: () => now, initialDelayMs: 0 }
+    const disabled = registerAutoCheckin({ ...options, enabled: () => false })
+    await disabled.tick()
+    expect(accountId).not.toHaveBeenCalled()
+    disabled.markClientRequired()
+    disabled.dispose()
+    const active = registerAutoCheckin({ ...options, enabled: () => true })
+    try {
+      active.resetAccount()
+      expect(await active.tick()).toMatchObject({ reason: 'client_required', attempts: 0 })
+      expect(signin).not.toHaveBeenCalled()
+      user = 'private-user-B'
+      active.resetAccount()
+      expect(await active.tick()).toMatchObject({ outcome: 'signed', attempts: 1 })
+      user = 'private-user-A'
+      active.resetAccount()
+      expect(await active.tick()).toMatchObject({ reason: 'client_required', attempts: 0 })
+      expect(signin).toHaveBeenCalledTimes(1)
+      const saved = readFileSync(stateFile, 'utf8')
+      expect(saved).not.toContain('private-user')
+      expect(Object.keys(JSON.parse(saved).accounts)).toHaveLength(2)
+      expect(JSON.stringify(active.state())).not.toMatch(/private-user|[a-f0-9]{64}/)
+      now += 24 * HOUR
+      expect(await active.tick()).toMatchObject({ reason: null, attempts: 1, outcome: 'signed' })
+      expect(signin).toHaveBeenCalledTimes(2)
+      expect(Object.keys(JSON.parse(readFileSync(stateFile, 'utf8')).accounts)).toHaveLength(1)
+    } finally { active.dispose() }
+  })
+
+  it('preserves a manual stop against a late error, and a confirmed sign-in against a late refusal', async () => {
+    const pending = Promise.withResolvers<never>()
+    const signin = vi.fn(() => pending.promise)
+    const handle = registerAutoCheckin({ enabled: () => true, signin, now: () => BEIJING_10AM })
+    try {
+      const running = handle.tick()
+      handle.markClientRequired()
+      pending.reject(new Error('offline'))
+      expect(await running).toMatchObject({ attempts: 1, done: true, reason: 'client_required' })
+      handle.markSigned('already')
+      handle.markClientRequired()
+      expect(await handle.tick()).toMatchObject({ outcome: 'already', reason: null, done: true })
+      expect(signin).toHaveBeenCalledTimes(1)
+    } finally { handle.dispose() }
+  })
+
+  it.each(['account', 'day'])('ignores an old automatic attempt after a %s change', async change => {
+    let now = BEIJING_10AM
+    const old = Promise.withResolvers<unknown>()
+    const signin = okSignin().mockReturnValueOnce(old.promise)
+    const onSettled = vi.fn()
+    const handle = registerAutoCheckin({ enabled: () => true, signin, now: () => now, onSettled })
+    try {
+      const running = handle.tick()
+      if (change === 'account') handle.resetAccount()
+      else now += 24 * HOUR
+      expect(handle.state()).toMatchObject({ attempts: 0, done: false, reason: null })
+      const current = handle.tick()
+      old.resolve({ ok: false, reason: 'client_required' })
+      await Promise.all([running, current])
+      expect(handle.state()).toMatchObject({ attempts: 1, outcome: 'signed', reason: null })
+      expect(onSettled).toHaveBeenCalledTimes(1)
+    } finally { handle.dispose() }
+  })
+
   it('gives up after the attempt cap', async () => {
     let now = BEIJING_10AM
     const signin = vi.fn().mockResolvedValue({
@@ -254,12 +424,24 @@ describe('auto checkin scheduler', () => {
     }
   })
 
-  it('runs an initial catch-up tick shortly after start without waiting a full minute', async () => {
+  it.each([
+    { time: '08:59:59', clock: BEIJING_10AM - HOUR - 1000, calls: 0 },
+    { time: '09:00:00', clock: BEIJING_10AM - HOUR, calls: 1 },
+  ])('honours the Beijing start gate at $time on the initial catch-up tick', async ({ clock, calls }) => {
+    vi.useFakeTimers({ now: clock })
     const signin = okSignin()
-    const handle = registerAutoCheckin({ enabled: () => true, signin, initialDelayMs: 15 })
-    expect(signin).not.toHaveBeenCalled()
-    await new Promise((r) => setTimeout(r, 50))
-    expect(signin).toHaveBeenCalledTimes(1)
-    handle.dispose()
+    const enabled = vi.fn(() => true)
+    const handle = registerAutoCheckin({ enabled, signin, initialDelayMs: 15 })
+    try {
+      await vi.advanceTimersByTimeAsync(14)
+      expect(enabled).not.toHaveBeenCalled()
+      await vi.advanceTimersByTimeAsync(1)
+      expect(enabled).toHaveBeenCalledTimes(1)
+      expect(signin).toHaveBeenCalledTimes(calls)
+      expect(handle.state().attempts).toBe(calls)
+    } finally {
+      handle.dispose()
+      vi.useRealTimers()
+    }
   })
 })

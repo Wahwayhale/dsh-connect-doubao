@@ -1,158 +1,55 @@
 # 发布检查清单 · dsh-connect-doubao
 
-> 面向人。按顺序执行，每一步都给了**预期输出**，方便你比对。
-> 全程约 10 分钟操作 + **必须等满 24 小时**（见步骤 7，硬性规则）。
+这份清单用于已有仓库的版本更新。自动检查可以在开发中的工作树运行；**发布必须使用经过审阅、没有未提交变更的同一份源码**。不要在链接到日常 DSH 桌面配置的目录中直接清理依赖或重建 `lib/`，请用独立副本。
 
-## 0. 先跑这个
+## 1. 确认候选版本
 
-```powershell
-cd E:\project\新建文件夹\dsh-connect-doubao
-node scripts\publish-checklist.mjs
-```
+- [ ] `git status --short -uall`：逐项核对新增的 `src/`、`tests/`、`scripts/`、`.github/` 文件，不能只查看 `git diff`。不要提交 `lib/`、压缩包、账号文件、日志或个人配置。
+- [ ] 在主题分支上明确选择提交文件，通过 PR 审阅。普通开发 PR 不改版本号。由维护者核对 `package.json`、`package-lock.json` 和 `CHANGELOG.md` 的发布版本。
+- [ ] 从待发布提交准备独立检出，记录 `git rev-parse HEAD`。确认锁文件已提交，提交与拟发布的标签对应，工作树干净。
 
-**看到 `READY TO SUBMIT` 才继续。** 它只做本地只读检查，不会 commit / push / publish。
+## 2. 运行与 CI 相同的检查
 
----
+日常开发运行 `npm run check:release` 时，Git 跟踪问题只提醒，不自动暂存文件。CI 和发布候选检查显式加 `--strict-git`：发现未跟踪的发布输入、缺失的必需文件或被忽略的源码、配置和清单内截图时失败。用 `git check-ignore -v --no-index -- <路径>` 排查忽略规则。严格检查对照的是 Git 索引，不能代替提交和工作树清洁检查。
 
-## 1. 确认暂存清单干净
+Windows x64，按 CI 矩阵使用 Node 22.19.0 或 24.x（24.11 及以上；构建检查与插件运行时的版本要求不同）。在仓库根目录执行：
 
 ```powershell
-git status --short
+npm ci --ignore-scripts --no-audit --no-fund
+npm run check:compat -- --warm-cache   # 首次准备 0.3 依赖时需要联网
+npm run check:release -- --strict-git
+git status --short -uall
 ```
 
-预期：**71 个文件全部是 `A `（新增）**，且满足
+- [ ] `check`：前后端类型检查、重新构建、Vitest（含真实 DSH 0.4 WebServer 的本地路由测试）、双语文案。
+- [ ] `check:bundle`：用桌面加载器约定执行客户端工厂，校验市场条目。
+- [ ] `check:compat`：离线验证 DSH 0.3 / 0.4 的注册、模型更新、流式调用和卸载。上游响应为模拟数据。
+- [ ] `check:package`：将本次构建打成真正的 npm 压缩包，在临时目录禁用安装钩子并离线安装，核对入口、类型、补丁、命令行文件和截图，按包名导入服务端。再用已安装的包跑本机回环 HTTP 流式对话，检查模型选择、同开场会话隔离、取消后恢复、工具超时不重放及下一轮恢复、历史编辑、模拟记账，以及连接与子进程退出。只启动本地 Node 模拟 ACP 进程，不运行真实豆包 CLI，不使用真实积分或发布压缩包。
+- [ ] `node scripts/publish-checklist.mjs --strict-git`：只读复核 Git 跟踪、本地元数据和市场截图，**不能单独代替完整检查**。
+- [ ] 两个 Node 版本的 Windows CI 都成功，检查后工作树仍干净。任一环节失败或有未跟踪的必要文件，都不要发布。
 
-- `docs/assets/*.png` 两张图都在
-- **没有** `lib/`、`node_modules/`、`*.log`、`*.tgz`、`*.bak`（已被 `.gitignore` 挡掉）
+`./scripts/publish.ps1 -OnlyLocal`（默认）只在当前脚本所属仓库离线运行完整检查，不再自动暂存、提交、重命名分支或设置远端。`-Push` 同时启用 `--strict-git`，与 `-OnlyLocal` 互斥，仅供有权限的维护者在干净的项目主题分支上显式确认后推送已核验的提交；不用于 `main` 或个人 Fork。两种模式都不执行 `npm publish`。
 
-## 2. 首次提交
+## 3. 桌面验收
 
-```powershell
-git branch -M main
-git commit -m "Initial release: DSH Connect Doubao"
-```
+记录宿主、CLI 版本及候选提交。请用专用测试配置，确认加载的是本次构建，不能只看版本号或插件目录。未授权使用真实账号或消耗积分时，保留相关项目为**未执行**。
 
-预期输出：
+- [ ] 打开插件，依次切换「概览与额度」「模型与倍率」「能力与偏好」「登录与运维」。CLI 检查未完成时不能误报未登录，切页或刷新模型目录不应丢失草稿。刷新失败时保留勾选并提示重试；恢复后只保存仍可用的模型。另开一个设置窗口换号，确认旧窗口不能保存备用目录或已下架项，冲突后可核对保留的勾选并重试。
+- [ ] 刷新额度后清零使用统计，确认迟到的刷新结果不会覆盖清零值。导入云端摘要时，分别验证填入成功、回退到剪贴板和两者都失败的提示。
+- [ ] 固定对话框小卡片，在摘要导出期间切换 CLI 账号。确认旧标题、搜索、重命名草稿、待删除确认、统计和热池不残留；旧摘要不得写入编辑器或剪贴板。取消扫码和完成扫码后均能重新载入，未知结果的操作不自动重发。
+- [ ] 测试首轮流式输出和多轮续聊；确认模型选择、上下文延续与会话隔离。
+- [ ] 模拟 PTC 只声明 `run_code`，核对首轮、续聊、工具结果回传及原生函数失败提示。确认失败不触发重放，`standard` 和关闭工具模拟的行为不变。
+- [ ] 模拟手动和自动签到返回 `710010702`：两个卡片入口均不再提示重复签到，当天停止重试，客户端签到后刷新、次日恢复、切换账号均正常。
+- [ ] 仅用模拟 CLI 验证云端联动删除：默认关闭，开启后关联新会话，跨重启保留；归档、释放、切换账号及关闭开关不删。永久删除仅清理符合条件的关联 ID，失败可在面板手动处理。
+- [ ] 在「模型与倍率」选择生图调度文本模型，核对未保存的模型勾选不变。离线检查文生图、改图和原生图片工具的 `--model`；验证模型失效时不会发起推理，清空后恢复各自默认行为。单独记录是否具备真实图片验收所需的模型支持与积分预算依据。
+- [ ] 使用无敏感信息的测试素材验证读图、生图、文件交付和只读工具调用。
+- [ ] 模拟无本地轨迹时的上传回显、改图参数和真实产物同帧、仅有参考图、下载失败及仅文字声称已生成。核对两个图片入口不把已识别的参考图当作新图，回传无签名链接；原生工具未交付时任务失败、已成功的 CLI 调用仍记账且不重试。
+- [ ] 验证长任务、取消与恢复；核对进程退出、统计和积分记录，没有重复请求或重复记账。
+- [ ] 用模拟余额覆盖生图和改图：正常扣减、稳定零扣减、赠送或过期、读数矛盾及查询失败。核对今日、全部与按模型汇总排除未知值，不把未测显示为零；模拟清空失败及旧读请求迟到，确认记录正确。
+- [ ] 记录每项通过、失败或未执行的原因。提交验收证据前移除二维码、标识符、个人会话和凭据。
 
-```
-[main (root-commit) abc1234] Initial release: DSH Connect Doubao
- 71 files changed, ...
-```
+## 4. 维护者发布
 
-> 默认分支是 `master`，上面第一条改成 `main` 与 GitHub 一致。
+确认 PR 已合并、待发布版本未被使用、版本标签与通过检查的提交一致。核对目标 npm 注册表及包名；若本机默认使用只读镜像，发布目标应显式选择官方注册表。实际推送标签、发布 npm、创建 Release 和更新市场条目均为独立人工操作，不由检查脚本执行。
 
-## 3. 再跑一次闸门
-
-```powershell
-node scripts\publish-checklist.mjs
-```
-
-这次应输出 **`17/17 通过` + `READY TO SUBMIT`**。
-
-## 4. 在 GitHub 建仓并推送
-
-浏览器：新建仓库
-
-- 名称：`dsh-connect-doubao`
-- ⚠️ **不要**勾选自动创建 README / LICENSE / `.gitignore`（会与本地冲突）
-
-然后：
-
-```powershell
-git remote add origin https://github.com/Wahwayhale/dsh-connect-doubao.git
-git push -u origin main
-```
-
-预期：
-
-```
-Enumerating objects: 71, done.
-To https://github.com/Wahwayhale/dsh-connect-doubao.git
- * [new branch]      main -> main
-```
-
-## 5. 打 topic（市场硬性要求 R6）
-
-仓库页面右侧 → **Topics** → 添加 `dsh-plugin`。
-
-⚠️ 不打这个 topic，PR 虽然能开，但维护者会按「不完整」处理。
-
-## 6. 发布 npm（可选但推荐）
-
-```powershell
-npm publish --access public
-```
-
-前提：步骤 4 已完成 —— 否则 npm 页面上的源码链接会指向不存在的仓库。
-
-## 7. ⏳ 等满 24 小时（硬性规则 R4）
-
-```
-⚠️ 这一步不能跳过。
-
-市场 CI 会检查「仓库创建时间 ≥ 1 天」，用来过滤「PR 前几分钟才建好」的抢注仓库。
-这是对提交质量的判断，不是硬门槛，但 CI 会直接拦下。
-```
-
-昨天建仓 → 今天提交 PR。间隔不足 24 小时的话，等满再提。
-
-## 8. 提 PR
-
-```powershell
-git clone https://github.com/<你的账号>/awesome-dsh-plugin.git
-cd awesome-dsh-plugin
-git checkout -b add-dsh-connect-doubao
-
-mkdir data\plugins -Force
-copy "E:\project\新建文件夹\dsh-connect-doubao\awesome-dsh-plugin-submission\Wahwayhale__dsh-connect-doubao.yml" `
-      "data\plugins\Wahwayhale__dsh-connect-doubao.yml"
-
-git add data\plugins\Wahwayhale__dsh-connect-doubao.yml
-git commit -m "Add dsh-connect-doubao"
-git push origin add-dsh-connect-doubao
-```
-
-然后浏览器打开你的 fork → **Compare & pull request** → 提到上游。
-
----
-
-## PR CI 四步分别失败时改什么
-
-CI 顺序是固定的（先查条数，最后才联网），失败信息会直接告诉你改什么。
-
-| 失败步骤 | 报错关键词 | 改什么 |
-| --- | --- | --- |
-| ① 条数 | `too many entries` | 一个 PR 最多 3 条。我们只提交 1 个文件，确认没有手抖多提交 |
-| ② manifest | `dsh.bundle` not declared | `package.json` 的 `dsh.bundle.patch` 必须在，且仓库根有 `cordis.patch.yml` —— 我们都有，**别动** |
-| ③ 仓库年龄 | `repository is too new` | 不是配置问题，**等满 1 天**再重跑 CI |
-| ④ lint / 构建 | `awesome-lint` / 站点构建失败 | 看具体行号；常见是分隔符（必须是 `__`）或双语缺一侧 |
-
-**修复方式**：在同一分支改完 `git push`，CI 自动重跑 —— **不需要重开 PR**。
-
----
-
-## 万一要退回
-
-| 想退回什么 | 怎么做 |
-| --- | --- |
-| 撤回已提交的 commit（还没 push） | `git reset --soft HEAD~1`，文件回到暂存区，可重新编辑 |
-| 退回暂存 | `git reset`（文件改动保留，只是取消暂存） |
-| 退回文件内容 | `git checkout -- <文件>`（⚠️ 丢弃该文件的本地改动） |
-| 关闭 PR | GitHub PR 页面 → Close，**不需要** revert commit |
-
-> 一旦 `git push` 且仓库已公开，commit 历史就公开了。
-> 此时改历史需要 rewrite（`git rebase` / `force push`），只在**自己独占的仓库**上做，
-> 若已有他人 fork 则**不要** force push。
-
----
-
-## 关键信息速查
-
-| 项 | 值 |
-| --- | --- |
-| 仓库 | `https://github.com/Wahwayhale/dsh-connect-doubao` |
-| npm 包 | `dsh-connect-doubao` |
-| 投稿路径 | `data/plugins/Wahwayhale__dsh-connect-doubao.yml`（**双下划线**） |
-| 分类 | `model` |
-| 必需 topic | `dsh-plugin` |
-| 许可证 | MIT，`Copyright (c) 2026 Wahwayhale` |
+若需要更新市场，复核 `awesome-dsh-plugin-submission/Wahwayhale__dsh-connect-doubao.yml` 后在市场仓库单独提 PR。参见 [市场更新和排查手册](docs/RELEASE-PLAYBOOK.md)。

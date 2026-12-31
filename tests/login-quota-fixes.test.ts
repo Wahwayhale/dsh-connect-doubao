@@ -1,5 +1,5 @@
-import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs'
-import { tmpdir } from 'node:os'
+import { mkdirSync, writeFileSync } from 'node:fs'
+import { homedir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import {
@@ -24,27 +24,11 @@ const sampleCreds = {
 }
 
 describe('login & DPAPI credential fixes', () => {
-  let home = ''
-  let savedUserProfile: string | undefined
-  let savedHome: string | undefined
-
-  beforeEach(() => {
-    savedUserProfile = process.env.USERPROFILE
-    savedHome = process.env.HOME
-    home = mkdtempSync(join(tmpdir(), 'dsh-doubao-auth-fix-'))
-    process.env.USERPROFILE = home
-    process.env.HOME = home
-    invalidateCredentialCache()
-  })
-
+  const home = homedir() // Already isolated by setup-env before the plugin is imported.
+  beforeEach(() => invalidateCredentialCache())
   afterEach(() => {
     clearCredentialCache()
     invalidateRenewals()
-    if (savedUserProfile === undefined) delete process.env.USERPROFILE
-    else process.env.USERPROFILE = savedUserProfile
-    if (savedHome === undefined) delete process.env.HOME
-    else process.env.HOME = savedHome
-    rmSync(home, { recursive: true, force: true })
   })
 
   it('distinguishes a missing DPAPI file (signed_out) from a corrupt/unreadable DPAPI file (unreadable)', () => {

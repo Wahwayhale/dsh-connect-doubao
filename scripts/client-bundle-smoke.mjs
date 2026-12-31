@@ -13,8 +13,7 @@
  *
  * It also asserts the loader received the right plugin id and a factory.
  *
- * Deliberately does NOT execute the factory body: the real component needs a
- * DOM, and evaluating it here would test React rather than the packaging.
+ * Runs the factory with shell stubs and checks its exports, without rendering a DOM.
  */
 import { readFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
@@ -111,8 +110,8 @@ if (factoryError !== null) {
 
 const exported = Object.keys(exportsObject ?? {})
 console.log(`factory returned exports: ${JSON.stringify(exported)}`)
-if (!exported.includes('apply')) {
-  console.log('FAILED: the module does not export apply() — the shell would load it as a no-op')
+if (typeof exportsObject?.apply !== 'function' || typeof exportsObject?.DoubaoQuotaCard !== 'function') {
+  console.log('FAILED: the module must export apply() and DoubaoQuotaCard()')
   process.exit(1)
 }
 

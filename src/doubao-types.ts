@@ -28,20 +28,26 @@ export interface DoubaoUpstreamTelemetry {
   finishReasonChat?: string
 }
 
-/** One generated image URL produced by a turn. */
+/** One generated image produced by a turn. */
 export interface DoubaoImage {
   taskId?: string
   key?: string
   url: string
+  /** In-process only; CLI attaches the validated download non-enumerably for local delivery. */
+  readonly verifiedBytes?: Buffer
   width?: number
   height?: number
 }
 
 /** Result of one model turn handed back to the OpenAI loopback shim. */
 export interface DoubaoChatResult {
+  /** A cold or recovered upstream received the full transcript, not a cached prefix. */
+  replayedHistory?: boolean
   text: string
   model?: string
   conversationId?: string
+  /** ACP can resume a local handle before the CLI persists its real cloud ID. */
+  localConversationId?: true
   messageId?: string
   reasoningText?: string
   thinking: boolean
@@ -97,7 +103,7 @@ export interface ChatRequestOptions {
   /** Image-generation capability alias (`imageGen` for `image-gen` model). */
   skill?: DoubaoSkillName
   /** Reasoning effort mapped to CLI `--effort` and clamped per model. */
-  reasoningLevel?: 'low' | 'mid' | 'high' | 'xhigh' | 'max'
+  reasoningLevel?: 'none' | 'minimal' | 'low' | 'mid' | 'high' | 'xhigh' | 'max'
   /** Declared DSH tools for prompt-emulated tool calling. */
   declaredTools?: readonly InboundTool[]
   /** Full-transcript prompt to restart a fresh thread when `--resume` fails upstream. */
@@ -115,11 +121,15 @@ export interface ChatRequestOptions {
 }
 
 export interface StreamCallbacks {
+  /** An image turn can create a cloud thread even if media delivery later fails. */
+  onImageSession?: (id: string) => Promise<void>
   onText?: (delta: string) => void
   onThinking?: (delta: string) => void
   onEvent?: (event: string) => void
   /** Fired on any upstream liveness signal (tool progress, RPC updates) even when no text delta is produced. */
   onActivity?: () => void
+  /** Wait for one CLI queue entry, reported on dispatch or queued cancellation. Sum across retries. */
+  onQueueWait?: (elapsedMs: number) => void
 }
 
 export type DoubaoErrorKind =
