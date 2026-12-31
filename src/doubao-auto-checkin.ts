@@ -24,8 +24,8 @@
  * @module dsh-connect-doubao/auto-checkin
  */
 import { mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs'
-import { homedir } from 'node:os'
-import { dirname, join } from 'node:path'
+import { dirname } from 'node:path'
+import { dshHomePath } from './dsh-home.ts'
 import { doubaoSignin, type DoubaoAutoCheckinStatus } from './doubao-checkin.ts'
 
 /** First hour of the day a sign-in is attempted, Beijing time. */
@@ -74,7 +74,7 @@ function freshState(date: string): DayState {
 }
 
 export function defaultAutoCheckinStateFile(): string {
-  return join(homedir(), '.dsh', 'dsh-connect-doubao-autocheckin.json')
+  return dshHomePath('dsh-connect-doubao-autocheckin.json')
 }
 
 function loadPersistedState(file: string, today: string): DayState | undefined {

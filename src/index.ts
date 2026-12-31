@@ -118,6 +118,7 @@ export const presentationDiag: {
  */
 export const name = PLUGIN_ID
 
+export * from './dsh-home.ts'
 export * from './doubao-auth.ts'
 export * from './doubao-types.ts'
 export * from './doubao-quota.ts'

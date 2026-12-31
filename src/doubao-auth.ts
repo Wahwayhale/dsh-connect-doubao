@@ -31,9 +31,10 @@
  * @module dsh-connect-doubao/auth
  */
 import { readFileSync, writeFileSync, mkdirSync, existsSync, unlinkSync, rmSync, mkdtempSync } from 'node:fs'
-import { tmpdir, homedir } from 'node:os'
+import { tmpdir } from 'node:os'
 import { join, dirname } from 'node:path'
 import { spawnSync } from 'node:child_process'
+import { dshHomePath } from './dsh-home.ts'
 
 export interface DoubaoCredentials {
   /** Cookie pairs ready for a `Cookie:` header. */
@@ -334,7 +335,7 @@ function dpapiCall(mode: 'protect' | 'unprotect', blob: Buffer): Buffer {
 const BROWSER_CACHE_FILENAME = 'doubao-credentials-browser.dpapi'
 
 function browserCachePath(): string {
-  return join(homedir(), '.dsh', BROWSER_CACHE_FILENAME)
+  return dshHomePath(BROWSER_CACHE_FILENAME)
 }
 
 /** Seal browser-harvested cookies to disk. Throws on a DPAPI failure. */

@@ -1,6 +1,6 @@
 import { appendFileSync, mkdirSync, writeFileSync } from 'node:fs'
-import { homedir } from 'node:os'
-import { join } from 'node:path'
+import { dirname, join } from 'node:path'
+import { dshHomePath } from './dsh-home.ts'
 /**
  * Loopback shim for the Doubao route.
  *
@@ -332,7 +332,7 @@ export function imageMarkdown(images: readonly DoubaoImage[]): string {
  */
 export async function imageMarkdownLocal(images: readonly DoubaoImage[]): Promise<string> {
   if (images.length === 0) return ''
-  const dir = join(homedir(), '.dsh', 'doubao-images')
+  const dir = dshHomePath('doubao-images')
   const parts: string[] = []
   for (const [i, image] of images.entries()) {
     const fallback = `![豆包生图 ${i + 1}](${markdownSafeUrl(image.url)})`
@@ -741,7 +741,9 @@ function logRejectedToolCalls(modelId: string, reasons: readonly string[], rawLe
       rawLength,
       reasons,
     }) + '\n'
-    appendFileSync(join(homedir(), '.dsh', 'doubao-tool-reject.log'), line)
+    const logPath = dshHomePath('doubao-tool-reject.log')
+    mkdirSync(dirname(logPath), { recursive: true })
+    appendFileSync(logPath, line)
   } catch {
     /* diagnostics must never break the request */
   }
@@ -1546,7 +1548,9 @@ export function createDoubaoShim(options: DoubaoShimOptions = {}): DoubaoShim {
           + `RAW=${raw}\n${prompt.slice(0, 2000)}\n---\n`
         process.stderr.write(line)
         try {
-          appendFileSync(join(homedir(), '.dsh', 'doubao-prompt.log'), line)
+          const logPath = dshHomePath('doubao-prompt.log')
+          mkdirSync(dirname(logPath), { recursive: true })
+          appendFileSync(logPath, line)
         } catch {
           /* diagnostics must never break the request */
         }

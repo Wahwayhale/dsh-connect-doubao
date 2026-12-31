@@ -15,8 +15,8 @@
  *     (0ms added to turn duration and 0 impact on stream pacing / native TPS).
  */
 import { existsSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs'
-import { homedir } from 'node:os'
-import { dirname, join } from 'node:path'
+import { dirname } from 'node:path'
+import { dshHomePath } from './dsh-home.ts'
 import { fetchQuota, type DoubaoQuota } from './doubao-quota.ts'
 import { loadDoubaoCredentials } from './doubao-auth.ts'
 
@@ -25,7 +25,7 @@ export const POINTS_LEDGER_RETENTION_MS = 7 * 24 * 60 * 60 * 1000
 
 /** Default on-disk persistence path for the measured points ledger. */
 export function pointsLedgerFilePath(): string {
-  return join(homedir(), '.dsh', 'dsh-connect-doubao-points-ledger.json')
+  return dshHomePath('dsh-connect-doubao-points-ledger.json')
 }
 
 export interface PointsUsageEntry {
@@ -73,24 +73,43 @@ export class PointsUsageLedger {
   private readonly maxEntries: number
   private readonly retentionMs: number
   private readonly now: () => number
-  private readonly storagePath: string | undefined
+  private readonly storagePath: string | (() => string) | undefined
+  private loadedPath: string | undefined
   private seq = 0
 
   constructor(
     private readonly readRemainingPoints: () => Promise<number | undefined>,
-    options: { maxEntries?: number; retentionMs?: number; now?: () => number; storagePath?: string } = {},
+    options: { maxEntries?: number; retentionMs?: number; now?: () => number; storagePath?: string | (() => string) } = {},
   ) {
     this.maxEntries = Math.max(1, options.maxEntries ?? MAX_POINTS_LEDGER_ENTRIES)
     this.retentionMs = options.retentionMs ?? POINTS_LEDGER_RETENTION_MS
     this.now = options.now ?? (() => Date.now())
     this.storagePath = options.storagePath
-    if (this.storagePath !== undefined) this.loadFromDisk()
+    if (typeof this.storagePath === 'string') {
+      this.loadedPath = this.storagePath
+      this.loadFromDisk(this.storagePath)
+    }
   }
 
-  private loadFromDisk(): void {
-    if (this.storagePath === undefined || !existsSync(this.storagePath)) return
+  private resolveStoragePath(): string | undefined {
+    return typeof this.storagePath === 'function' ? this.storagePath() : this.storagePath
+  }
+
+  private ensureLoaded(): string | undefined {
+    const path = this.resolveStoragePath()
+    if (path === undefined) return undefined
+    if (this.loadedPath !== path) {
+      this.entries = []
+      this.loadedPath = path
+      this.loadFromDisk(path)
+    }
+    return path
+  }
+
+  private loadFromDisk(path: string): void {
+    if (!existsSync(path)) return
     try {
-      const parsed = JSON.parse(readFileSync(this.storagePath, 'utf8')) as { entries?: unknown }
+      const parsed = JSON.parse(readFileSync(path, 'utf8')) as { entries?: unknown }
       if (!Array.isArray(parsed?.entries)) return
       const cutoff = this.now() - this.retentionMs
       const loaded: PointsUsageEntry[] = []
@@ -119,13 +138,13 @@ export class PointsUsageLedger {
     }
   }
 
-  private saveToDisk(): void {
-    if (this.storagePath === undefined) return
-    const temp = `${this.storagePath}.${process.pid.toString()}.tmp`
+  private saveToDisk(path: string | undefined = this.resolveStoragePath()): void {
+    if (path === undefined) return
+    const temp = `${path}.${process.pid.toString()}.tmp`
     try {
-      mkdirSync(dirname(this.storagePath), { recursive: true })
+      mkdirSync(dirname(path), { recursive: true })
       writeFileSync(temp, `${JSON.stringify({ updatedAt: this.now(), entries: this.entries })}\n`, 'utf8')
-      renameSync(temp, this.storagePath)
+      renameSync(temp, path)
     } catch {
       try { unlinkSync(temp) } catch { /* already gone */ }
     }
@@ -175,12 +194,13 @@ export class PointsUsageLedger {
           outputTokens: Math.max(0, Math.round(stats.outputTokens)),
           durationMs: Math.max(0, Math.round(stats.durationMs)),
         }
+        const path = this.ensureLoaded()
         this.entries.unshift(entry)
         this.pruneExpired(this.now())
         if (this.entries.length > this.maxEntries) {
           this.entries.length = this.maxEntries
         }
-        this.saveToDisk()
+        this.saveToDisk(path)
       },
       discard: () => {
         discarded = true
@@ -189,11 +209,13 @@ export class PointsUsageLedger {
   }
 
   clear(): void {
+    const path = this.ensureLoaded()
     this.entries = []
-    this.saveToDisk()
+    this.saveToDisk(path)
   }
 
   view(now = this.now()): PointsUsageView {
+    this.ensureLoaded()
     this.pruneExpired(now)
     const measured = this.entries.filter((e) => e.points !== null)
     const totalMeasuredPoints = measured.reduce((sum, e) => sum + (e.points ?? 0), 0)
@@ -253,7 +275,7 @@ const defaultPointsUsageLedger = new PointsUsageLedger(async () => {
   if (!creds.ok) return undefined
   const quota = await fetchQuota({ credentials: creds })
   return remainingPointsOfQuota(quota)
-}, { storagePath: pointsLedgerFilePath() })
+}, { storagePath: pointsLedgerFilePath })
 export { defaultPointsUsageLedger as pointsUsageLedger }
 
 let activeLedger: PointsUsageLedger = defaultPointsUsageLedger

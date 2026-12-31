@@ -32,8 +32,8 @@
 import { spawn, spawnSync, type ChildProcess } from 'node:child_process'
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { createServer } from 'node:net'
-import { homedir } from 'node:os'
-import { dirname, join, win32 } from 'node:path'
+import { dirname, win32 } from 'node:path'
+import { dshHomePath } from './dsh-home.ts'
 import { CORE_AUTH_COOKIE_NAMES, REQUIRED_COOKIE_NAMES } from './doubao-auth.ts'
 
 /** Domains whose cookies belong to Doubao (the passport jar spans several). */
@@ -41,7 +41,7 @@ const DOUBAO_DOMAIN = /(^|\.)(doubao|bytedance|zijieapi)\.com$/i
 
 /** Where the dedicated Chromium profile lives. Persisted on purpose. */
 export function browserProfileDir(): string {
-  return join(homedir(), '.dsh', 'doubao-browser-profile')
+  return dshHomePath('doubao-browser-profile')
 }
 
 const DEFAULT_DEBUG_PORT = 9333
@@ -594,7 +594,7 @@ export function fingerprintFromRequest(
 
 /** Where the captured identity lives. The upstream client reads this file. */
 export function browserFingerprintPath(): string {
-  return join(homedir(), '.dsh', 'doubao-browser-fingerprint.json')
+  return dshHomePath('doubao-browser-fingerprint.json')
 }
 
 /** Persist the fingerprint where the upstream client reads it. No credentials. */

@@ -17,8 +17,8 @@
  */
 import { createHash } from 'node:crypto'
 import { copyFileSync, existsSync, mkdirSync, readdirSync, statSync, unlinkSync, writeFileSync } from 'node:fs'
-import { homedir } from 'node:os'
 import { basename, extname, join } from 'node:path'
+import { dshHomePath } from './dsh-home.ts'
 
 export type DoubaoArtifactKind = 'image' | 'video' | 'audio' | 'document' | 'web'
 
@@ -42,7 +42,7 @@ let lastSweepAt = 0
 export function artifactRootDir(): string {
   const override = process.env.DSH_DOUBAO_ARTIFACT_DIR?.trim()
   if (override !== undefined && override !== '') return override
-  return join(homedir(), '.dsh', 'doubao-artifacts')
+  return dshHomePath('doubao-artifacts')
 }
 
 interface SniffedType {

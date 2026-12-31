@@ -31,6 +31,7 @@ import { createHash } from 'node:crypto'
 import { existsSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
+import { dshHomePath } from './dsh-home.ts'
 import {
   DOUBAO_CONTEXT_WINDOW,
   DOUBAO_IMAGE_MODEL_ID,
@@ -106,7 +107,7 @@ export function resolveCliBinary(): string {
 }
 
 export function cliWorkdir(): string {
-  const dir = process.env.DSH_DOUBAO_CLI_CWD?.trim() || join(homedir(), '.dsh', 'doubao-cli-workspace')
+  const dir = process.env.DSH_DOUBAO_CLI_CWD?.trim() || dshHomePath('doubao-cli-workspace')
   mkdirSync(dir, { recursive: true })
   return resolve(dir)
 }
@@ -433,7 +434,7 @@ export function toCliModelInfoList(
 }
 
 function catalogCachePath(): string {
-  return join(homedir(), '.dsh', 'doubao-cli-models.json')
+  return dshHomePath('doubao-cli-models.json')
 }
 
 let catalogMemo: { at: number; models: DoubaoModelInfo[] } | undefined

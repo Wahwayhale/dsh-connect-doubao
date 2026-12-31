@@ -17,7 +17,7 @@ Starting with 1.0.0, the legacy `/chat/completion` Cookie transport, CDP page re
 | Channel | What it serves | How to sign in | Where credentials live |
 | --- | --- | --- | --- |
 | **Official Doubao CLI** (model path) | Chat, multi-turn continuation, prompt-emulated tools, reasoning effort, model list, Seedream images | Run `doubao login`, or click **「登录豆包 CLI」** at the **top** of the Doubao settings card | Managed by official CLI itself |
-| **Cookie session** (quota & check-in) | Quota panel, manual/automatic daily check-in, remaining points | Click **「重新登录」** at the **bottom** of the card and scan QR once in an isolated Chromium window | Cookies sealed with Windows **DPAPI** at `%USERPROFILE%\.dsh\doubao-credentials-browser.dpapi` |
+| **Cookie session** (quota & check-in) | Quota panel, manual/automatic daily check-in, remaining points | Click **「重新登录」** at the **bottom** of the card and scan QR once in an isolated Chromium window | Cookies sealed with Windows **DPAPI** at `$DSH_HOME\doubao-credentials-browser.dpapi` (defaults to `%USERPROFILE%\.dsh`) |
 
 - **Signing in to Doubao CLI alone enables chat and image generation**; missing Cookie session only disables quota/check-in features.
 - Model turns do **not** require the Doubao desktop app or a CDP debug port.

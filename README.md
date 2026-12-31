@@ -17,7 +17,7 @@
 | 通道 | 负责什么 | 怎么登录 | 鉴权/凭据落盘 |
 | --- | --- | --- | --- |
 | **官方豆包 CLI**（主通道） | 对话、多轮续聊、提示词模拟工具调用、推理强度选择、模型列表、Seedream 生图 | 终端执行 `doubao login`，或在 DSH 设置 → 豆包卡片**顶部**点「登录豆包 CLI」扫码 | 由官方 CLI 自己保管登录态 |
-| **Cookie 会话**（辅助通道） | 设置卡片额度面板、手动/自动每日签到、积分余额与消耗查询 | DSH 设置 → 豆包卡片**底部**点「重新登录」，在拉起的独立 Chromium 窗口扫码一次 | Cookie 用 Windows **DPAPI** 密封到 `%USERPROFILE%\.dsh\doubao-credentials-browser.dpapi` |
+| **Cookie 会话**（辅助通道） | 设置卡片额度面板、手动/自动每日签到、积分余额与消耗查询 | DSH 设置 → 豆包卡片**底部**点「重新登录」，在拉起的独立 Chromium 窗口扫码一次 | Cookie 用 Windows **DPAPI** 密封到 `$DSH_HOME\doubao-credentials-browser.dpapi`（默认 `%USERPROFILE%\.dsh`） |
 
 - **只登录豆包 CLI 就能正常对话和生图**；Cookie 会话没登录只影响额度面板和签到，不阻塞模型调用。
 - 对话过程**不需要**启动豆包桌面客户端，也不需要开调试端口。
@@ -41,7 +41,7 @@
 - **31 项官方在线技能与最多 10 个原生 DSH 工具**：按 7 组权限管理——创意/MediaKit/办公 3 组默认开启（`doubao_generate_image`、`doubao_generate_video`、`doubao_generate_music`、`doubao_visualize`、`doubao_mediakit`、`doubao_office_doc`），飞书套件/真实浏览器自动化/云端定时任务/礼品卡兑换 4 组默认关闭按需勾选（`doubao_lark_action`、`doubao_browser_agent`、`doubao_cron`、`doubao_redeem_gift_card`，其中礼品卡强制两步确认）。配套多模态产物落盘引擎（`src/doubao-artifacts.ts`）。
 - **4-Tab 设置控制台与三层对话框小卡片**：设置页升级为 Bento 摘要头 + 4-Tab（概览与额度 / 模型与倍率 / 能力与偏好 / 登录与运维）并注入自定义导航图标；对话框升级为 L1 积分胶囊（非豆包模型默认隐藏、可选迷你图标）+ L1b 模型窗口/读图徽章 + L2 3-Tab 悬浮小卡片（Pin、卡内签到、2×3 方案 A 防重复填入快捷模板、动态 ACP 指令与云端会话摘要）+ L3 条件上下文条（任务中止/Plan 审批/Goal 终止/余额告急）。
 - **跨设备云端会话与 CLI 守护服务运维**：支持云端会话列表、Markdown 摘要导出插入、重命名、删除及 Plan/Goal 审批；支持后台服务启停重启与一键健康诊断。
-- **安全与持久化加固**：全路由升级 DSH 0.4 `auth: 'required'` 与 `ctx.connection.admit` 软准入守卫；积分账本持久化 7 天 / 300 条（`~/.dsh/dsh-connect-doubao-points-ledger.json`）；签到补齐 `msToken` / `web_tab_id`，识别 `710010702`（`client_required`）并收敛失败详情为纯数字错误码。
+- **安全与持久化加固**：全路由升级 DSH 0.4 `auth: 'required'` 与 `ctx.connection.admit` 软准入守卫；积分账本持久化 7 天 / 300 条（`$DSH_HOME/dsh-connect-doubao-points-ledger.json`，默认 `~/.dsh/`）；签到补齐 `msToken` / `web_tab_id`，识别 `710010702`（`client_required`）并收敛失败详情为纯数字错误码。
 
 ### 对话、工具与速度
 - **官方 CLI 模型目录与逐模型推理档位**：从 `doubao model list --json` 拉取模型清单与各模型声明的 `efforts`（如 `low/medium/high/xhigh/max`），选择器只提供该模型真正支持的档位。包含豆包系模型以及 `person-*` 第三方模型（DeepSeek、Kimi、Qwen、GLM、MiniMax 等，具体以账号菜单为准）。
