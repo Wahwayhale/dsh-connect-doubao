@@ -162,7 +162,7 @@ After installing, open **Settings → 豆包**:
 | `extraSkillDirs` | `[]` | Extra local `--skill-dir` paths forwarded to Doubao CLI |
 | `acpDefaultMode` | `"default"` | Default ACP execution mode (`default` or `plan`) |
 
-Environment variables: `DSH_HOME` (data directory, defaults to `~/.dsh`), `DSH_DOUBAO_CLI_BIN` (CLI binary path), `DSH_DOUBAO_CLI_CWD` (isolated workspace dir), `DSH_DOUBAO_PROFILE` (profile dir override), `DSH_DOUBAO_DEBUG_PROMPT=1` / `DSH_DOUBAO_DEBUG_PLAN=1` (local prompt-length diagnostics).
+Environment variables: `DSH_HOME` (data directory, defaults to `~/.dsh`), `DSH_DOUBAO_CLI_BIN` (CLI binary path), `DSH_DOUBAO_CLI_CWD` (isolated workspace dir), `DSH_DOUBAO_PROFILE` (profile dir override), `DSH_DOUBAO_DEBUG_PROMPT=1` / `DSH_DOUBAO_DEBUG_PLAN=1` (local prompt-length diagnostics). Set `DSH_DOUBAO_DIAGNOSTICS=1` to append opt-in structured diagnostics (counts, reason codes and window numbers only — never prompts, tool arguments, credentials, paths or raw upstream messages) to `$DSH_HOME/doubao-diagnostics.log`; off by default with no behavior change.
 
 | Timeout variable | Default | Set to `0` to disable |
 | --- | --- | --- |

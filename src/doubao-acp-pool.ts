@@ -35,6 +35,7 @@ import { CliFrameReader, isRunCodeNotFound, ptcReplyText, PtcStderr, ptcUnavaila
 import { isPtcToolSet } from './doubao-tools.ts'
 import { buildSkillDirArgs } from './doubao-skill-dirs.ts'
 import { DoubaoUpstreamError } from './doubao-types.ts'
+import { emitDiagnostic } from './doubao-diagnostics.ts'
 
 export const ACP_POOL_MAX_SESSIONS = 8
 export const ACP_SESSION_IDLE_TTL_MS = 60 * 60 * 1000
@@ -305,7 +306,7 @@ export class DoubaoAcpPool {
     for (const s of [...this.sessions.values()]) {
       if (!forceAll && s.busy) continue
       s.closingForReplace = true
-      this.retireSession(s)
+      this.retireSession(s, true, undefined, 'reset')
       retired += 1
     }
     return retired
@@ -365,8 +366,9 @@ export class DoubaoAcpPool {
     session.pending.clear()
   }
 
-  private retireSession(session: PoolSession, killChild = true, error?: Error): void {
+  private retireSession(session: PoolSession, killChild = true, error?: Error, reason = 'unknown'): void {
     if (session.closed) return
+    emitDiagnostic('session-retired', { reason, busy: session.busy })
     session.closed = true
     session.detachProcess?.()
     this.rejectAllPending(session, error ?? new DoubaoUpstreamError('ACP 会话已关闭', undefined, false, { kind: 'network', transport: true }))
@@ -569,7 +571,7 @@ export class DoubaoAcpPool {
     session.child.stdout?.on('data', (chunk: Buffer) => {
       if (session.closed) return
       session.frames.push(chunk, onLine)
-      if (session.frames.error) this.retireSession(session, true, session.frames.error)
+      if (session.frames.error) this.retireSession(session, true, session.frames.error, 'protocol-error')
       else if (session.frames.hasPartial) {
         // A large update may span several idle windows before its newline.
         // These heartbeats never extend an individual tool's deadline.
@@ -594,7 +596,7 @@ export class DoubaoAcpPool {
         { kind: 'network', transport: true },
       )
       // An error (including EPIPE) need not mean the child actually exited.
-      this.retireSession(session, reason === 'error', err)
+      this.retireSession(session, reason === 'error', err, reason === 'error' ? 'process-error' : 'process-exit')
     }
     session.child.stdin?.on('error', () => { if (!session.exited) onDead('error') })
     session.child.on('error', () => onDead('error'))
@@ -616,11 +618,11 @@ export class DoubaoAcpPool {
     const now = Date.now()
     for (const s of [...this.sessions.values()]) {
       if (s.closed || s.child.exitCode !== null || s.child.signalCode !== null) {
-        this.retireSession(s)
+        this.retireSession(s, true, undefined, 'process-exit')
         continue
       }
       if (!s.busy && now - s.lastUsedAt > this.idleTtlMs) {
-        this.retireSession(s)
+        this.retireSession(s, true, undefined, 'idle-ttl')
       }
     }
   }
@@ -633,7 +635,7 @@ export class DoubaoAcpPool {
         if (oldest === undefined || s.lastUsedAt < oldest.lastUsedAt) oldest = s
       }
       if (oldest === undefined) return // Every session busy: allow temporary overflow.
-      this.retireSession(oldest)
+      this.retireSession(oldest, true, undefined, 'lru-full')
     }
   }
 
@@ -762,8 +764,9 @@ export class DoubaoAcpPool {
     // turn with changed directories has to rebuild its full context.
     const skillArgs = buildSkillDirArgs(this.deps.extraSkillDirs?.())
     const existing = this.sessions.get(key)
-    if (existing !== undefined && existing.skillArgs.length === skillArgs.length
-      && existing.skillArgs.every((arg, i) => arg === skillArgs[i]) && !existing.busy && this.isReusable(existing) && options.continueConversation === true
+    const skillArgsChanged = existing !== undefined && (existing.skillArgs.length !== skillArgs.length
+      || !existing.skillArgs.every((arg, i) => arg === skillArgs[i]))
+    if (existing !== undefined && !skillArgsChanged && !existing.busy && this.isReusable(existing) && options.continueConversation === true
       && (options.conversationId === undefined || options.conversationId === (existing.conversationId ?? existing.acpSessionId))) {
       // Keep LRU ordering fresh: re-insert.
       this.sessions.delete(key)
@@ -774,7 +777,13 @@ export class DoubaoAcpPool {
       // Either dead, busy on another turn, or caller says this is a NEW conversation
       // (e.g. after DSH compaction): retire old warm session so we never mix histories.
       existing.closingForReplace = true
-      this.retireSession(existing)
+      const reason = existing.busy ? 'busy'
+        : skillArgsChanged ? 'skill-dirs-changed'
+          : !this.isReusable(existing) ? 'process-exit'
+            : options.continueConversation !== true ? 'new-conversation'
+              : options.conversationId !== undefined && options.conversationId !== (existing.conversationId ?? existing.acpSessionId) ? 'conversation-mismatch'
+                : 'replace'
+      this.retireSession(existing, true, undefined, reason)
     }
 
     return { session: this.spawnSession(key, skillArgs), warm: false }
@@ -798,7 +807,7 @@ export class DoubaoAcpPool {
         timeout.reject(error)
         s.activeTurn = undefined
         this.sendNotification(s, 'session/cancel', { sessionId: s.acpSessionId })
-        this.retireSession(s)
+        this.retireSession(s, true, undefined, 'timeout')
       }
       const turn: ActiveTurnState = {
         ptc: isPtcToolSet(options.declaredTools)
@@ -823,7 +832,7 @@ export class DoubaoAcpPool {
       const onAbort = (): void => {
         // No prompt exists to cancel during initialize/new/configuration.
         if (!s.activeTurn || s.exited) {
-          this.retireSession(s)
+          this.retireSession(s, true, undefined, 'abort')
           return
         }
         s.activeTurn = undefined
@@ -832,7 +841,7 @@ export class DoubaoAcpPool {
         if (maxTimer !== undefined) clearTimeout(maxTimer)
         this.sendNotification(s, 'session/cancel', { sessionId: s.acpSessionId })
         abortGraceTimer = setTimeout(() => {
-          if (!s.closed) this.retireSession(s)
+          if (!s.closed) this.retireSession(s, true, undefined, 'abort')
         }, ACP_ABORT_GRACE_MS)
         abortGraceTimer.unref?.()
       }
@@ -912,7 +921,7 @@ export class DoubaoAcpPool {
       } catch (error) {
         // A failed prompt may already have mutated the child, even if no text
         // arrived. Never resume it after cancellation or a successful -p replay.
-        this.retireSession(s)
+        this.retireSession(s, true, undefined, 'turn-error')
         if (signal.aborted || s.closingForReplace) throw abortError()
         // This also covers oversized handshake/config replies before activeTurn exists.
         if (s.frames.error) {
@@ -944,7 +953,7 @@ export class DoubaoAcpPool {
     this.shutdown.abort()
     for (const s of [...this.sessions.values()]) {
       s.closingForReplace = true
-      this.retireSession(s)
+      this.retireSession(s, true, undefined, 'dispose')
     }
     this.sessions.clear()
     if (typeof process !== 'undefined' && typeof process.removeListener === 'function') {

@@ -2,6 +2,7 @@
 import { existsSync, mkdirSync, readFileSync, unlinkSync, writeFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { dshHomePath } from './dsh-home.ts'
+import { emitDiagnostic } from './doubao-diagnostics.ts'
 import {
   DOUBAO_IMAGE_MODEL_ID,
   FALLBACK_CLI_MODELS,
@@ -59,10 +60,15 @@ export function rateFromTagList(tagList: unknown): DoubaoModelRate | undefined {
 
 function readUpstreamMenuMeta(): { windowMap: Record<string, number>; rateMap: Record<string, DoubaoModelRate> } {
   if (upstreamMenuMemo !== undefined && Date.now() - upstreamMenuMemo.at < 60_000) {
+    // Memo hit: no disk read happened, so no `menu-preferences` event. Emitting
+    // again on every catalog lookup would flood the diagnostics log.
     return { windowMap: upstreamMenuMemo.windowMap, rateMap: upstreamMenuMemo.rateMap }
   }
   const windowMap: Record<string, number> = {}
   const rateMap: Record<string, DoubaoModelRate> = {}
+  // True only after a `frontend-request-cache` was read from a Preferences file
+  // and parsed as an object; a file that merely exists does not count.
+  let found = false
   type MenuItem = { model_item_key?: unknown; model_extra_params?: unknown; tag_list?: unknown }
   const readItem = (item: MenuItem): void => {
     const key = typeof item?.model_item_key === 'string' ? item.model_item_key : ''
@@ -91,7 +97,10 @@ function readUpstreamMenuMeta(): { windowMap: Record<string, number>; rateMap: R
         }
         const rawCache = prefs.saman?.local_storage_for_web?.['frontend-request-cache']
         if (typeof rawCache !== 'string') continue
-        const cache = JSON.parse(rawCache) as Record<string, { data?: { modeSelectData?: { menuConfV2?: unknown } } }>
+        const parsedCache: unknown = JSON.parse(rawCache)
+        if (parsedCache === null || typeof parsedCache !== 'object' || Array.isArray(parsedCache)) continue
+        found = true
+        const cache = parsedCache as Record<string, { data?: { modeSelectData?: { menuConfV2?: unknown } } }>
         for (const cacheKey of Object.keys(cache)) {
           if (!cacheKey.includes('BriefListRequestCache')) continue
           const mc = cache[cacheKey]?.data?.modeSelectData?.menuConfV2 as {
@@ -107,6 +116,10 @@ function readUpstreamMenuMeta(): { windowMap: Record<string, number>; rateMap: R
       } catch { /* next candidate */ }
     }
   }
+  const windows = Object.keys(windowMap).length
+  const rates = Object.keys(rateMap).length
+  // Only a real disk read reaches here; never log paths or raw cache contents.
+  emitDiagnostic('menu-preferences', { found, windows, rates, fallback: windows === 0 && rates === 0 })
   upstreamMenuMemo = { at: Date.now(), windowMap, rateMap }
   return { windowMap, rateMap }
 }

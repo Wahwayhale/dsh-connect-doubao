@@ -32,6 +32,7 @@ import { resolve } from 'node:path'
 import { setTimeout as delay } from 'node:timers/promises'
 import { ACP_POOL_MAX_SESSIONS, ACP_SESSION_IDLE_TTL_MS, DoubaoAcpPool, type AcpChatCallOptions, type AcpPoolStatusView } from './doubao-acp-pool.ts'
 import type { DoubaoCredentials } from './doubao-auth.ts'
+import { emitDiagnostic } from './doubao-diagnostics.ts'
 import { DOUBAO_IMAGE_MODEL_ID } from './doubao-catalog.ts'
 import { isImageTextModelId } from './shared/settings.ts'
 import { runCliImageTurn } from './doubao-cli-images.ts'
@@ -173,6 +174,29 @@ function cliToolNote(hasImages: boolean): string {
 
 function isTimeoutOrCancellation(message: string): boolean {
   return /timeout|timed ?out|cancell?ed|aborted|超时|已取消/i.test(message)
+}
+
+function isTimeoutMessage(message: string): boolean {
+  return /timeout|timed ?out|超时/i.test(message)
+}
+
+/**
+ * Coarse reason code for an ACP failure that fell back to `-p`.
+ * Only fixed codes leave this function: never the raw upstream message.
+ */
+export function classifyAcpFallbackReason(error: unknown): string {
+  if (error instanceof DoubaoUpstreamError) {
+    if (error.local) return 'local'
+    if (isTimeoutMessage(error.message)) return 'upstream-timeout'
+    if (error.kindHint !== undefined) return error.kindHint
+    if (error.transport) return 'transport'
+    return 'upstream'
+  }
+  if (error instanceof Error) {
+    if (error.name === 'TimeoutError' || isTimeoutMessage(error.message)) return 'timeout'
+    return 'error'
+  }
+  return 'error'
 }
 
 type SpawnFn = typeof spawn
@@ -350,6 +374,7 @@ async function runCliChat(
       // ACP failed before producing output or calling a tool: fall through to `-p` on a clean new
       // thread (never `--resume` a thread that ACP may have already submitted to).
       fellBackFromAcp = true
+      emitDiagnostic('acp-fallback', { reason: classifyAcpFallbackReason(error) })
     }
   }
 
@@ -376,6 +401,7 @@ async function runCliChat(
   let replayedHistory = fellBackFromAcp && fallbackPrompt !== undefined
   try {
     if (fellBackFromAcp) {
+      if (replayedHistory) emitDiagnostic('history-replay', { reason: 'acp-fallback' })
       result = await executeOnce(undefined, fallbackPrompt ?? basePrompt)
     } else {
       result = await executeOnce(resumeId, basePrompt)
@@ -385,6 +411,7 @@ async function runCliChat(
         && !(ptc && isRunCodeNotFound(result.errorText))
         && isDeadCliConversation(result.errorText) && !isTimeoutOrCancellation(result.errorText)) {
         replayedHistory = true
+        emitDiagnostic('history-replay', { reason: 'dead-conversation' })
         result = await executeOnce(undefined, fallbackPrompt)
       }
     }
