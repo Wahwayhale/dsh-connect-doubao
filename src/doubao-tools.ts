@@ -48,6 +48,24 @@ export function isPtcToolSet(tools: readonly InboundTool[] | undefined): boolean
   return tools?.length === 1 && tools[0]?.type === 'function' && tools[0].function?.name === 'run_code'
 }
 
+/**
+ * Tools whose result carries images cannot work through the text-only shim:
+ * `buildPrompt` flattens every message to text and only stages image blocks to
+ * disk with a note, so calling one of these only returns file metadata to the
+ * model and it never sees the picture. Offering them in the emulated contract
+ * makes the model retry them instead of reading the staged file with the CLI's
+ * own Read tool (see `formatImageNote`). Keep them out of the emulated set.
+ */
+const IMAGE_RESULT_TOOL_NAMES = new Set(['read_image', 'view_image', 'read_media'])
+
+export function emulatedToolsForCli(tools: readonly InboundTool[] | undefined): InboundTool[] {
+  if (!Array.isArray(tools)) return []
+  return tools.filter((tool) => {
+    const name = tool.type === 'function' ? tool.function?.name : undefined
+    return typeof name !== 'string' || !IMAGE_RESULT_TOOL_NAMES.has(name)
+  })
+}
+
 /** Also sent on warm turns: the SDK and the full schema are already in the thread. */
 export const PTC_TOOL_NOTE = [
   '', '',
