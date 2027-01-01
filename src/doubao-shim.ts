@@ -72,6 +72,7 @@ import {
 } from './doubao-catalog.ts'
 import {
   buildToolContract,
+  emulatedToolsForCli,
   isPtcToolSet,
   PTC_TOOL_NOTE,
   parseToolCalls,
@@ -1047,9 +1048,15 @@ export function createDoubaoShim(options: DoubaoShimOptions = {}): DoubaoShim {
       const outgoing = isContinuationTurn ? delta : (parsed.messages ?? [])
       // The tool contract is appended to the prompt, so it has to be known before
       // the transcript is fitted under the byte ceiling.
-      const emulate = !imageModel && emulationOn() && (parsed.tools?.length ?? 0) > 0
-      const ptc = emulate && isPtcToolSet(parsed.tools)
-      const emulatedContractText = emulate ? buildToolContract(parsed.tools ?? []) : ''
+      // read_image & co. return image blocks that cannot cross the text-only
+      // shim intact: their results become text plus a staged-file note, so the
+      // model never sees the pixels and keeps calling them. Leave them out of
+      // the emulated contract; attached images are read with the CLI's own
+      // Read tool (see formatImageNote).
+      const emulatedTools = emulatedToolsForCli(parsed.tools)
+      const emulate = !imageModel && emulationOn() && emulatedTools.length > 0
+      const ptc = emulate && isPtcToolSet(emulatedTools)
+      const emulatedContractText = emulate ? buildToolContract(emulatedTools) : ''
       const contractHash = emulate ? contractHashOf(emulatedContractText) : undefined
       // Send the full tool schema contract only on a new thread, or when the
       // tool set changed since this thread last received a contract. Otherwise
@@ -1092,7 +1099,7 @@ export function createDoubaoShim(options: DoubaoShimOptions = {}): DoubaoShim {
       const prompt = includeContract || ptc
         ? `${promptBody}${sentContractText}`
         : emulate
-          ? `${promptBody}${buildToolContinuationNote(parsed.tools)}`
+          ? `${promptBody}${buildToolContinuationNote(emulatedTools)}`
           : promptBody
       // Full-transcript prompt for the CLI upstream to restart on a dead --resume id
       // or evicted ACP session. Slim stale oversized tool outputs so one rebuild
@@ -1138,7 +1145,7 @@ export function createDoubaoShim(options: DoubaoShimOptions = {}): DoubaoShim {
         // the upstream turn keeps running to completion after everyone left.
         signal,
         // Disabled emulation must also disable the CLI contract and PTC diagnostics.
-        ...emulate && parsed.tools ? { declaredTools: parsed.tools } : {},
+        ...emulate && emulatedTools.length > 0 ? { declaredTools: emulatedTools } : {},
         ...isContinuationTurn ? { conversationId: known.conversationId, continueConversation: true } : {},
         ...isContinuationTurn && fallbackPrompt !== undefined ? { fallbackPrompt } : {},
         ...sessionKey !== undefined ? { sessionKey } : {},
@@ -1204,7 +1211,7 @@ export function createDoubaoShim(options: DoubaoShimOptions = {}): DoubaoShim {
       const cachedPrefixMessages = isContinuationTurn && known !== undefined ? known.messageCount : 0
 
       const stream = parsed.stream === false ? undefined : openCompletionStream(
-        res, sent.id, signal, emulate ? parsed.tools : undefined, SSE_HEARTBEAT_INTERVAL_MS,
+        res, sent.id, signal, emulate ? emulatedTools : undefined, SSE_HEARTBEAT_INTERVAL_MS,
       )
       const startedAt = Date.now()
       try {
@@ -1218,7 +1225,7 @@ export function createDoubaoShim(options: DoubaoShimOptions = {}): DoubaoShim {
         // Only the complete reply can authorize execution. The live filter
         // merely hid potential fences; the same parser serves both formats.
         const rawText = result.text || stream?.rawText() || ptcJsonText
-        const parsedCalls = emulate ? parseToolCalls(rawText, parsed.tools ?? [], undefined, result.toolCalls) : undefined
+        const parsedCalls = emulate ? parseToolCalls(rawText, emulatedTools, undefined, result.toolCalls) : undefined
         if (parsedCalls?.rejectedCalls) {
           logRejectedToolCalls(sent.id, parsedCalls.rejectionReasons ?? [], rawText.length)
         }
@@ -1227,11 +1234,11 @@ export function createDoubaoShim(options: DoubaoShimOptions = {}): DoubaoShim {
         // Decide only after the complete tool pass and SSE reconciliation. A
         // recovered call must never be accompanied by a suggestion to retry it.
         const prose = stream?.reconcileText(answer) ?? answer
-        const visible = ptc && !calls.length ? ptcReplyText(prose, parsed.tools, isRunCodeNotFound(answer)) : prose
+        const visible = ptc && !calls.length ? ptcReplyText(prose, emulatedTools, isRunCodeNotFound(answer)) : prose
         const reasoning = stream?.reconcileReasoning(result.reasoningText ?? '') ?? result.reasoningText ?? ''
         const usageFor = (answerText: string) => resolveChatUsage({
           messages: parsed.messages ?? [],
-          ...(parsed.tools !== undefined ? { tools: parsed.tools } : {}),
+          ...(parsed.tools !== undefined ? { tools: emulate ? emulatedTools : parsed.tools } : {}),
           emulatedContractText: result.replayedHistory ? emulatedContractText : sentContractText,
           cachedPrefixMessages: result.replayedHistory ? 0 : cachedPrefixMessages,
           answerText,

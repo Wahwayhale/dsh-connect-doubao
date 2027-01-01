@@ -306,8 +306,9 @@ export function formatImageNote(paths: readonly string[]): string {
   if (paths.length === 0) return ''
   const list = paths.map((p, i) => `${i + 1}. ${p}`).join('\n')
   return (
-    `[用户附带了 ${paths.length} 张图片附件（已保存为本地图片文件）。` +
-    '请务必先使用 Read 工具逐个读取下列图片文件查看画面内容，再结合图片内容回答；不要在未读图的情况下猜测图片内容：\n' +
+    `[本条消息附带了 ${paths.length} 张图片（已保存为本地暂存文件）。` +
+    '查看画面请直接调用你（豆包 CLI）自带的 Read 工具逐个读取下列文件，不要输出 doubao-tool 围栏，也不要调用 DSH 的 read_image 等工具来读图——经 DSH 工具回传的图片在桥接层只会变成文字。' +
+    '读完后结合画面内容回答，不要在未读图的情况下猜测图片内容：\n' +
     `${list}]`
   )
 }
