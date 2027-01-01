@@ -142,6 +142,52 @@ describe('parseToolCalls', () => {
     expect(out.text).not.toContain('doubao-tool')
   })
 
+  it('recovers a bare doubao-tool marker written without the opening backticks', () => {
+    const prose = '我先读一下文件。'
+    for (const tail of ['\n```\n', '\n```', '\n', '']) {
+      const reply = prose + '\n\ndoubao-tool\n{"name":"read_file","arguments":{"path":"a.txt"}}' + tail
+      const out = parseToolCalls(reply, tools)
+      expect(out.rejectedCalls).toBe(false)
+      expect(out.calls).toHaveLength(1)
+      expect(out.calls[0].name).toBe('read_file')
+      expect(out.calls[0].arguments).toBe('{"path":"a.txt"}')
+      expect(out.text).toBe(prose)
+    }
+  })
+
+  it('recovers a bare marker with an array or OpenAI function wrapper', () => {
+    const reply = 'doing\n\ndoubao-tool\n[{"name":"read_file","arguments":{"path":"a"}},{"type":"function","function":{"name":"write_file","arguments":{"path":"b"}}}]\n```\n'
+    const out = parseToolCalls(reply, tools)
+    expect(out.calls.map(c => c.name)).toEqual(['read_file', 'write_file'])
+    expect(out.text).toBe('doing')
+  })
+
+  it('still rejects a malformed payload after a bare marker with a clear reason', () => {
+    const out = parseToolCalls('结论如下\n\ndoubao-tool\n{name: 缺引号}\n```', tools)
+    expect(out.calls).toEqual([])
+    expect(out.rejectedCalls).toBe(true)
+    expect(out.text).toContain('结论如下')
+    expect(out.text).toContain('工具调用未执行')
+    expect(out.text).not.toContain('doubao-tool')
+  })
+
+  it('does not treat inline mentions or four-tick examples as bare calls', () => {
+    const inline = '请按 doubao-tool\n{"name":"read_file","arguments":{"path":"a"}} 的说明检查。'
+    expect(parseToolCalls(inline, tools).calls).toEqual([])
+    const indented = '  doubao-tool\n{"name":"read_file","arguments":{"path":"a"}}\n```'
+    expect(parseToolCalls(indented, tools).calls).toHaveLength(1)
+    const fourTicks = '````doubao-tool\n{"name":"read_file","arguments":{"path":"a"}}\n````'
+    expect(parseToolCalls(fourTicks, tools).calls).toEqual([])
+  })
+
+  it('tolerates a stray closing fence at the tail of an explicit fence body', () => {
+    const reply = 'done\n\n```doubao-tool\n{"name":"read_file","arguments":{"path":"a.txt"}}\n````\n```'
+    const out = parseToolCalls(reply, tools)
+    expect(out.rejectedCalls).toBe(false)
+    expect(out.calls).toHaveLength(1)
+    expect(out.text).toBe('done')
+  })
+
   it('keeps normal prose untouched', () => {
     const out = parseToolCalls('这就是答案，没有工具调用。', tools)
     expect(out.calls).toEqual([])
