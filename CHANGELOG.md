@@ -4,6 +4,29 @@
 
 ---
 
+## 3.1.0 — 2027-01-01
+
+> **图片附件读图与工具调用恢复增强版**：吸收社区 [#76](https://github.com/Wahwayhale/dsh-connect-doubao/pull/76) 与 [#77](https://github.com/Wahwayhale/dsh-connect-doubao/pull/77)（感谢 [@IosephusChen](https://github.com/IosephusChen)）并补齐边界修复。开启工具模拟发送图片时不再陷入 `read_image` 死循环，同时保留项目工作区读图与第三方视觉插件；模型漏写 `doubao-tool` 开围栏反引号或尾部多出闭合围栏时也可稳定恢复且不破坏正文与流式输出。`engines.dsh` 与 `peerDependencies` 兼容范围保持不变。
+
+### 图片附件与工作区读图
+
+- **明确指引 CLI 自带 `Read` 读暂存图（`src/doubao-image-input.ts`、`src/doubao-cli-upstream.ts`）**：`formatImageNote` 与 `cliToolNote` 明确要求对已暂存或随消息附带的图片直接调用豆包 CLI 自带的 `Read` 工具读取，不再通过 `doubao-tool` 围栏或重复调用 DSH `read_image`；同时保留通过 DSH `read_image` 读取用户项目工作区图片、待结果暂存后再用 CLI `Read` 查看的两跳路径。
+- **精准拦截暂存图死循环，保留工作区与第三方插件工具（`src/doubao-tools.ts`、`src/doubao-shim.ts`）**：保留 `read_image`、`view_image` 与 `read_media` 在工具契约中的正常声明（不误伤 `dsh-eyes` 等第三方视觉插件，也不会把 `[run_code, read_image]` 误判为 PTC 或影响用量统计）；在 `parseToolCalls` 解析阶段仅拦截指向插件暂存目录（含绝对路径、`file://`、`uploads/...`、24 位哈希暂存名）或当前内联图片 `Normalized copy` 路径的冗余 `read_image` / `read_media` 调用，并返回直接指向 CLI `Read` 的提示。已卸载（offloaded）的历史图片与项目工作区图片仍可正常调用 `read_image`。
+
+### 模拟工具调用恢复与流式过滤加固
+
+- **恢复裸 `doubao-tool` 标记与尾部多余围栏（`src/doubao-tools.ts`、`src/doubao-cli-transport.ts`）**：`parseToolCalls` 支持识别行首省略开围栏反引号的 `doubao-tool` + JSON 对象/数组调用（有无结尾 ```` ``` ```` 均可）；`parseCallJsonList` 容忍显式围栏体尾部多出的一行闭合反引号（如 `JSON + "\n````"`）。`ptcReplyText` 同步识别无反引号的裸 `run_code` 恢复调用。
+- **流式过滤与 Markdown 代码块边界修复**：
+  - `incompleteBareToolStart` 兼容行尾 `\r`，修复 Windows CRLF（`\r\n`）在 `\r` 与 `\n` 之间切分或逐字符流式输出时泄漏 `doubao-tool` 与工具 JSON 的问题；
+  - `findNextBareToolFence` 仅消费紧随 JSON 之后的独立闭合围栏，不再误吞后续 Markdown 代码块（如 ```` ```ts ````、```` ```json ```` 或下一段代码块）的开头反引号；
+  - `findBareToolOpen` 完整解析时跳过外层 ```` ``` ```` / ```` ```` ```` / `~~~` 代码块及行内紧贴代码块内的示例，避免普通说明文档里的 `doubao-tool` 被误执行；`findJsonValueEnd` 同步跳过 `//` 与 `/* */` 注释。
+
+### 验证
+
+- 新增并更新 `tests/image-tool-read.test.ts`、`tests/tools.test.ts`、`tests/incremental-stream.test.ts` 与 `tests/ptc.test.ts` 回归用例；Windows x64 下 `npm run check:release -- --strict-git` 全项通过（**66 个测试文件 / 1096 条测试通过**，388 键中英双语校验、DSH 0.3 / 0.4 兼容与打包安装验证均通过）。
+
+---
+
 ## 3.0.0 — 2026-12-31
 
 > **架构大重构**：把 CLI 通信、对话与工具处理、图片交付、积分计量和设置页拆成独立模块。对用户最直接的变化是：开启工具模拟也能边生成边读，取消排队不会打断其他对话，图片工具只有在拿到新图后才报告成功。
