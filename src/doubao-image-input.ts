@@ -301,13 +301,45 @@ export function collectImageReferences(content: unknown, dir: string = imageUplo
   return combined
 }
 
+/**
+ * Extract DSH `Normalized copy (read-only...): "..."` paths from a message that
+ * already carries inline image blocks (and is therefore staged to `uploads/`).
+ * Offloaded messages (no inline image blocks) are skipped so `read_image` can
+ * still recover them on demand.
+ */
+export function extractAttachedReadonlyImagePaths(content: unknown): string[] {
+  if (!hasImageBlocks(content) || !Array.isArray(content)) return []
+  const paths: string[] = []
+  const seen = new Set<string>()
+  const re = /Normalized copy \(read-only[^)]*\):\s*("(?:\\.|[^"\\])+")/g
+  for (const block of content) {
+    if (block === null || typeof block !== 'object') continue
+    const text = (block as { text?: unknown }).text
+    if (typeof text !== 'string' || !text.includes('Normalized copy')) continue
+    re.lastIndex = 0
+    let match: RegExpExecArray | null
+    while ((match = re.exec(text)) !== null) {
+      try {
+        const parsed: unknown = JSON.parse(match[1]!)
+        if (typeof parsed === 'string' && parsed.trim() !== '' && !seen.has(parsed)) {
+          seen.add(parsed)
+          paths.push(parsed)
+        }
+      } catch {
+        /* ignore malformed quoted path */
+      }
+    }
+  }
+  return paths
+}
+
 /** Instruction appended to a message that carries images so Doubao CLI reads them. */
 export function formatImageNote(paths: readonly string[]): string {
   if (paths.length === 0) return ''
   const list = paths.map((p, i) => `${i + 1}. ${p}`).join('\n')
   return (
     `[本条消息附带了 ${paths.length} 张图片（已保存为本地暂存文件）。` +
-    '查看画面请直接调用你（豆包 CLI）自带的 Read 工具逐个读取下列文件，不要输出 doubao-tool 围栏，也不要调用 DSH 的 read_image 等工具来读图——经 DSH 工具回传的图片在桥接层只会变成文字。' +
+    '查看画面请直接调用你（豆包 CLI）自带的 Read 工具逐个读取下列暂存文件，不要输出 doubao-tool 围栏，也不要把下列暂存路径或已附带图片传给 DSH 的 read_image。' +
     '读完后结合画面内容回答，不要在未读图的情况下猜测图片内容：\n' +
     `${list}]`
   )

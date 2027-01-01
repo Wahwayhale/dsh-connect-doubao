@@ -248,3 +248,11 @@ it('adds the PTC protocol exactly once and never infers it from history or mixed
   expect(acp.mock.calls[4]![0]).not.toContain('fixture SDK')
   expect(acp.mock.calls[4]![1].fallbackPrompt).toContain('fixture SDK')
 })
+
+it('suppresses the PTC failure hint when a bare doubao-tool run_code call without backticks recovers', async () => {
+  const bareCall = `doubao-tool\n${JSON.stringify({ name: 'run_code', arguments: args })}`
+  __setAcpChatImplForTests(async () => reply(`${diagnostic}\n\n${bareCall}`))
+  const result = await cliChat('recover-bare', options)
+  expect(result.text).not.toContain('standard')
+  expect(result.text).toContain('doubao-tool')
+})

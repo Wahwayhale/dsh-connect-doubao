@@ -22,6 +22,9 @@
  * @module dsh-connect-doubao/tools
  */
 
+import { basename, dirname, isAbsolute, resolve, sep } from 'node:path'
+import { fileURLToPath } from 'node:url'
+
 /** One inbound OpenAI tool definition, as pi-ai sends it. */
 export interface InboundTool {
   type?: string
@@ -48,22 +51,85 @@ export function isPtcToolSet(tools: readonly InboundTool[] | undefined): boolean
   return tools?.length === 1 && tools[0]?.type === 'function' && tools[0].function?.name === 'run_code'
 }
 
-/**
- * Tools whose result carries images cannot work through the text-only shim:
- * `buildPrompt` flattens every message to text and only stages image blocks to
- * disk with a note, so calling one of these only returns file metadata to the
- * model and it never sees the picture. Offering them in the emulated contract
- * makes the model retry them instead of reading the staged file with the CLI's
- * own Read tool (see `formatImageNote`). Keep them out of the emulated set.
- */
-const IMAGE_RESULT_TOOL_NAMES = new Set(['read_image', 'view_image', 'read_media'])
+/** Extra request context for guarding against redundant staged-image loops. */
+export interface ParseToolCallsOptions {
+  /** Local upload dir where inbound/tool images are staged for CLI's `Read`. */
+  stagedImageDir?: string
+  /** DSH `Normalized copy` paths already carried inline and staged this turn. */
+  stagedAttachmentPaths?: readonly string[]
+}
 
-export function emulatedToolsForCli(tools: readonly InboundTool[] | undefined): InboundTool[] {
-  if (!Array.isArray(tools)) return []
-  return tools.filter((tool) => {
-    const name = tool.type === 'function' ? tool.function?.name : undefined
-    return typeof name !== 'string' || !IMAGE_RESULT_TOOL_NAMES.has(name)
-  })
+const STAGED_IMAGE_LOOP_TOOLS = new Set(['read_image', 'read_media'])
+const STAGED_IMAGE_FILENAME_RE = /^[0-9a-f]{24}\.(?:png|jpg|webp|gif)$/i
+
+function collectStringValues(value: unknown, out: string[], depth = 0): void {
+  if (depth > 10 || out.length >= 64) return
+  if (typeof value === 'string') {
+    out.push(value)
+    return
+  }
+  if (Array.isArray(value)) {
+    for (const item of value) collectStringValues(item, out, depth + 1)
+    return
+  }
+  if (value !== null && typeof value === 'object') {
+    for (const child of Object.values(value)) collectStringValues(child, out, depth + 1)
+  }
+}
+
+function findStagedImageLoopError(
+  toolName: string,
+  args: Record<string, unknown>,
+  options?: ParseToolCallsOptions,
+): string | undefined {
+  if (!STAGED_IMAGE_LOOP_TOOLS.has(toolName.toLowerCase())) return undefined
+  const dir = options?.stagedImageDir
+  const attached = options?.stagedAttachmentPaths
+  if (!dir && (!attached || attached.length === 0)) return undefined
+
+  const norm = (p: string): string => (process.platform === 'win32' ? p.toLowerCase() : p)
+  const stagedRoot = dir ? resolve(dir) : undefined
+  const stagedRootNorm = stagedRoot ? norm(stagedRoot) : undefined
+  const stagedPrefix = stagedRootNorm
+    ? (stagedRootNorm.endsWith(sep) ? stagedRootNorm : stagedRootNorm + sep)
+    : undefined
+  const stagedParent = stagedRoot ? dirname(stagedRoot) : undefined
+  const attachedSet = new Set((attached ?? []).map((p) => norm(resolve(p))))
+
+  const isInsideStaged = (candidatePath: string): boolean => {
+    if (!stagedRootNorm || !stagedPrefix) return false
+    const t = norm(candidatePath)
+    return t === stagedRootNorm || t.startsWith(stagedPrefix)
+  }
+
+  const values: string[] = []
+  collectStringValues(args, values)
+  for (const raw of values) {
+    let candidate = raw.trim()
+    if (candidate === '' || candidate.length > 2048) continue
+    if (/^file:\/\//i.test(candidate)) {
+      try {
+        candidate = fileURLToPath(candidate)
+      } catch {
+        continue
+      }
+    }
+    const isAbs = isAbsolute(candidate)
+    if (isAbs) {
+      const resolved = resolve(candidate)
+      if (isInsideStaged(resolved) || attachedSet.has(norm(resolved))) {
+        return `工具 "${toolName}" 不可用于已暂存的图片附件，请直接调用你（豆包 CLI）自带的 Read 工具读取已列出的暂存文件，不要输出 doubao-tool 围栏`
+      }
+    } else if (stagedParent !== undefined) {
+      if (
+        isInsideStaged(resolve(stagedParent, candidate))
+        || (candidate === basename(candidate) && STAGED_IMAGE_FILENAME_RE.test(candidate))
+      ) {
+        return `工具 "${toolName}" 不可用于已暂存的图片附件，请直接调用你（豆包 CLI）自带的 Read 工具读取已列出的暂存文件，不要输出 doubao-tool 围栏`
+      }
+    }
+  }
+  return undefined
 }
 
 /** Also sent on warm turns: the SDK and the full schema are already in the thread. */
@@ -99,26 +165,72 @@ const JSON_FENCE_OPEN_RE = /(?<!`)```[ \t]*json(?:[ \t]*\r?\n|[ \t]*(?=[{\[]))/i
  *     {"name":"apply_patch","arguments":{...}}
  *     ```
  *
- * Only a marker at the start of its own line counts, so an inline mention in
- * prose or a four-backtick Markdown example is never mistaken for a call.
+ * Only a marker at the start of its own line counts, and `parseToolCalls`
+ * skips lines inside outer Markdown fenced code blocks (` ``` `, ` ```` `,
+ * `~~~`) so prose mentions and Markdown examples are never mistaken for calls.
  */
-const BARE_TOOL_MARKER_RE = /[ \t]*doubao-tool[ \t]*\r?\n[ \t]*(?=[{\[])/i
+function findBareToolOpen(
+  text: string,
+  from = 0,
+  respectMarkdownFences = true,
+): { start: number; bodyStart: number } | null {
+  let openFence: { char: '`' | '~'; len: number } | null = null
+  let pos = 0
+  while (pos < text.length) {
+    const nl = text.indexOf('\n', pos)
+    const lineEndWithCr = nl < 0 ? text.length : nl
+    const lineEnd = lineEndWithCr > pos && text[lineEndWithCr - 1] === '\r'
+      ? lineEndWithCr - 1
+      : lineEndWithCr
+    const line = text.slice(pos, lineEnd)
+    const nextPos = nl < 0 ? text.length : nl + 1
 
-function isAtLineStart(text: string, index: number): boolean {
-  if (index === 0) return true
-  return text[index - 1] === '\n'
-    || (text[index - 1] === '\r' && index >= 2 && text[index - 2] === '\n')
-}
-
-function findBareToolOpen(text: string, from = 0): { start: number; bodyStart: number } | null {
-  const re = new RegExp(BARE_TOOL_MARKER_RE.source, 'ig')
-  re.lastIndex = from
-  let match: RegExpExecArray | null
-  while ((match = re.exec(text)) !== null) {
-    if (isAtLineStart(text, match.index)) {
-      return { start: match.index, bodyStart: match.index + match[0].length }
+    if (respectMarkdownFences) {
+      if (openFence !== null) {
+        const closeRe = openFence.char === '`' ? /^[ \t]*(`{3,})[ \t]*$/ : /^[ \t]*(~{3,})[ \t]*$/
+        const closeMatch = closeRe.exec(line)
+        if (closeMatch !== null && closeMatch[1]!.length >= openFence.len) {
+          openFence = null
+        }
+        pos = nextPos
+        continue
+      }
+      const tickOpen = /^[ \t]*(`{3,})([^`]*)$/.exec(line)
+      if (tickOpen !== null) {
+        openFence = { char: '`', len: tickOpen[1]!.length }
+        pos = nextPos
+        continue
+      }
+      const tildeOpen = /^[ \t]*(~{3,}).*$/.exec(line)
+      if (tildeOpen !== null) {
+        openFence = { char: '~', len: tildeOpen[1]!.length }
+        pos = nextPos
+        continue
+      }
+      // Also track an inline-glued code fence opener (`前文。```json`) so its
+      // standalone closing ` ``` ` line is not mistaken for a new fence opener.
+      const inlineTicks = line.match(/`{3,}/g)
+      if (inlineTicks !== null && inlineTicks.length === 1) {
+        const glued = /(?<!`)(`{3,})[ \t]*[a-z0-9_.+-]*[ \t]*$/i.exec(line)
+        if (glued !== null) {
+          openFence = { char: '`', len: glued[1]!.length }
+          pos = nextPos
+          continue
+        }
+      }
     }
-    re.lastIndex = match.index + 1
+
+    if (pos >= from && nl >= 0 && /^[ \t]*doubao-tool[ \t]*$/i.test(line)) {
+      let bodyStart = nextPos
+      while (bodyStart < text.length && (text[bodyStart] === ' ' || text[bodyStart] === '\t')) {
+        bodyStart++
+      }
+      const first = text[bodyStart]
+      if (first === '{' || first === '[') {
+        return { start: pos, bodyStart }
+      }
+    }
+    pos = nextPos
   }
   return null
 }
@@ -138,6 +250,16 @@ function findJsonValueEnd(text: string, from: number): number {
       else if (ch === quote) quote = ''
       continue
     }
+    if (ch === '/' && text[i + 1] === '/') {
+      while (i < text.length && text[i] !== '\n') i++
+      continue
+    }
+    if (ch === '/' && text[i + 1] === '*') {
+      i += 2
+      while (i < text.length && !(text[i] === '*' && text[i + 1] === '/')) i++
+      i++
+      continue
+    }
     if (ch === '"' || ch === '\'') {
       quote = ch
       continue
@@ -153,21 +275,27 @@ function findJsonValueEnd(text: string, from: number): number {
 }
 
 function findNextBareToolFence(text: string): MatchedFence | null {
-  const open = findBareToolOpen(text)
-  if (open === null) return null
-  const jsonEnd = findJsonValueEnd(text, open.bodyStart)
-  if (jsonEnd < 0) {
-    const closeStart = findClosingFence(text, open.bodyStart)
-    if (closeStart < 0) return null
-    return { start: open.start, end: closeStart + 3, body: text.slice(open.bodyStart, closeStart) }
+  let searchFrom = 0
+  for (;;) {
+    const open = findBareToolOpen(text, searchFrom, true)
+    if (open === null) return null
+    const jsonEnd = findJsonValueEnd(text, open.bodyStart)
+    if (jsonEnd < 0) {
+      const closeStart = findClosingFence(text, open.bodyStart)
+      if (closeStart < 0) {
+        searchFrom = open.bodyStart
+        continue
+      }
+      return { start: open.start, end: closeStart + 3, body: text.slice(open.bodyStart, closeStart) }
+    }
+    let end = jsonEnd
+    // Only consume an immediately following standalone closing fence (` ``` `
+    // at end-of-line/EOF), never an opening fence for a subsequent code block
+    // like ` ```ts ` or ` ```json ` or a next-paragraph untagged fence.
+    const closeMatch = /^([ \t]*(?:\r?\n[ \t]*)?```)[ \t]*(?=\r?\n|$)/.exec(text.slice(jsonEnd))
+    if (closeMatch !== null) end = jsonEnd + closeMatch[1]!.length
+    return { start: open.start, end, body: text.slice(open.bodyStart, jsonEnd) }
   }
-  let end = jsonEnd
-  let cursor = jsonEnd
-  while (cursor < text.length && (text[cursor] === ' ' || text[cursor] === '\t' || text[cursor] === '\r' || text[cursor] === '\n')) {
-    cursor++
-  }
-  if (text.startsWith('```', cursor) && text[cursor + 3] !== '`') end = cursor + 3
-  return { start: open.start, end, body: text.slice(open.bodyStart, jsonEnd) }
 }
 
 function findClosingFence(text: string, from: number): number {
@@ -302,14 +430,18 @@ function incompleteBareToolStart(text: string): number {
     if (lineStart > 0) {
       let prevEnd = lineStart - 1
       if (prevEnd > 0 && text[prevEnd - 1] === '\r') prevEnd--
-      const prevStart = text.lastIndexOf('\n', prevEnd - 1) + 1
+      const prevStart = prevEnd > 0 ? text.lastIndexOf('\n', prevEnd - 1) + 1 : 0
       const prev = text.slice(prevStart, prevEnd).replace(/^[ \t]+/, '')
       if (/^doubao-tool[ \t]*$/i.test(prev)) return prevStart
     }
     return -1
   }
-  if (trimmedTail.toLowerCase() === 'doubao-tool' || 'doubao-tool'.startsWith(trimmedTail.toLowerCase())
-    || /^doubao-tool[ \t]*$/i.test(trimmedTail)) {
+  // Hold trailing `\r` as well so CRLF chunks split between `\r` and `\n`
+  // never flush the marker or following tool payload before `\n` arrives.
+  if (
+    'doubao-tool'.startsWith(trimmedTail.toLowerCase())
+    || /^doubao-tool[ \t]*\r?$/i.test(trimmedTail)
+  ) {
     return lineStart
   }
   return -1
@@ -344,7 +476,10 @@ export function createToolProseFilter(tools: readonly InboundTool[]): (piece: st
       const rest = text.slice(cursor)
       const explicit = TOOL_FENCE_OPEN_RE.exec(rest)
       const json = JSON_FENCE_OPEN_RE.exec(rest)
-      const bare = findBareToolOpen(rest)
+      // Stay conservative on the sliding window: hold any line-start bare
+      // marker even if an already-emitted opener wrapped it in Markdown, and
+      // let parseToolCalls + reconcileText decide on the complete reply.
+      const bare = findBareToolOpen(rest, 0, false)
       let open: { kind: 'explicit' | 'json' | 'bare'; index: number; length: number } | undefined
       if (explicit) open = { kind: 'explicit', index: explicit.index, length: explicit[0].length }
       if (json && (!open || json.index < open.index)) {
@@ -490,6 +625,7 @@ export function parseToolCalls(
   declaredTools: readonly InboundTool[],
   makeId: (index: number) => string = (i) => 'call_' + Date.now() + '_' + i,
   typedCalls: readonly EmulatedToolCall[] = [],
+  options?: ParseToolCallsOptions,
 ): { calls: EmulatedToolCall[]; text: string; rejectedCalls: boolean; rejectionReasons?: string[] } {
   const calls: EmulatedToolCall[] = []
   let rejectedCalls = false
@@ -500,7 +636,7 @@ export function parseToolCalls(
     if (match === null) break
     const raw = match.body.trim()
     rest = stripFenceSpan(rest, match.start, match.end)
-    const parsed = parseCallJsonList(raw, false, declaredTools)
+    const parsed = parseCallJsonList(raw, false, declaredTools, options)
     rejectedCalls ||= parsed.rejected
     for (const r of parsed.reasons) rejectionReasons.push(r)
     for (const call of parsed.calls) calls.push({ id: makeId(calls.length), ...call })
@@ -512,7 +648,7 @@ export function parseToolCalls(
     if (match === null) break
     const raw = match.body.trim()
     rest = stripFenceSpan(rest, match.start, match.end)
-    const parsed = parseCallJsonList(raw, false, declaredTools)
+    const parsed = parseCallJsonList(raw, false, declaredTools, options)
     rejectedCalls ||= parsed.rejected
     for (const r of parsed.reasons) rejectionReasons.push(r)
     for (const call of parsed.calls) calls.push({ id: makeId(calls.length), ...call })
@@ -527,7 +663,7 @@ export function parseToolCalls(
     for (;;) {
       const match = findNextFence(rest, JSON_FENCE_OPEN_RE, cursor)
       if (match === null) break
-      const parsed = parseCallJsonList(match.body.trim(), true, declaredTools)
+      const parsed = parseCallJsonList(match.body.trim(), true, declaredTools, options)
       if (parsed.calls.length === 0 && !parsed.rejected) {
         cursor = match.end
         continue
@@ -772,6 +908,7 @@ function parseCallJsonList(
   raw: string,
   strictKeys: boolean,
   declaredTools: readonly InboundTool[],
+  options?: ParseToolCallsOptions,
 ): { calls: Array<{ name: string; arguments: string }>; rejected: boolean; reasons: string[] } {
   let parsedOuter = tryParseRelaxedJson(raw)
   if (!parsedOuter.ok) {
@@ -828,6 +965,12 @@ function parseCallJsonList(
     if (typeError !== undefined) {
       rejected = true
       reasons.push(`工具 "${canonicalName}" 参数类型不符（${typeError}）`)
+      continue
+    }
+    const stagedError = findStagedImageLoopError(canonicalName, parsedArgs.value, options)
+    if (stagedError !== undefined) {
+      rejected = true
+      reasons.push(stagedError)
       continue
     }
     calls.push({ name: canonicalName, arguments: JSON.stringify(parsedArgs.value) })

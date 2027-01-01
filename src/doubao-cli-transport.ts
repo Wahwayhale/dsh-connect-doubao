@@ -68,7 +68,7 @@ export function ptcReplyText(text: string, tools: readonly InboundTool[] | undef
   if (!isPtcToolSet(tools) || text.includes(PTC_HINT)) return text
   const explicit = isRunCodeNotFound(text)
   if (!explicit && !nativeFailure) return text
-  if (text.includes('```') && parseToolCalls(text, tools!).calls.length) return text
+  if ((text.includes('```') || /doubao-tool/i.test(text)) && parseToolCalls(text, tools!).calls.length) return text
   const hint = explicit ? PTC_HINT : `${PTC_DIAGNOSTIC}。${PTC_HINT}`
   return text.trim() ? `${text}\n\n${hint}` : hint
 }

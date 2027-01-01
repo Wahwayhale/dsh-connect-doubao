@@ -123,17 +123,36 @@ describe('incremental SSE', () => {
 })
 
 describe('tool-safe incremental prose', () => {
-  it('holds a bare doubao-tool marker (missing opening ticks) until the full reply is known', () => {
-    const text = '前文。\n\ndoubao-tool\n' + call + '\n```\n后文。'
+  it('holds a bare doubao-tool marker (missing opening ticks) across LF and CRLF splits without leaking', () => {
+    for (const text of [
+      '前文。\n\ndoubao-tool\n' + call + '\n```\n后文。',
+      '前文。\r\n\r\ndoubao-tool\r\n' + call + '\r\n```\r\n后文。',
+      '```json\n{"a":1}\n```\ndoubao-tool\n' + call + '\n```\n后文。',
+    ]) {
+      const parsed = parseToolCalls(text, tools)
+      expect(parsed.calls, text).toHaveLength(1)
+      for (let i = 0; i <= text.length; i++) {
+        const push = createToolProseFilter(tools)
+        const emitted = push(text.slice(0, i)) + push(text.slice(i))
+        expect(parsed.text.startsWith(emitted), `${JSON.stringify(text)} split ${i}: ${JSON.stringify(emitted)}`).toBe(true)
+        expect(emitted).not.toMatch(/hidden|doubao-tool/)
+      }
+      const charEmitted = [...text].map(createToolProseFilter(tools)).join('')
+      expect(parsed.text.startsWith(charEmitted)).toBe(true)
+      expect(charEmitted).not.toMatch(/hidden|doubao-tool/)
+    }
+  })
+
+  it('preserves full Markdown examples containing bare doubao-tool across every split point', () => {
+    const text = '示例：\n```text\ndoubao-tool\n' + call + '\n```\n结束。'
     const parsed = parseToolCalls(text, tools)
-    expect(parsed.calls).toHaveLength(1)
+    expect(parsed.calls).toEqual([])
+    expect(parsed.text).toBe(text)
     for (let i = 0; i <= text.length; i++) {
       const push = createToolProseFilter(tools)
       const emitted = push(text.slice(0, i)) + push(text.slice(i))
       expect(parsed.text.startsWith(emitted), `split ${i}: ${JSON.stringify(emitted)}`).toBe(true)
-      expect(emitted).not.toMatch(/hidden|doubao-tool/)
     }
-    expect([...text].map(createToolProseFilter(tools)).join('')).not.toMatch(/hidden|doubao-tool/)
   })
 
   it('keeps a pending opener that can reform after removing another fence', () => {

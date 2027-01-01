@@ -165,7 +165,7 @@ function cliToolNote(hasImages: boolean): string {
     '',
     '【运行环境约束】当前 CLI 工作目录不是用户的 DSH 工作区。',
     hasImages
-      ? '仅可用 Read 查看本轮由插件暂存并列出的图片附件：请直接调用你自带的 Read 工具读取，不要输出 doubao-tool 围栏。严禁调用你自带的 Bash/PowerShell/Write/Edit 等本地工具或读取其他本地文件。'
+      ? '仅可用 Read 查看本轮由插件暂存并列出的图片附件：请直接调用你自带的 Read 工具读取暂存路径，不要输出 doubao-tool 围栏，也不要把已暂存或已附带的图片再传给 DSH 的 read_image。若需读取用户项目工作区内的其他图片文件，可先通过 DSH 的 read_image 获取，待结果暂存后再用自带 Read 查看。严禁调用你自带的 Bash/PowerShell/Write/Edit 等本地工具或读取其他本地文件。'
       : '严禁调用你自带的 Bash/PowerShell/Read/Write/Edit 等本地工具或读取本地文件。',
     '用户工作区的文件与命令操作只能通过上面声明的 DSH 工具并以 ```doubao-tool 代码围栏输出，由外部 DSH 执行后把 [tool result] 发回给你。',
   ].join('\n')

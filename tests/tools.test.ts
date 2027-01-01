@@ -171,13 +171,52 @@ describe('parseToolCalls', () => {
     expect(out.text).not.toContain('doubao-tool')
   })
 
-  it('does not treat inline mentions or four-tick examples as bare calls', () => {
+  it('does not treat inline mentions or fenced Markdown examples as bare calls', () => {
     const inline = '请按 doubao-tool\n{"name":"read_file","arguments":{"path":"a"}} 的说明检查。'
     expect(parseToolCalls(inline, tools).calls).toEqual([])
     const indented = '  doubao-tool\n{"name":"read_file","arguments":{"path":"a"}}\n```'
     expect(parseToolCalls(indented, tools).calls).toHaveLength(1)
     const fourTicks = '````doubao-tool\n{"name":"read_file","arguments":{"path":"a"}}\n````'
     expect(parseToolCalls(fourTicks, tools).calls).toEqual([])
+    for (const example of [
+      '````markdown\ndoubao-tool\n{"name":"read_file","arguments":{"path":"a"}}\n````',
+      '```text\ndoubao-tool\n{"name":"read_file","arguments":{"path":"a"}}\n```',
+      '~~~\ndoubao-tool\n{"name":"read_file","arguments":{"path":"a"}}\n~~~',
+    ]) {
+      const out = parseToolCalls(example, tools)
+      expect(out.calls, example).toEqual([])
+      expect(out.text, example).toBe(example)
+    }
+  })
+
+  it('does not eat the opening fence of a following Markdown code block after a bare call', () => {
+    const withTs = '前文\n\ndoubao-tool\n{"name":"read_file","arguments":{"path":"a.txt"}}\n\n```ts\nconsole.log(1)\n```'
+    const outTs = parseToolCalls(withTs, tools)
+    expect(outTs.calls).toHaveLength(1)
+    expect(outTs.text).toBe('前文\n\n\n```ts\nconsole.log(1)\n```')
+
+    const withJson = '前文\n\ndoubao-tool\n{"name":"read_file","arguments":{"path":"a.txt"}}\n```json\n{"hello":"world"}\n```'
+    const outJson = parseToolCalls(withJson, tools)
+    expect(outJson.calls).toHaveLength(1)
+    expect(outJson.text).toBe('前文\n\n```json\n{"hello":"world"}\n```')
+
+    const withNextParagraphFence = '前文\n\ndoubao-tool\n{"name":"read_file","arguments":{"path":"a.txt"}}\n\n```\nplain block\n```'
+    const outPlain = parseToolCalls(withNextParagraphFence, tools)
+    expect(outPlain.calls).toHaveLength(1)
+    expect(outPlain.text).toBe('前文\n\n\n```\nplain block\n```')
+  })
+
+  it('recovers a bare call after an inline-glued code block and with relaxed JSON comments', () => {
+    const afterGlued = '示例。```json\n{"a":1}\n```\ndoubao-tool\n{"name":"read_file","arguments":{"path":"a.txt"}}\n```'
+    const outGlued = parseToolCalls(afterGlued, tools)
+    expect(outGlued.calls).toHaveLength(1)
+    expect(outGlued.text).toBe('示例。```json\n{"a":1}\n```')
+
+    const commented = 'doubao-tool\n{"name":"read_file","arguments":{"path":"a.txt", // it\'s }\n}}'
+    const outComment = parseToolCalls(commented, tools)
+    expect(outComment.rejectedCalls).toBe(false)
+    expect(outComment.calls).toHaveLength(1)
+    expect(outComment.calls[0]!.arguments).toBe('{"path":"a.txt"}')
   })
 
   it('tolerates a stray closing fence at the tail of an explicit fence body', () => {

@@ -58,7 +58,15 @@ import {
 import { CLI_CHAT_TIMEOUT_MS, cliChat, liveCliModels } from './doubao-cli-upstream.ts'
 import { isRunCodeNotFound, ptcReplyText, ptcUnavailableError } from './doubao-cli-transport.ts'
 import { MAX_NON_IMAGE_BODY_BYTES, REQUEST_IMAGE_BUDGETS } from './doubao-image-budget.ts'
-import { collectImageReferences, formatImageNote, hasImageBlocks, imageRequestBudgetError, stageImageInputs } from './doubao-image-input.ts'
+import {
+  collectImageReferences,
+  extractAttachedReadonlyImagePaths,
+  formatImageNote,
+  hasImageBlocks,
+  imageRequestBudgetError,
+  imageUploadDir,
+  stageImageInputs,
+} from './doubao-image-input.ts'
 import {
   describeQuotaExhaustion,
   fetchQuota,
@@ -72,7 +80,6 @@ import {
 } from './doubao-catalog.ts'
 import {
   buildToolContract,
-  emulatedToolsForCli,
   isPtcToolSet,
   PTC_TOOL_NOTE,
   parseToolCalls,
@@ -1047,16 +1054,13 @@ export function createDoubaoShim(options: DoubaoShimOptions = {}): DoubaoShim {
       const isContinuationTurn = continuing && delta.length > 0
       const outgoing = isContinuationTurn ? delta : (parsed.messages ?? [])
       // The tool contract is appended to the prompt, so it has to be known before
-      // the transcript is fitted under the byte ceiling.
-      // read_image & co. return image blocks that cannot cross the text-only
-      // shim intact: their results become text plus a staged-file note, so the
-      // model never sees the pixels and keeps calling them. Leave them out of
-      // the emulated contract; attached images are read with the CLI's own
-      // Read tool (see formatImageNote).
-      const emulatedTools = emulatedToolsForCli(parsed.tools)
-      const emulate = !imageModel && emulationOn() && emulatedTools.length > 0
-      const ptc = emulate && isPtcToolSet(emulatedTools)
-      const emulatedContractText = emulate ? buildToolContract(emulatedTools) : ''
+      // the transcript is fitted under the byte ceiling. Keep workspace tools
+      // like `read_image` and third-party vision tools (`view_image`) declared
+      // so project images still work; redundant calls on already-staged images
+      // are guarded at parse time instead of stripping tools from the contract.
+      const emulate = !imageModel && emulationOn() && (parsed.tools?.length ?? 0) > 0
+      const ptc = emulate && isPtcToolSet(parsed.tools)
+      const emulatedContractText = emulate ? buildToolContract(parsed.tools ?? []) : ''
       const contractHash = emulate ? contractHashOf(emulatedContractText) : undefined
       // Send the full tool schema contract only on a new thread, or when the
       // tool set changed since this thread last received a contract. Otherwise
@@ -1099,7 +1103,7 @@ export function createDoubaoShim(options: DoubaoShimOptions = {}): DoubaoShim {
       const prompt = includeContract || ptc
         ? `${promptBody}${sentContractText}`
         : emulate
-          ? `${promptBody}${buildToolContinuationNote(emulatedTools)}`
+          ? `${promptBody}${buildToolContinuationNote(parsed.tools)}`
           : promptBody
       // Full-transcript prompt for the CLI upstream to restart on a dead --resume id
       // or evicted ACP session. Slim stale oversized tool outputs so one rebuild
@@ -1145,7 +1149,7 @@ export function createDoubaoShim(options: DoubaoShimOptions = {}): DoubaoShim {
         // the upstream turn keeps running to completion after everyone left.
         signal,
         // Disabled emulation must also disable the CLI contract and PTC diagnostics.
-        ...emulate && emulatedTools.length > 0 ? { declaredTools: emulatedTools } : {},
+        ...emulate && parsed.tools ? { declaredTools: parsed.tools } : {},
         ...isContinuationTurn ? { conversationId: known.conversationId, continueConversation: true } : {},
         ...isContinuationTurn && fallbackPrompt !== undefined ? { fallbackPrompt } : {},
         ...sessionKey !== undefined ? { sessionKey } : {},
@@ -1211,7 +1215,7 @@ export function createDoubaoShim(options: DoubaoShimOptions = {}): DoubaoShim {
       const cachedPrefixMessages = isContinuationTurn && known !== undefined ? known.messageCount : 0
 
       const stream = parsed.stream === false ? undefined : openCompletionStream(
-        res, sent.id, signal, emulate ? emulatedTools : undefined, SSE_HEARTBEAT_INTERVAL_MS,
+        res, sent.id, signal, emulate ? parsed.tools : undefined, SSE_HEARTBEAT_INTERVAL_MS,
       )
       const startedAt = Date.now()
       try {
@@ -1225,7 +1229,13 @@ export function createDoubaoShim(options: DoubaoShimOptions = {}): DoubaoShim {
         // Only the complete reply can authorize execution. The live filter
         // merely hid potential fences; the same parser serves both formats.
         const rawText = result.text || stream?.rawText() || ptcJsonText
-        const parsedCalls = emulate ? parseToolCalls(rawText, emulatedTools, undefined, result.toolCalls) : undefined
+        const stagedAttachmentPaths = (parsed.messages ?? []).flatMap((m) => extractAttachedReadonlyImagePaths(m.content))
+        const parsedCalls = emulate
+          ? parseToolCalls(rawText, parsed.tools ?? [], undefined, result.toolCalls, {
+              stagedImageDir: imageUploadDir(),
+              ...(stagedAttachmentPaths.length > 0 ? { stagedAttachmentPaths } : {}),
+            })
+          : undefined
         if (parsedCalls?.rejectedCalls) {
           logRejectedToolCalls(sent.id, parsedCalls.rejectionReasons ?? [], rawText.length)
         }
@@ -1234,11 +1244,11 @@ export function createDoubaoShim(options: DoubaoShimOptions = {}): DoubaoShim {
         // Decide only after the complete tool pass and SSE reconciliation. A
         // recovered call must never be accompanied by a suggestion to retry it.
         const prose = stream?.reconcileText(answer) ?? answer
-        const visible = ptc && !calls.length ? ptcReplyText(prose, emulatedTools, isRunCodeNotFound(answer)) : prose
+        const visible = ptc && !calls.length ? ptcReplyText(prose, parsed.tools, isRunCodeNotFound(answer)) : prose
         const reasoning = stream?.reconcileReasoning(result.reasoningText ?? '') ?? result.reasoningText ?? ''
         const usageFor = (answerText: string) => resolveChatUsage({
           messages: parsed.messages ?? [],
-          ...(parsed.tools !== undefined ? { tools: emulate ? emulatedTools : parsed.tools } : {}),
+          ...(parsed.tools !== undefined ? { tools: parsed.tools } : {}),
           emulatedContractText: result.replayedHistory ? emulatedContractText : sentContractText,
           cachedPrefixMessages: result.replayedHistory ? 0 : cachedPrefixMessages,
           answerText,

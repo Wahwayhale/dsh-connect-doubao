@@ -2,9 +2,9 @@ import { mkdtempSync, readdirSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { formatImageNote, stageImageInputs } from '../src/doubao-image-input.ts'
+import { extractAttachedReadonlyImagePaths, formatImageNote, stageImageInputs } from '../src/doubao-image-input.ts'
 import { buildPrompt, createDoubaoShim, type DoubaoShim } from '../src/doubao-shim.ts'
-import { emulatedToolsForCli, type InboundTool } from '../src/doubao-tools.ts'
+import { isPtcToolSet, parseToolCalls, type InboundTool } from '../src/doubao-tools.ts'
 import type { ChatRequestOptions } from '../src/doubao-types.ts'
 
 // No account, quota service or persisted usage ledger is involved.
@@ -66,11 +66,29 @@ function post(body: unknown) {
   })
 }
 
+const viewImageTool: InboundTool = {
+  type: 'function',
+  function: { name: 'view_image', description: '外部视觉模型看图', parameters: { type: 'object', properties: { path: { type: 'string' } } } },
+}
+const runCodeTool: InboundTool = {
+  type: 'function',
+  function: { name: 'run_code', description: 'Run code', parameters: { type: 'object', properties: { code: { type: 'string' } } } },
+}
+
 describe('image-returning DSH tools over the text-only shim', () => {
-  it('keeps read_image-style tools out of the emulated contract, and keeps text tools', () => {
-    const kept = emulatedToolsForCli([readImageTool, readFileTool, { type: 'function', function: { name: 'view_image' } }])
-    expect(kept).toEqual([readFileTool])
-    expect(emulatedToolsForCli(undefined)).toEqual([])
+  it('keeps read_image and third-party vision tools declared and does not flip [run_code, read_image] into PTC', async () => {
+    const response = await post({
+      model, stream: false,
+      tools: [runCodeTool, readImageTool, viewImageTool],
+      messages: [{ role: 'user', content: '检查工具列表' }],
+    })
+    expect(response.status).toBe(200)
+    const [prompt, options] = chatImpl.mock.calls[0]! as [string, ChatRequestOptions]
+    expect(options.declaredTools).toEqual([runCodeTool, readImageTool, viewImageTool])
+    expect(isPtcToolSet(options.declaredTools)).toBe(false)
+    expect(prompt).not.toContain('【DSH PTC】')
+    expect(prompt).toContain('- read_image')
+    expect(prompt).toContain('- view_image')
   })
 
   it('a tool result carrying an image stages the file and tells the model to use the CLI Read tool', () => {
@@ -99,35 +117,82 @@ describe('image-returning DSH tools over the text-only shim', () => {
     expect(formatImageNote(paths)).toContain(paths[0]!)
   })
 
-  it('does not offer read_image in the emulated contract and rejects a call to it', async () => {
-    chatImpl.mockImplementation(async () => ({
-      text: '```doubao-tool\n' + JSON.stringify({ name: 'read_image', arguments: { path: join(dir, 'x.png') } }) + '\n```',
-      thinking: false, images: [],
-    }))
-    const response = await post({
-      model, stream: false,
-      tools: [readImageTool, readFileTool],
-      messages: [{
-        role: 'user',
-        content: [
-          { type: 'text', text: '这张图里是什么？' },
-          { type: 'image_url', image_url: { url: 'data:image/png;base64,' + PNG_B64 } },
-        ],
-      }],
-    })
-    expect(response.status).toBe(200)
-    const body = await response.json() as {
-      choices: Array<{ message: { tool_calls?: unknown[]; content: string } }>
+  it('rejects read_image targeting a staged upload path or inline normalized attachment copy', async () => {
+    const readonlyCopy = join(tmpdir(), 'dsh-attachments', 'normalized-shot.png')
+    const inlineContent = [
+      {
+        type: 'text',
+        text: `这张图里是什么？\nImage "shot.png" (sha256:abc); request preview 1x1px. Normalized copy (read-only; may be resized or re-encoded): ${JSON.stringify(readonlyCopy)} (1x1px, image/png).`,
+      },
+      { type: 'image_url', image_url: { url: 'data:image/png;base64,' + PNG_B64 } },
+    ]
+    expect(extractAttachedReadonlyImagePaths(inlineContent)).toEqual([readonlyCopy])
+
+    for (const targetPath of [join(dir, 'x.png'), readonlyCopy]) {
+      chatImpl.mockImplementationOnce(async () => ({
+        text: '```doubao-tool\n' + JSON.stringify({ name: 'read_image', arguments: { path: targetPath } }) + '\n```',
+        thinking: false, images: [],
+      }))
+      const response = await post({
+        model, stream: false,
+        tools: [readImageTool, readFileTool],
+        messages: [{ role: 'user', content: inlineContent }],
+      })
+      expect(response.status).toBe(200)
+      const body = await response.json() as {
+        choices: Array<{ message: { tool_calls?: unknown[]; content: string } }>
+      }
+      expect(body.choices[0]!.message.tool_calls).toBeUndefined()
+      expect(body.choices[0]!.message.content).toContain('工具调用未执行')
+      expect(body.choices[0]!.message.content).toContain('自带的 Read 工具')
     }
     const [prompt, options] = chatImpl.mock.calls[0]! as [string, ChatRequestOptions]
-    // The DSH image tool cannot return pixels through this text shim.
-    expect(options.declaredTools).toEqual([readFileTool])
-    expect(prompt).toContain('- read_file')
-    expect(prompt).not.toMatch(/^- read_image\b/m)
-    // The image is staged, and the note names the CLI's own Read tool instead.
+    expect(options.declaredTools).toEqual([readImageTool, readFileTool])
     expect(prompt).toContain('自带的 Read 工具')
     expect(prompt).not.toContain(PNG_B64)
-    expect(body.choices[0]!.message.tool_calls).toBeUndefined()
+  })
+
+  it('allows read_image for workspace images and offloaded attachments, and keeps view_image working', async () => {
+    const offloadedCopy = join(tmpdir(), 'dsh-attachments', 'offloaded.png')
+    // Offloaded message has no inline image block, so extractAttachedReadonlyImagePaths must not block it.
+    const offloadedContent = [{
+      type: 'text',
+      text: `[image omitted to fit request image limits; "old.png" (sha256:def). Normalized copy (read-only): ${JSON.stringify(offloadedCopy)} (10x10px, image/png).]`,
+    }]
+    expect(extractAttachedReadonlyImagePaths(offloadedContent)).toEqual([])
+
+    for (const call of [
+      { name: 'read_image', arguments: { path: 'assets/ui.png' } },
+      { name: 'read_image', arguments: { path: offloadedCopy } },
+      { name: 'view_image', arguments: { path: join(dir, 'x.png') } },
+    ]) {
+      chatImpl.mockImplementationOnce(async () => ({
+        text: '```doubao-tool\n' + JSON.stringify(call) + '\n```',
+        thinking: false, images: [],
+      }))
+      const response = await post({
+        model, stream: false,
+        tools: [readImageTool, viewImageTool, readFileTool],
+        messages: [{ role: 'user', content: offloadedContent }],
+      })
+      expect(response.status).toBe(200)
+      const body = await response.json() as {
+        choices: Array<{ message: { tool_calls?: Array<{ function: { name: string; arguments: string } }> } }>
+      }
+      expect(body.choices[0]!.message.tool_calls?.[0]?.function.name).toBe(call.name)
+      expect(JSON.parse(body.choices[0]!.message.tool_calls![0]!.function.arguments)).toEqual(call.arguments)
+    }
+
+    // Relative staged filename / bare 24-hex upload name is also blocked directly in parseToolCalls.
+    const relBlocked = parseToolCalls(
+      '```doubao-tool\n{"name":"read_image","arguments":{"path":"0123456789abcdef01234567.png"}}\n```',
+      [readImageTool],
+      undefined,
+      [],
+      { stagedImageDir: dir },
+    )
+    expect(relBlocked.calls).toEqual([])
+    expect(relBlocked.rejectedCalls).toBe(true)
   })
 
   it('still accepts a declared text tool call over the shim', async () => {
