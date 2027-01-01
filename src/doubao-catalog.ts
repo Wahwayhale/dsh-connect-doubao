@@ -1,4 +1,5 @@
 import { readFileSync } from 'node:fs'
+import { emitDiagnostic } from './doubao-diagnostics.ts'
 /**
  * Shared Doubao model metadata. The CLI supplies ids, names, the account
  * default and per-model efforts. Desktop menu data can enrich those records
@@ -346,9 +347,14 @@ function reasoningOptionsForEfforts(efforts: readonly string[]): DoubaoReasoning
 export function contextWindowForCliModel(id: string, windowMap?: Record<string, number>): number {
   const fromMenu = windowMap?.[id]
   if (typeof fromMenu === 'number' && Number.isFinite(fromMenu) && fromMenu >= 32_000 && fromMenu <= 2_000_000) {
+    emitDiagnostic('window-resolved', { model: id, window: fromMenu, source: 'menu-cache' })
     return fromMenu
   }
-  if (id.startsWith('person-')) return DOUBAO_PERSON_MODEL_WINDOW
+  if (id.startsWith('person-')) {
+    emitDiagnostic('window-resolved', { model: id, window: DOUBAO_PERSON_MODEL_WINDOW, source: 'fallback-person' })
+    return DOUBAO_PERSON_MODEL_WINDOW
+  }
+  emitDiagnostic('window-resolved', { model: id, window: DOUBAO_CONTEXT_WINDOW, source: 'fallback-default' })
   return DOUBAO_CONTEXT_WINDOW
 }
 

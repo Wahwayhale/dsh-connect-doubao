@@ -1,5 +1,6 @@
 import { appendFileSync, mkdirSync } from 'node:fs'
 import { dshHomePath } from './dsh-home.ts'
+import { diagnosticsEnabled, emitDiagnostic } from './doubao-diagnostics.ts'
 /**
  * Loopback shim for the Doubao route.
  *
@@ -75,6 +76,8 @@ import {
 } from './doubao-quota.ts'
 import {
   DOUBAO_IMAGE_MODEL_ID,
+  DOUBAO_MAX_TOKENS,
+  contextWindowForCliModel,
   findDoubaoModel,
   type DoubaoModelInfo,
 } from './doubao-catalog.ts'
@@ -85,6 +88,7 @@ import {
   parseToolCalls,
   toolResultAsText,
   type InboundTool,
+  type ToolCallDiagnostics,
 } from './doubao-tools.ts'
 import { resolveChatUsage, type TokenizableMessage } from './doubao-tokens.ts'
 import { openCompletionStream } from './doubao-stream.ts'
@@ -1080,6 +1084,31 @@ export function createDoubaoShim(options: DoubaoShimOptions = {}): DoubaoShim {
             + `kept=${fitted.messages.length} contract=${Buffer.byteLength(sentContractText, 'utf8')}B\n`,
         )
       }
+      // Opt-in diagnostics: how close this turn sits to the declared window and
+      // whether the byte-budget fitter had to drop history. Counts and limits
+      // only — never prompt text or tool arguments.
+      if (diagnosticsEnabled()) {
+        // Two views: the whole transcript (what the host compactor measures)
+        // and what this turn actually puts on the wire after fitting.
+        const usageFor = (messages: readonly TokenizableMessage[]) => resolveChatUsage({
+          messages,
+          ...(parsed.tools !== undefined ? { tools: parsed.tools } : {}),
+          emulatedContractText: sentContractText,
+          answerText: '',
+        }).promptTokens
+        emitDiagnostic('context-budget', {
+          model: sent.id,
+          estimatedContextTokens: usageFor(parsed.messages ?? []),
+          sentPromptTokens: usageFor(fitted.messages),
+          contextWindow: sent.contextWindow ?? contextWindowForCliModel(sent.id),
+          outputReserve: DOUBAO_MAX_TOKENS,
+          transcriptMessages: parsed.messages?.length ?? 0,
+          sentMessages: fitted.messages.length,
+          droppedMessages: fitted.dropped,
+          truncated: fitted.truncated,
+          budgetTriggered: fitted.dropped > 0 || fitted.truncated,
+        })
+      }
       // IMAGEGEN_SLIM_PROMPT: 生图模型只该看到用户那句描述。
       // 完整上下文（系统提示、工具清单、MCP、技能、历史）会让它先分析"该用哪个工具"，
       // 实测白等 1 分 54 秒才出图。这里只取最后一条 user 消息。
@@ -1230,11 +1259,18 @@ export function createDoubaoShim(options: DoubaoShimOptions = {}): DoubaoShim {
         // merely hid potential fences; the same parser serves both formats.
         const rawText = result.text || stream?.rawText() || ptcJsonText
         const stagedAttachmentPaths = (parsed.messages ?? []).flatMap((m) => extractAttachedReadonlyImagePaths(m.content))
+        const toolDiagnostics = diagnosticsEnabled()
+          ? (diagnostics: ToolCallDiagnostics) => emitDiagnostic('tool-rejected', {
+              model: sent.id,
+              rawLength: rawText.length,
+              ...diagnostics,
+            })
+          : undefined
         const parsedCalls = emulate
           ? parseToolCalls(rawText, parsed.tools ?? [], undefined, result.toolCalls, {
               stagedImageDir: imageUploadDir(),
               ...(stagedAttachmentPaths.length > 0 ? { stagedAttachmentPaths } : {}),
-            })
+            }, toolDiagnostics)
           : undefined
         if (parsedCalls?.rejectedCalls) {
           logRejectedToolCalls(sent.id, parsedCalls.rejectionReasons ?? [], rawText.length)

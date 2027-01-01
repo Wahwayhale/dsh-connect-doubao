@@ -59,6 +59,50 @@ export interface ParseToolCallsOptions {
   stagedAttachmentPaths?: readonly string[]
 }
 
+/** Stable machine-readable codes for a rejected tool-call attempt. */
+export type ToolRejectionCode =
+  | 'json-parse'
+  | 'unknown-tool'
+  | 'arguments-json'
+  | 'arguments-not-object'
+  | 'schema-type'
+  | 'call-not-object'
+  | 'missing-name'
+  | 'run-code-invalid'
+  | 'staged-image-loop'
+  | 'ptc-multiple-programs'
+  | 'other'
+
+/**
+ * Classify a human-readable rejection reason into a stable code.
+ *
+ * Matching is structural (prefix/keyword), never on a specific tool name, so
+ * codes stay comparable across requests and safe to attach to a bug report.
+ * Unknown text maps to `other` rather than leaking the original message.
+ */
+export function classifyToolRejectionReason(reason: string): ToolRejectionCode {
+  const text = reason.trim()
+  if (text === '') return 'other'
+  if (text.startsWith('PTC 每轮只允许一个 run_code 程序')) return 'ptc-multiple-programs'
+  if (text.startsWith('JSON 解析失败')) return 'json-parse'
+  if (text.startsWith('未知工具 ')) return 'unknown-tool'
+  if (text.startsWith('工具调用必须是 JSON 对象')) return 'call-not-object'
+  if (text.startsWith('缺少工具名字段')) return 'missing-name'
+  if (text.includes('arguments JSON 解析失败') || text.includes('arguments 字符串不是合法 JSON')) return 'arguments-json'
+  if (text.includes('arguments 必须是 JSON 对象')) return 'arguments-not-object'
+  if (text.includes('需要非空字符串 code')) return 'run-code-invalid'
+  if (text.includes('参数类型不符（')) return 'schema-type'
+  if (text.includes('不可用于已暂存的图片附件')) return 'staged-image-loop'
+  return 'other'
+}
+
+/** Counts and codes reported for a rejected tool-call reply. Text-free by construction. */
+export interface ToolCallDiagnostics {
+  declaredToolCount: number
+  rejectedCallCount: number
+  reasonCodes: ToolRejectionCode[]
+}
+
 const STAGED_IMAGE_LOOP_TOOLS = new Set(['read_image', 'read_media'])
 const STAGED_IMAGE_FILENAME_RE = /^[0-9a-f]{24}\.(?:png|jpg|webp|gif)$/i
 
@@ -612,6 +656,14 @@ export function buildToolContract(tools: readonly InboundTool[]): string {
   ].join('\n')
 }
 
+/** Usable declared functions: the same filter {@link buildToolContract} applies. */
+function countUsableTools(tools: readonly InboundTool[]): number {
+  return tools
+    .filter((tool) => tool.type === 'function')
+    .map((tool) => tool.function?.name)
+    .filter((name): name is string => typeof name === 'string' && name !== '').length
+}
+
 /**
  * Parse a tool-call fence body into standard `EmulatedToolCall` entries.
  *
@@ -626,9 +678,12 @@ export function parseToolCalls(
   makeId: (index: number) => string = (i) => 'call_' + Date.now() + '_' + i,
   typedCalls: readonly EmulatedToolCall[] = [],
   options?: ParseToolCallsOptions,
+  // Kept after `options` so callers that pass options fifth keep working.
+  onDiagnostics?: (diagnostics: ToolCallDiagnostics) => void,
 ): { calls: EmulatedToolCall[]; text: string; rejectedCalls: boolean; rejectionReasons?: string[] } {
   const calls: EmulatedToolCall[] = []
   let rejectedCalls = false
+  let rejectedCallCount = 0
   const rejectionReasons: string[] = []
   let rest = text
   for (;;) {
@@ -638,6 +693,7 @@ export function parseToolCalls(
     rest = stripFenceSpan(rest, match.start, match.end)
     const parsed = parseCallJsonList(raw, false, declaredTools, options)
     rejectedCalls ||= parsed.rejected
+    rejectedCallCount += parsed.rejectedCount
     for (const r of parsed.reasons) rejectionReasons.push(r)
     for (const call of parsed.calls) calls.push({ id: makeId(calls.length), ...call })
   }
@@ -650,6 +706,7 @@ export function parseToolCalls(
     rest = stripFenceSpan(rest, match.start, match.end)
     const parsed = parseCallJsonList(raw, false, declaredTools, options)
     rejectedCalls ||= parsed.rejected
+    rejectedCallCount += parsed.rejectedCount
     for (const r of parsed.reasons) rejectionReasons.push(r)
     for (const call of parsed.calls) calls.push({ id: makeId(calls.length), ...call })
   }
@@ -669,6 +726,7 @@ export function parseToolCalls(
         continue
       }
       rejectedCalls ||= parsed.rejected
+      rejectedCallCount += parsed.rejectedCount
       for (const r of parsed.reasons) rejectionReasons.push(r)
       for (const call of parsed.calls) calls.push({ id: makeId(calls.length), ...call })
       const nextBeforeLen = rest.slice(0, match.start).replace(/[ \t]+$/, '').length
@@ -689,10 +747,18 @@ export function parseToolCalls(
   if (ptc && distinct.length > 1) {
     // Never choose which of several different programs should run on the user's behalf.
     rejectedCalls = true
+    rejectedCallCount += 1
     rejectionReasons.push('PTC 每轮只允许一个 run_code 程序，请分轮调用')
   }
   if (ptc && rejectedCalls) distinct.length = 0
   const uniqueReasons = [...new Set(rejectionReasons.filter(Boolean))]
+  if (rejectedCalls && onDiagnostics !== undefined) {
+    onDiagnostics({
+      declaredToolCount: countUsableTools(declaredTools),
+      rejectedCallCount,
+      reasonCodes: [...new Set(uniqueReasons.map(classifyToolRejectionReason))],
+    })
+  }
   const detail = uniqueReasons.length > 0
     ? uniqueReasons.slice(0, 4).join('；')
     : '调用未在本次 DSH 工具列表中，或参数不符合声明'
@@ -909,7 +975,7 @@ function parseCallJsonList(
   strictKeys: boolean,
   declaredTools: readonly InboundTool[],
   options?: ParseToolCallsOptions,
-): { calls: Array<{ name: string; arguments: string }>; rejected: boolean; reasons: string[] } {
+): { calls: Array<{ name: string; arguments: string }>; rejected: boolean; reasons: string[]; rejectedCount: number } {
   let parsedOuter = tryParseRelaxedJson(raw)
   if (!parsedOuter.ok) {
     // Tolerate a stray closing fence left at the tail of the payload
@@ -923,17 +989,20 @@ function parseCallJsonList(
       calls: [],
       rejected: !strictKeys,
       reasons: strictKeys ? [] : [`JSON 解析失败（${parsedOuter.error.slice(0, 100)}；如为大文件写入请分块进行）`],
+      rejectedCount: strictKeys ? 0 : 1,
     }
   }
   const items = Array.isArray(parsedOuter.value) ? parsedOuter.value : [parsedOuter.value]
   const calls: Array<{ name: string; arguments: string }> = []
   const reasons: string[] = []
   let rejected = false
+  let rejectedCount = 0
   for (const item of items) {
     const single = parseSingleCallObject(item, strictKeys)
     if (!single.ok) {
       if (!strictKeys) {
         rejected = true
+        rejectedCount++
         reasons.push(single.reason)
       }
       continue
@@ -941,6 +1010,7 @@ function parseCallJsonList(
     const declared = resolveDeclaredTool(single.name, declaredTools)
     if (declared === undefined) {
       rejected = true
+      rejectedCount++
       reasons.push(`未知工具 "${single.name}"（可用：${formatDeclaredNames(declaredTools)}）`)
       continue
     }
@@ -948,34 +1018,39 @@ function parseCallJsonList(
     const parsedArgs = tryParseRelaxedJson(single.arguments)
     if (!parsedArgs.ok) {
       rejected = true
+      rejectedCount++
       reasons.push(`工具 "${canonicalName}" arguments JSON 解析失败（${parsedArgs.error.slice(0, 100)}）`)
       continue
     }
     if (!isJsonObject(parsedArgs.value)) {
       rejected = true
+      rejectedCount++
       reasons.push(`工具 "${canonicalName}" arguments 必须是 JSON 对象`)
       continue
     }
     if (canonicalName === 'run_code' && isPtcToolSet(declaredTools) && !hasPtcCode(parsedArgs.value)) {
       rejected = true
+      rejectedCount++
       reasons.push('工具 "run_code" 需要非空字符串 code')
       continue
     }
     const typeError = findSchemaTypeError(declared.function?.parameters, parsedArgs.value)
     if (typeError !== undefined) {
       rejected = true
+      rejectedCount++
       reasons.push(`工具 "${canonicalName}" 参数类型不符（${typeError}）`)
       continue
     }
     const stagedError = findStagedImageLoopError(canonicalName, parsedArgs.value, options)
     if (stagedError !== undefined) {
       rejected = true
+      rejectedCount++
       reasons.push(stagedError)
       continue
     }
     calls.push({ name: canonicalName, arguments: JSON.stringify(parsedArgs.value) })
   }
-  return { calls, rejected, reasons }
+  return { calls, rejected, reasons, rejectedCount }
 }
 
 

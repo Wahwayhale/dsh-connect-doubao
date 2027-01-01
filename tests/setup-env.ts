@@ -38,6 +38,7 @@ delete process.env.DSH_DOUBAO_TOOL_TIMEOUT_MS
 delete process.env.DSH_DOUBAO_DEBUG_TOOLS
 delete process.env.DSH_DOUBAO_DEBUG_PROMPT
 delete process.env.DSH_DOUBAO_DEBUG_PLAN
+delete process.env.DSH_DOUBAO_DIAGNOSTICS
 process.env.DSH_DOUBAO_DISABLE_RENEWAL_PERSIST = '1'
 
 // Account HTTP probes fixed installation paths at import time, even without overrides.

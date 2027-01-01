@@ -190,6 +190,7 @@ dsh plugin --profile desktop add "E:\path\to\dsh-connect-doubao"
 | `DSH_DOUBAO_TOOL_TIMEOUT_MS` | 单次 CLI 工具时限（毫秒），默认 2 小时（`7200000`）；`0` 关闭此保护，卡住时需手动取消 |
 | `DSH_DOUBAO_PROFILE` | 指定豆包配置目录覆盖路径 |
 | `DSH_DOUBAO_DEBUG_PROMPT=1` / `DSH_DOUBAO_DEBUG_PLAN=1` | 本地诊断日志（记录长度与是否续聊，不把凭据发给第三方） |
+| `DSH_DOUBAO_DIAGNOSTICS=1` | 开启本地结构化诊断：JSONL 追加到 `$DSH_HOME/doubao-diagnostics.log`，只记计数、原因码与模型窗口数值（工具拒绝、窗口来源、上下文预算/裁剪、ACP 回退、热会话废弃），不记提示词、工具参数、凭据、路径或原始错误文本；默认关闭，不改变行为 |
 
 两项时限均接受 `0` 到 `2147483647` 的十进制整数，其他值使用各自的默认值。需要单个工具运行超过 2 小时时，可在启动 DSH 前设置 `DSH_DOUBAO_TOOL_TIMEOUT_MS=14400000`（4 小时），无需同时修改空闲时限。
 
