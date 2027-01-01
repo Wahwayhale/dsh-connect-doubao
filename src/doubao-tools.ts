@@ -73,6 +73,85 @@ const TOOL_FENCE_OPEN_RE = new RegExp(
 
 const JSON_FENCE_OPEN_RE = /(?<!`)```[ \t]*json(?:[ \t]*\r?\n|[ \t]*(?=[{\[]))/i
 
+/**
+ * Recovery for a common model slip: it writes the `doubao-tool` language tag
+ * and the JSON payload but omits the opening triple backticks, e.g.
+ *
+ *     doubao-tool
+ *     {"name":"apply_patch","arguments":{...}}
+ *     ```
+ *
+ * Only a marker at the start of its own line counts, so an inline mention in
+ * prose or a four-backtick Markdown example is never mistaken for a call.
+ */
+const BARE_TOOL_MARKER_RE = /[ \t]*doubao-tool[ \t]*\r?\n[ \t]*(?=[{\[])/i
+
+function isAtLineStart(text: string, index: number): boolean {
+  if (index === 0) return true
+  return text[index - 1] === '\n'
+    || (text[index - 1] === '\r' && index >= 2 && text[index - 2] === '\n')
+}
+
+function findBareToolOpen(text: string, from = 0): { start: number; bodyStart: number } | null {
+  const re = new RegExp(BARE_TOOL_MARKER_RE.source, 'ig')
+  re.lastIndex = from
+  let match: RegExpExecArray | null
+  while ((match = re.exec(text)) !== null) {
+    if (isAtLineStart(text, match.index)) {
+      return { start: match.index, bodyStart: match.index + match[0].length }
+    }
+    re.lastIndex = match.index + 1
+  }
+  return null
+}
+
+/** End index (exclusive) of the first JSON object/array starting at `from`, or -1. */
+function findJsonValueEnd(text: string, from: number): number {
+  const first = text[from]
+  if (first !== '{' && first !== '[') return -1
+  let depth = 0
+  let quote = ''
+  let escaped = false
+  for (let i = from; i < text.length; i++) {
+    const ch = text[i]!
+    if (quote !== '') {
+      if (escaped) escaped = false
+      else if (ch === '\\') escaped = true
+      else if (ch === quote) quote = ''
+      continue
+    }
+    if (ch === '"' || ch === '\'') {
+      quote = ch
+      continue
+    }
+    if (ch === '{' || ch === '[') depth++
+    else if (ch === '}' || ch === ']') {
+      depth--
+      if (depth === 0) return i + 1
+      if (depth < 0) return -1
+    }
+  }
+  return -1
+}
+
+function findNextBareToolFence(text: string): MatchedFence | null {
+  const open = findBareToolOpen(text)
+  if (open === null) return null
+  const jsonEnd = findJsonValueEnd(text, open.bodyStart)
+  if (jsonEnd < 0) {
+    const closeStart = findClosingFence(text, open.bodyStart)
+    if (closeStart < 0) return null
+    return { start: open.start, end: closeStart + 3, body: text.slice(open.bodyStart, closeStart) }
+  }
+  let end = jsonEnd
+  let cursor = jsonEnd
+  while (cursor < text.length && (text[cursor] === ' ' || text[cursor] === '\t' || text[cursor] === '\r' || text[cursor] === '\n')) {
+    cursor++
+  }
+  if (text.startsWith('```', cursor) && text[cursor + 3] !== '`') end = cursor + 3
+  return { start: open.start, end, body: text.slice(open.bodyStart, jsonEnd) }
+}
+
 function findClosingFence(text: string, from: number): number {
   let inString = false
   let escaped = false
@@ -193,6 +272,32 @@ function incompleteFenceStart(text: string): number {
 }
 
 /**
+ * A bare marker may be split across stream chunks. Hold any trailing line that
+ * could still turn into `doubao-tool` + newline + `{`/`[` (including the blank
+ * next line while the payload has not arrived yet); release ordinary prose.
+ */
+function incompleteBareToolStart(text: string): number {
+  const lineStart = text.lastIndexOf('\n') + 1
+  const tail = text.slice(lineStart)
+  const trimmedTail = tail.replace(/^[ \t]+/, '')
+  if (trimmedTail === '') {
+    if (lineStart > 0) {
+      let prevEnd = lineStart - 1
+      if (prevEnd > 0 && text[prevEnd - 1] === '\r') prevEnd--
+      const prevStart = text.lastIndexOf('\n', prevEnd - 1) + 1
+      const prev = text.slice(prevStart, prevEnd).replace(/^[ \t]+/, '')
+      if (/^doubao-tool[ \t]*$/i.test(prev)) return prevStart
+    }
+    return -1
+  }
+  if (trimmedTail.toLowerCase() === 'doubao-tool' || 'doubao-tool'.startsWith(trimmedTail.toLowerCase())
+    || /^doubao-tool[ \t]*$/i.test(trimmedTail)) {
+    return lineStart
+  }
+  return -1
+}
+
+/**
  * Emit only irrevocable prose. Retain a possible opener and the whitespace
  * a later stripFenceSpan/trim could remove. Never execute or assign IDs here:
  * parseToolCalls remains the authority on the complete reply, including JSON
@@ -221,17 +326,40 @@ export function createToolProseFilter(tools: readonly InboundTool[]): (piece: st
       const rest = text.slice(cursor)
       const explicit = TOOL_FENCE_OPEN_RE.exec(rest)
       const json = JSON_FENCE_OPEN_RE.exec(rest)
-      const open = json && (!explicit || json.index < explicit.index) ? json : explicit
+      const bare = findBareToolOpen(rest)
+      let open: { kind: 'explicit' | 'json' | 'bare'; index: number; length: number } | undefined
+      if (explicit) open = { kind: 'explicit', index: explicit.index, length: explicit[0].length }
+      if (json && (!open || json.index < open.index)) {
+        open = { kind: 'json', index: json.index, length: json[0].length }
+      }
+      if (bare && (!open || bare.start < open.index)) {
+        open = { kind: 'bare', index: bare.start, length: bare.bodyStart - bare.start }
+      }
       if (!open) {
-        end = cursor + incompleteFenceStart(rest)
+        const fenceStart = incompleteFenceStart(rest)
+        // A trailing prefix like "do" is only a possible bare marker when it
+        // starts a line; mid-line continuations (e.g. after a four-tick
+        // example) must stay live prose.
+        const bareStart = (previous === '' || previous === '\n' || rest.includes('\n'))
+          ? incompleteBareToolStart(rest)
+          : -1
+        end = cursor + (bareStart >= 0 && bareStart < fenceStart ? bareStart : fenceStart)
         break
       }
       const start = cursor + open.index
-      const body = start + open[0].length
+      const body = start + open.length
+      if (open.kind === 'bare') {
+        // parseToolCalls is the authority: keep everything from the bare marker
+        // pending until the complete reply is known. If it really was prose,
+        // the final reconcile pass releases it at finish.
+        deferred = true
+        end = incompleteFenceStart(text.slice(0, start))
+        break
+      }
       const close = findClosingFence(text, body)
       // Keep the whole JSON pending until its apparent close is unambiguous.
       const after = close < 0 ? undefined : text.slice(close + 3)
-      if (open === json && after !== undefined) jsonCloseTag = advanceToolTag(after)
+      if (open.kind === 'json' && after !== undefined) jsonCloseTag = advanceToolTag(after)
       if (jsonCloseTag !== undefined || !after?.trim()) {
         inFence = close < 0
         // Removing an inner fence can turn the preceding language marker
@@ -239,7 +367,7 @@ export function createToolProseFilter(tools: readonly InboundTool[]): (piece: st
         end = incompleteFenceStart(text.slice(0, start))
         break
       }
-      if (open === json) {
+      if (open.kind === 'json') {
         // A later explicit call changes whether a JSON call is prose. Defer
         // just this ambiguous suffix, not the prose which preceded it.
         const raw = text.slice(body, close)
@@ -351,6 +479,18 @@ export function parseToolCalls(
   let rest = text
   for (;;) {
     const match = findNextFence(rest, TOOL_FENCE_OPEN_RE)
+    if (match === null) break
+    const raw = match.body.trim()
+    rest = stripFenceSpan(rest, match.start, match.end)
+    const parsed = parseCallJsonList(raw, false, declaredTools)
+    rejectedCalls ||= parsed.rejected
+    for (const r of parsed.reasons) rejectionReasons.push(r)
+    for (const call of parsed.calls) calls.push({ id: makeId(calls.length), ...call })
+  }
+  // Recover replies where the model wrote the bare `doubao-tool` marker but
+  // forgot the opening triple backticks (2027-01-01, observed in the wild).
+  for (;;) {
+    const match = findNextBareToolFence(rest)
     if (match === null) break
     const raw = match.body.trim()
     rest = stripFenceSpan(rest, match.start, match.end)
@@ -615,7 +755,14 @@ function parseCallJsonList(
   strictKeys: boolean,
   declaredTools: readonly InboundTool[],
 ): { calls: Array<{ name: string; arguments: string }>; rejected: boolean; reasons: string[] } {
-  const parsedOuter = tryParseRelaxedJson(raw)
+  let parsedOuter = tryParseRelaxedJson(raw)
+  if (!parsedOuter.ok) {
+    // Tolerate a stray closing fence left at the tail of the payload
+    // ("...}\n```"), the observed shape of "Unexpected non-whitespace
+    // character after JSON at position N (line 2 column 1)".
+    const withoutFence = raw.replace(/\r?\n?[ \t]*`{3,}[ \t]*$/, '').trimEnd()
+    if (withoutFence !== raw) parsedOuter = tryParseRelaxedJson(withoutFence)
+  }
   if (!parsedOuter.ok) {
     return {
       calls: [],

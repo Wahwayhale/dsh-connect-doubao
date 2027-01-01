@@ -123,6 +123,19 @@ describe('incremental SSE', () => {
 })
 
 describe('tool-safe incremental prose', () => {
+  it('holds a bare doubao-tool marker (missing opening ticks) until the full reply is known', () => {
+    const text = '前文。\n\ndoubao-tool\n' + call + '\n```\n后文。'
+    const parsed = parseToolCalls(text, tools)
+    expect(parsed.calls).toHaveLength(1)
+    for (let i = 0; i <= text.length; i++) {
+      const push = createToolProseFilter(tools)
+      const emitted = push(text.slice(0, i)) + push(text.slice(i))
+      expect(parsed.text.startsWith(emitted), `split ${i}: ${JSON.stringify(emitted)}`).toBe(true)
+      expect(emitted).not.toMatch(/hidden|doubao-tool/)
+    }
+    expect([...text].map(createToolProseFilter(tools)).join('')).not.toMatch(/hidden|doubao-tool/)
+  })
+
   it('keeps a pending opener that can reform after removing another fence', () => {
     const open = fence.split('\n')[0]!
     for (const chunks of [
