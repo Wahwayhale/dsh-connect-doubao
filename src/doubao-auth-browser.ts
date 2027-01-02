@@ -180,8 +180,17 @@ async function probeDevtools(port: number): Promise<string | undefined> {
   return undefined
 }
 
-/** Poll `http://127.0.0.1:<port>/json/version` until it answers or the browser exits. */
-async function waitForDevtools(
+/**
+ * Poll `http://127.0.0.1:<port>/json/version` until it answers or the budget
+ * runs out.
+ *
+ * A launcher process exiting is NOT a reason to stop polling. On Windows the
+ * `msedge.exe` launcher hands the URL off and exits in ~50ms while the real
+ * browser — with our dedicated profile and dynamic debug port — is still
+ * starting and serves CDP ~400ms later. Bailing out on `isChildExited()`
+ * aborted sign-in before the user ever saw the window (#41).
+ */
+export async function waitForDevtools(
   port: number,
   deadline: number,
   isChildExited: () => boolean,
@@ -190,17 +199,34 @@ async function waitForDevtools(
     const wsUrl = await probeDevtools(port)
     if (wsUrl !== undefined) return { wsUrl, port, attachedExisting: false }
     if (isChildExited()) {
-      // Chrome hands off to an already-running instance on the same profile and
-      // exits immediately; check the default `--verify`/`--relay` port once.
+      // The launcher may have handed off to an already-running instance that
+      // listens on the default `--verify`/`--relay` port. Use it if present,
+      // but keep polling the dynamic port otherwise: the launcher exit says
+      // nothing about whether OUR browser is ready yet.
       const existing = await probeDevtools(DEFAULT_DEBUG_PORT)
       if (existing !== undefined) {
         return { wsUrl: existing, port: DEFAULT_DEBUG_PORT, attachedExisting: true }
       }
-      return undefined
     }
     await sleep(300)
   }
   return undefined
+}
+
+/**
+ * True only when the browser we attached to is really unreachable.
+ *
+ * `childExited` alone is not enough: the Windows launcher exits immediately
+ * while CDP on our dynamic port stays up for the whole sign-in. Callers must
+ * probe the endpoint before telling the user their browser closed (#41).
+ */
+export async function isBrowserGone(
+  childExited: boolean,
+  attachedExisting: boolean,
+  port: number,
+): Promise<boolean> {
+  if (!childExited || attachedExisting) return false
+  return (await probeDevtools(port)) === undefined
 }
 
 /** The global WebSocket (Node 22+), typed structurally to avoid lib assumptions. */
@@ -393,14 +419,14 @@ export async function browserLogin(options: BrowserLoginOptions = {}): Promise<B
     let checkedInitial = false
     let preferredWaitStartedAt: number | undefined
     while (Date.now() < deadline) {
-      if (!attachedExisting && childExited) {
+      if (await isBrowserGone(childExited, attachedExisting, activePort)) {
         return { ok: false, reason: '浏览器窗口已关闭，登录未完成。' }
       }
       let cookies: CdpCookie[] = []
       try {
         cookies = await readCookies(wsUrl)
       } catch (error: unknown) {
-        if (!attachedExisting && childExited) {
+        if (await isBrowserGone(childExited, attachedExisting, activePort)) {
           return { ok: false, reason: '浏览器窗口已关闭，登录未完成。' }
         }
         // The page may be mid-navigation; retry until the deadline.
