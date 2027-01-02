@@ -28,7 +28,7 @@
 import { spawn, type ChildProcess } from 'node:child_process'
 import { existsSync, readFileSync, readdirSync } from 'node:fs'
 import { isAbsolute, join, resolve, sep } from 'node:path'
-import type { ChatRequestOptions, DoubaoChatResult, StreamCallbacks } from './doubao-types.ts'
+import type { ChatRequestOptions, DoubaoChatResult, DoubaoContextWindowUsage, DoubaoUpstreamTelemetry, StreamCallbacks } from './doubao-types.ts'
 import { PendingCliTools } from './doubao-tool-deadlines.ts'
 import { waitForCliExit, watchCliClose } from './doubao-cli-process.ts'
 import { CliFrameReader, isRunCodeNotFound, ptcReplyText, PtcStderr, ptcUnavailableError } from './doubao-cli-transport.ts'
@@ -42,6 +42,22 @@ export const ACP_SESSION_IDLE_TTL_MS = 60 * 60 * 1000
 export const ACP_TURN_MAX_MS = 0
 const ACP_HANDSHAKE_TIMEOUT_MS = 45_000
 const ACP_ABORT_GRACE_MS = 15_000
+const ACP_COMPACT_TIMEOUT_MS = 20_000
+/** Break out of runaway `Function(run_code) not found` native loops early (measured 15× / 58.9s in wild). */
+export const PTC_MAX_CONSECUTIVE_NOT_FOUND = 3
+
+/**
+ * Headroom reserved when sending the first prompt into a `/compact`-cleared ACP
+ * section: Doubao CLI prepends up to 12,288 chars of prior-message excerpts
+ * (`acp:compact:<id>`) before `\n\nCurrent user request:\n`.
+ */
+export const ACP_COMPACT_CARRY_MAX_BYTES = 40_000
+export const ACP_COMPACT_CARRY_MAX_CODEPOINTS = 16_384
+
+export interface AcpCompactResult {
+  ok: boolean
+  mode: 'acp-section' | 'retired' | 'noop'
+}
 
 type SpawnFn = typeof spawn
 
@@ -114,6 +130,8 @@ interface ActiveTurnState {
     diagnostics: Set<string>
     /** An unkeyed failure cannot be cleared by another unkeyed tool. */
     failedTools: Set<string | undefined>
+    /** Consecutive `Function(run_code) not found` failures before any answer prose arrives. */
+    consecutiveNotFound: number
     stderr: PtcStderr
   } | undefined
   textParts: string[]
@@ -123,8 +141,20 @@ interface ActiveTurnState {
   onExternalActivity?: (() => void) | undefined
   onNoReplay?: (() => void) | undefined
   onActivity?: (() => void) | undefined
+  /** Abort this turn immediately with a terminal error (timeout or runaway PTC loop). */
+  expire?: ((error: DoubaoUpstreamError) => void) | undefined
   /** Tool calls currently executing inside the CLI (idle timeout is suspended while non-empty). */
   pendingTools: PendingCliTools
+  /** True while upstream `compaction_update` is in progress (suspends idle timeout). */
+  upstreamCompacting: boolean
+  /** True once upstream CLI auto-compaction is observed during this turn. */
+  upstreamCompacted: boolean
+  /** Non-failed `MemoryEventTool` / compaction tool call ids observed during this turn. */
+  compactionToolIds: Set<string>
+  /** Optional summary text emitted by `compaction_update` / `compaction_summary_chunk`. */
+  compactionSummaryParts: string[]
+  /** Latest upstream `usage_update` snapshot reported for this turn. */
+  contextWindowUsage: DoubaoContextWindowUsage | undefined
 }
 
 interface PoolSession {
@@ -136,6 +166,9 @@ interface PoolSession {
   modelId: string | undefined
   effort: string | undefined
   mode: string | undefined
+  supportsCompact: boolean
+  compactedClean: boolean
+  completedTurns: number
   lastUsedAt: number
   busy: boolean
   closed: boolean
@@ -180,6 +213,64 @@ function abortError(): Error {
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === 'object' && !Array.isArray(value)
+}
+
+function nonNegInt(value: unknown): number | undefined {
+  const n = typeof value === 'number' ? value : typeof value === 'string' && /^\d+$/.test(value) ? Number(value) : NaN
+  return Number.isFinite(n) && n >= 0 ? Math.round(n) : undefined
+}
+
+const COMPACTION_TOOL_TITLE_RE = /(?:^|\b)MemoryEventTool(?:\b|$)|compact(?:ing|ed)?\s+(?:context|conversation|history|memory)|context\s+compact(?:ion|ed|ing)?|(?:正在)?(?:自动)?压缩(?:上下文|对话|历史|记忆)|(?:上下文|对话)(?:已|自动)?压缩|整理(?:上下文|对话)?记忆/i
+
+/**
+ * Detect Doubao CLI's server-side auto-compaction tool updates (`block_type: 10024`
+ * `MemoryEventTool`, which ACP publishes as `tool_call` / `tool_call_update` with
+ * `kind: "other"`). Never inspects `rawInput`/`rawOutput` or file/shell tool kinds.
+ */
+export function isUpstreamCompactionToolUpdate(update: Record<string, unknown>): boolean {
+  const kind = update['kind']
+  if (kind !== undefined && kind !== 'other') return false
+  const title = typeof update['title'] === 'string' ? update['title'].trim() : ''
+  const name = typeof update['name'] === 'string' ? update['name'].trim() : ''
+  return (title !== '' && COMPACTION_TOOL_TITLE_RE.test(title))
+    || (name !== '' && COMPACTION_TOOL_TITLE_RE.test(name))
+}
+
+/** Parse an ACP `usage_update` payload into `DoubaoContextWindowUsage`. */
+export function parseAcpUsageUpdate(update: Record<string, unknown>): DoubaoContextWindowUsage | undefined {
+  const used = nonNegInt(update['used'])
+  const size = nonNegInt(update['size'])
+  if (used === undefined || used <= 0 || size === undefined || size <= 0) return undefined
+  const meta = isRecord(update['_meta']) ? update['_meta'] : undefined
+  const parts = isRecord(meta?.['parts']) ? meta['parts'] : meta
+  const systemPrompt = nonNegInt(parts?.['systemPrompt'] ?? parts?.['system_prompt']) ?? 0
+  const tools = nonNegInt(parts?.['tools']) ?? 0
+  const skills = nonNegInt(parts?.['skills']) ?? 0
+  const rawMessages = nonNegInt(parts?.['messages'])
+  const messages = rawMessages !== undefined
+    ? rawMessages
+    : Math.max(0, used - systemPrompt - tools - skills)
+  return {
+    systemPrompt,
+    messages,
+    skills,
+    tools,
+    totalWindowSize: size,
+    totalUsed: used,
+  }
+}
+
+function extractTextFromBlocks(blocks: unknown): string {
+  if (typeof blocks === 'string') return blocks
+  if (!Array.isArray(blocks)) return ''
+  const parts: string[] = []
+  for (const item of blocks) {
+    if (typeof item === 'string') { parts.push(item); continue }
+    if (isRecord(item) && typeof item['text'] === 'string' && item['text'] !== '') {
+      parts.push(item['text'])
+    }
+  }
+  return parts.join('\n')
 }
 
 function unwrapJson(value: unknown): unknown {
@@ -268,6 +359,13 @@ export class DoubaoAcpPool {
   /** Active pool size (for diagnostics & tests). */
   get size(): number {
     return this.sessions.size
+  }
+
+  /** Whether a live warm ACP session exists for this shim session key. */
+  hasWarmSession(sessionKey: string): boolean {
+    if (!sessionKey) return false
+    const s = this.sessions.get(`sk:${sessionKey}`)
+    return s !== undefined && this.isReusable(s)
   }
 
   /** Live snapshot of warm ACP sessions for the UI status monitor (secret-free). */
@@ -473,6 +571,7 @@ export class DoubaoAcpPool {
           })
           if (cmds.length >= 64) break
         }
+        session.supportsCompact = cmds.some((c) => c.name === 'compact')
         if (cmds.length > 0) this.availableCommands = cmds
         return
       }
@@ -480,10 +579,58 @@ export class DoubaoAcpPool {
       if (sid !== session.acpSessionId) return
       const turn = session.activeTurn
       if (!turn) return
+      if (kind === 'usage_update') {
+        const usage = parseAcpUsageUpdate(update)
+        if (usage !== undefined) turn.contextWindowUsage = usage
+        turn.onActivity?.()
+        turn.onExternalActivity?.()
+        return
+      }
+      if (kind === 'compaction_update') {
+        const status = typeof update['status'] === 'string' ? update['status'] : ''
+        if (status === 'in_progress') {
+          turn.upstreamCompacting = true
+        } else if (status === 'completed') {
+          turn.upstreamCompacting = false
+          turn.upstreamCompacted = true
+          const summary = extractTextFromBlocks(update['summary'])
+          if (summary.trim() !== '') turn.compactionSummaryParts.push(summary)
+        } else if (status === 'failed' || status === 'cancelled' || status === 'canceled') {
+          turn.upstreamCompacting = false
+        }
+        turn.onActivity?.()
+        turn.onExternalActivity?.()
+        return
+      }
+      if (kind === 'compaction_summary_chunk') {
+        const content = update['content']
+        if (isRecord(content) && content['type'] === 'text' && typeof content['text'] === 'string' && content['text'] !== '') {
+          turn.compactionSummaryParts.push(content['text'])
+        }
+        turn.upstreamCompacted = true
+        turn.onActivity?.()
+        turn.onExternalActivity?.()
+        return
+      }
       if (kind === 'tool_call' || kind === 'tool_call_update') {
         turn.onNoReplay?.()
         const id = update['toolCallId']
         const status = update['status']
+        const idKey = typeof id === 'string' && id !== '' ? id : '__unnamed__'
+        if (isUpstreamCompactionToolUpdate(update)) {
+          if (status === 'failed' || status === 'cancelled' || status === 'canceled') {
+            turn.compactionToolIds.delete(idKey)
+          } else {
+            turn.compactionToolIds.add(idKey)
+            if (status === 'completed') turn.upstreamCompacted = true
+          }
+        } else if (turn.compactionToolIds.has(idKey)) {
+          if (status === 'failed' || status === 'cancelled' || status === 'canceled') {
+            turn.compactionToolIds.delete(idKey)
+          } else if (status === 'completed') {
+            turn.upstreamCompacted = true
+          }
+        }
         // Only an actual failed notification is evidence. The input can contain
         // arbitrary example code and this warm child can serve many later turns.
         if (turn.ptc) {
@@ -492,8 +639,15 @@ export class DoubaoAcpPool {
           if (keyed && missing) turn.ptc.diagnostics.add(id)
           if (status === 'failed' && (missing || (keyed && turn.ptc.diagnostics.has(id)))) {
             turn.ptc.failedTools.add(keyed ? id : undefined)
+            turn.ptc.consecutiveNotFound += 1
+            if (turn.ptc.consecutiveNotFound >= PTC_MAX_CONSECUTIVE_NOT_FOUND && turn.textParts.length === 0) {
+              turn.onNoReplay?.()
+              turn.expire?.(ptcUnavailableError())
+              return
+            }
           } else if (status === 'completed' && keyed) {
             turn.ptc.failedTools.delete(id)
+            turn.ptc.consecutiveNotFound = 0
           }
         }
         if (status === 'completed' || status === 'failed' || status === 'cancelled' || status === 'canceled') {
@@ -516,7 +670,10 @@ export class DoubaoAcpPool {
       if (kind === 'agent_message_chunk') {
         // A later answer can recover from the native attempt. Explicit errors
         // in the answer itself are checked on the assembled text, not per token.
-        if (turn.ptc?.failedTools.size && piece.trim()) turn.ptc.failedTools.clear()
+        if (turn.ptc && piece.trim()) {
+          if (turn.ptc.failedTools.size) turn.ptc.failedTools.clear()
+          turn.ptc.consecutiveNotFound = 0
+        }
         turn.textParts.push(piece)
         turn.onText?.(piece)
       } else if (kind === 'agent_thought_chunk') {
@@ -661,6 +818,9 @@ export class DoubaoAcpPool {
       modelId: undefined,
       effort: undefined,
       mode: undefined,
+      supportsCompact: false,
+      compactedClean: false,
+      completedTurns: 0,
       lastUsedAt: Date.now(),
       busy: false,
       closed: false,
@@ -762,22 +922,114 @@ export class DoubaoAcpPool {
     // turn with changed directories has to rebuild its full context.
     const skillArgs = buildSkillDirArgs(this.deps.extraSkillDirs?.())
     const existing = this.sessions.get(key)
-    if (existing !== undefined && existing.skillArgs.length === skillArgs.length
-      && existing.skillArgs.every((arg, i) => arg === skillArgs[i]) && !existing.busy && this.isReusable(existing) && options.continueConversation === true
+    const sameSkills = existing !== undefined
+      && existing.skillArgs.length === skillArgs.length
+      && existing.skillArgs.every((arg, i) => arg === skillArgs[i])
+    if (existing !== undefined && sameSkills && !existing.busy && this.isReusable(existing)
+      && !existing.compactedClean
+      && options.continueConversation === true
       && (options.conversationId === undefined || options.conversationId === (existing.conversationId ?? existing.acpSessionId))) {
       // Keep LRU ordering fresh: re-insert.
       this.sessions.delete(key)
       this.sessions.set(key, existing)
       return { session: existing, warm: true }
     }
+    // Reuse a warm ACP session whose server context section was just cleared via `/compact`.
+    // Only allowed when the caller explicitly passes `reuseCompactedSection: true` (post-compaction
+    // checkpoint turn); ordinary branches/rewinds still retire and spawn a fresh thread.
+    if (existing !== undefined && sameSkills && !existing.busy && this.isReusable(existing)
+      && existing.compactedClean
+      && options.continueConversation !== true
+      && options.reuseCompactedSection === true) {
+      existing.compactedClean = false
+      this.sessions.delete(key)
+      this.sessions.set(key, existing)
+      return { session: existing, warm: true }
+    }
     if (existing !== undefined) {
       // Either dead, busy on another turn, or caller says this is a NEW conversation
-      // (e.g. after DSH compaction): retire old warm session so we never mix histories.
+      // (e.g. after DSH compaction without in-place section reset): retire old warm session so we never mix histories.
       existing.closingForReplace = true
       this.retireSession(existing)
     }
 
     return { session: this.spawnSession(key, skillArgs), warm: false }
+  }
+
+  /**
+   * Synchronize a DSH compaction onto the corresponding warm ACP session.
+   *
+   * When Doubao CLI advertises `/compact` (which invokes server `clear_context` /
+   * `startContextSection` without an LLM inference call), sends `/compact` on the
+   * same warm ACP process so DSH and Doubao CLI reset their context window
+   * simultaneously on the same cloud conversation. Falls back to retiring the
+   * warm session so the next turn opens cleanly without pre-compaction history.
+   */
+  async compact(sessionKey: string, externalSignal?: AbortSignal): Promise<AcpCompactResult> {
+    if (!sessionKey) return { ok: true, mode: 'noop' }
+    const signal = externalSignal ? AbortSignal.any([externalSignal, this.shutdown.signal]) : this.shutdown.signal
+    if (signal.aborted) return { ok: false, mode: 'noop' }
+    try {
+      return await this.deps.enqueue(async () => {
+        this.sweepIdle()
+        const key = `sk:${sessionKey}`
+        const s = this.sessions.get(key)
+        if (!s) return { ok: true, mode: 'noop' }
+        if (s.busy || !this.isReusable(s)) {
+          if (!this.isReusable(s)) this.retireSession(s)
+          return { ok: false, mode: 'retired' }
+        }
+        if (s.compactedClean) return { ok: true, mode: 'acp-section' }
+        if (s.conversationId === undefined && s.acpSessionId !== '') {
+          s.conversationId = this.deps.resolveConversationId !== undefined
+            ? this.deps.resolveConversationId(s.acpSessionId)
+            : extractConversationIdFromValues(this.readDbValues(s.acpSessionId), s.acpSessionId)
+        }
+        if (!s.supportsCompact || s.completedTurns <= 0) {
+          s.closingForReplace = true
+          this.retireSession(s)
+          return { ok: true, mode: 'retired' }
+        }
+        s.busy = true
+        s.stderr = ''
+        const onAbort = (): void => {
+          this.sendNotification(s, 'session/cancel', { sessionId: s.acpSessionId })
+          this.retireSession(s)
+        }
+        signal.addEventListener('abort', onAbort, { once: true })
+        try {
+          if (signal.aborted) {
+            this.retireSession(s)
+            return { ok: false, mode: 'retired' }
+          }
+          const res = await this.sendRequest<PromptResult>(
+            s,
+            'session/prompt',
+            {
+              sessionId: s.acpSessionId,
+              prompt: [{ type: 'text', text: '/compact' }],
+            },
+            ACP_COMPACT_TIMEOUT_MS,
+          )
+          if (signal.aborted || s.closed || s.frames.error || res?.stopReason !== 'end_turn') {
+            this.retireSession(s)
+            return { ok: false, mode: 'retired' }
+          }
+          s.compactedClean = true
+          return { ok: true, mode: 'acp-section' }
+        } catch {
+          this.retireSession(s)
+          return { ok: false, mode: 'retired' }
+        } finally {
+          signal.removeEventListener('abort', onAbort)
+          s.busy = false
+          s.lastUsedAt = Date.now()
+          if (s.exitWait) await s.exitWait
+        }
+      }, signal)
+    } catch {
+      return { ok: false, mode: 'noop' }
+    }
   }
 
   async chat(prompt: string, options: AcpChatCallOptions): Promise<DoubaoChatResult> {
@@ -802,7 +1054,7 @@ export class DoubaoAcpPool {
       }
       const turn: ActiveTurnState = {
         ptc: isPtcToolSet(options.declaredTools)
-          ? { diagnostics: new Set(), failedTools: new Set(), stderr: new PtcStderr() }
+          ? { diagnostics: new Set(), failedTools: new Set(), consecutiveNotFound: 0, stderr: new PtcStderr() }
           : undefined,
         textParts,
         thoughtParts,
@@ -810,7 +1062,13 @@ export class DoubaoAcpPool {
         onThinking: options.callbacks?.onThinking,
         onExternalActivity: options.callbacks?.onActivity,
         onNoReplay: options.onNoReplay,
+        expire,
         pendingTools: new PendingCliTools(expire),
+        upstreamCompacting: false,
+        upstreamCompacted: false,
+        compactionToolIds: new Set(),
+        compactionSummaryParts: [],
+        contextWindowUsage: undefined,
       }
 
       const idleTimeoutMs = this.deps.timeoutMs
@@ -855,8 +1113,8 @@ export class DoubaoAcpPool {
         turn.onActivity = () => {
           if (idleTimer !== undefined) clearTimeout(idleTimer)
           // Tools own independent deadlines. Normal idle time resumes only
-          // after the last one finishes; a long series has no shared cap.
-          if (s.exited || idleTimeoutMs <= 0 || turn.pendingTools.size > 0) return
+          // after the last one finishes (and after any upstream compaction ends).
+          if (s.exited || idleTimeoutMs <= 0 || turn.pendingTools.size > 0 || turn.upstreamCompacting) return
           idleTimer = setTimeout(() => timedOut('长时间无新输出', idleTimeoutMs), idleTimeoutMs)
           idleTimer.unref?.()
         }
@@ -899,6 +1157,17 @@ export class DoubaoAcpPool {
             : extractConversationIdFromValues(this.readDbValues(s.acpSessionId), s.acpSessionId)
         }
         const conversationId = s.conversationId ?? s.acpSessionId
+        s.completedTurns += 1
+        const compacted = turn.upstreamCompacted || turn.compactionToolIds.size > 0
+        const compactionSummary = turn.compactionSummaryParts.join('').trim()
+        const telemetry: DoubaoUpstreamTelemetry | undefined =
+          turn.contextWindowUsage !== undefined || compacted
+            ? {
+                ...(turn.contextWindowUsage !== undefined ? { contextWindowUsage: turn.contextWindowUsage } : {}),
+                ...(compacted ? { compacted: true } : {}),
+                ...(compactionSummary !== '' ? { compactionSummary } : {}),
+              }
+            : undefined
 
         return {
           text: text !== '' ? text : '（豆包 CLI 返回了空回复）',
@@ -907,6 +1176,7 @@ export class DoubaoAcpPool {
           ...(replayedHistory ? { replayedHistory: true } : {}),
           thinking: reasoningText.length > 0,
           ...(reasoningText !== '' ? { reasoningText } : {}),
+          ...(telemetry !== undefined ? { telemetry } : {}),
           images: [],
         }
       } catch (error) {

@@ -6,7 +6,7 @@
 
 > **DSH Connect Doubao** 通过官方豆包 CLI 将豆包接入 Windows x64 上的 DeepSeek Harness 0.3 / 0.4。支持多模型流式对话、工作区读图、Seedream 生图与改图，以及按权限启用的原生工具。可在设置页和对话框小卡片管理模型、云端会话、任务与积分。
 
-**[3.1.0 更新说明](./CHANGELOG.md)**：修复工具模拟下发送图片误调 `read_image` 死循环的问题（同时保留工作区读图与第三方视觉插件），新增漏写开围栏反引号的裸 `doubao-tool` 调用恢复与尾部多余围栏清理，并加固 Windows CRLF 流式过滤与 Markdown 代码块隔离。从 2.x 升级时仍请留意 3.0.0 的模型勾选、图片大小上限与 `DSH_HOME` 数据目录说明。
+**[3.2.0 更新说明](./CHANGELOG.md)**：新增 DSH ⇄ 豆包 CLI 双向同步自动压缩（对齐 `memory_profile` 阈值、热会话原地 `/compact` 与上游压缩感知）；工具契约体积压缩 62.8%、禁止原生工具错调并支持只读工具同轮并发、PTC 3 次空转熔断、回收 ACP 不误杀共享服务、DPAPI 异步续期落盘与 3.5 秒预检超时上限；默认自动开启豆包 CLI 共享后台服务并在「登录与运维」提供开关。从 2.x 升级时仍请留意 3.0.0 的模型勾选、图片大小上限与 `DSH_HOME` 数据目录说明。
 
 ![设置页「能力与偏好」：7 个权限分组与 CLI 技能目录](docs/assets/dsh-connect-doubao-quota-card.png)
 

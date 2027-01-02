@@ -18,6 +18,7 @@ import { readInstalledClientIdentity } from './doubao-client-identity.ts'
 import {
   loadDoubaoCredentials,
   saveBrowserCredentials,
+  saveBrowserCredentialsAsync,
   type DoubaoCredentials,
 } from './doubao-auth.ts'
 
@@ -208,6 +209,30 @@ export function persistRenewals(
   }
 }
 
+export async function persistRenewalsAsync(
+  save: (pairs: Map<string, string>) => Promise<void> = saveBrowserCredentialsAsync,
+  base?: DoubaoCredentials,
+): Promise<boolean> {
+  if (renewals.size === 0) return false
+  const credentials = base ?? pendingPersistBase ?? loadDoubaoCredentials()
+  if (!credentials.ok) return false
+  let changed = false
+  for (const [name, value] of renewals) {
+    if (credentials.pairs.get(name) !== value) {
+      changed = true
+      break
+    }
+  }
+  if (!changed) return false
+  try {
+    await save(currentCookiePairs(credentials))
+    lastRenewalPersistAt = Date.now()
+    return true
+  } catch {
+    return false
+  }
+}
+
 function scheduleRenewalPersist(): void {
   if (process.env.DSH_DOUBAO_DISABLE_RENEWAL_PERSIST === '1') return
   if (renewalPersistTimer !== undefined) return
@@ -219,7 +244,7 @@ function scheduleRenewalPersist(): void {
     renewalPersistTimer = undefined
     const base = pendingPersistBase
     pendingPersistBase = undefined
-    persistRenewals(saveBrowserCredentials, base)
+    void persistRenewalsAsync(saveBrowserCredentialsAsync, base)
   }, Math.max(0, due - now))
   renewalPersistTimer.unref?.()
 }

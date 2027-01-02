@@ -89,6 +89,7 @@ function render(props: DoubaoCardProps = {}) {
   return {
     text, buttons, rename: inputs.find(input => input.type === 'text'), click: (label: string) => buttons.get(label)!(),
     syncDelete: inputs.find(input => input.name === 'syncDeleteCloudSessions'),
+    autoService: inputs.find(input => input.name === 'autoStartCliService'),
   }
 }
 
@@ -391,4 +392,57 @@ it('clears private rows, drafts, paging and a late export when relogin starts, t
   expect(writeText).not.toHaveBeenCalled()
   expect(final.buttons.has(t('sessions.importDigest'))).toBe(true)
   expect(final.text).not.toContain(t('sessions.exportFailed'))
+})
+
+it('defaults autoStartCliService to checked on the system tab and starts stopped service when re-enabled', async () => {
+  let savedAuto: boolean | undefined
+  let running = false
+  const request = vi.fn(async (url: string, init?: RequestInit) => {
+    if (url === DOUBAO_SAVE_PATH && init?.method === 'GET') {
+      return Response.json({ ok: true, value: savedAuto === undefined ? {} : { autoStartCliService: savedAuto } })
+    }
+    if (url === DOUBAO_SAVE_PATH && init?.method === 'POST') {
+      const body = JSON.parse(String(init.body)) as { field: string; value: boolean }
+      if (body.field === 'autoStartCliService') savedAuto = body.value
+      return Response.json({ ok: true, value: { autoStartCliService: savedAuto } })
+    }
+    if (url === DOUBAO_SYSTEM_PATH && init?.method === 'GET') {
+      return Response.json({ ok: true, running, pid: running ? 9001 : null, summary: running ? '运行中' : '服务任务状态：未开启' })
+    }
+    if (url === DOUBAO_SYSTEM_PATH && init?.method === 'POST') {
+      const body = JSON.parse(String(init.body)) as { action: string }
+      if (body.action === 'service-start') running = true
+      return Response.json({ ok: true, running, pid: running ? 9001 : null, summary: '服务任务状态：已开启（运行中）' })
+    }
+    if (url === DOUBAO_CLI_PATH) return Response.json({ loggedIn: true, loginPending: false })
+    if (url === DOUBAO_ACP_POOL_PATH) return Response.json({ activeCount: 0, maxSessions: 3, sessions: [] })
+    if (url.startsWith(DOUBAO_CLOUD_SESSIONS_PATH)) return Response.json({ ok: true, sessions: [] })
+    return Response.json({}, { status: 503 })
+  })
+  vi.stubGlobal('fetch', request)
+
+  const overview = await settle()
+  overview.click(t('tabs.system'))
+  const system = await settle()
+  expect(system.autoService).toMatchObject({ checked: true, disabled: false })
+  expect(system.text).toContain(t('ops.autoStartLabel'))
+
+  // Disable auto-start -> persists false, does not call service-start.
+  system.autoService!.onChange!({ currentTarget: { checked: false } })
+  const disabled = await settle()
+  expect(disabled.autoService).toMatchObject({ checked: false })
+  expect(savedAuto).toBe(false)
+  expect(request.mock.calls.some(([url, init]) => url === DOUBAO_SYSTEM_PATH && init?.method === 'POST')).toBe(false)
+
+  // Re-enable while service is stopped -> persists true and triggers service-start.
+  disabled.autoService!.onChange!({ currentTarget: { checked: true } })
+  const reenabled = await settle()
+  const final = await settle()
+  expect(reenabled.autoService).toMatchObject({ checked: true })
+  expect(savedAuto).toBe(true)
+  expect(request).toHaveBeenCalledWith(DOUBAO_SYSTEM_PATH, expect.objectContaining({
+    method: 'POST',
+    body: JSON.stringify({ action: 'service-start' }),
+  }))
+  expect(final.text).toContain('PID 9001')
 })

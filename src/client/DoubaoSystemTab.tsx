@@ -1,10 +1,12 @@
 import { useCallback, useEffect, useState, type ReactElement } from 'react'
 import {
+  DOUBAO_AUTO_START_CLI_SERVICE_FIELD,
   DOUBAO_SYSTEM_PATH,
+  autoStartCliServiceOf,
   type CliDiagnosticReportView,
   type CliServiceStatusView,
 } from './contract.ts'
-import { useSyncDeleteCloudSessions, WRITE_HEADERS, type CardSettings } from './DoubaoCardSettings.ts'
+import { useBooleanSetting, useSyncDeleteCloudSessions, WRITE_HEADERS, type CardSettings } from './DoubaoCardSettings.ts'
 import { useAcpPool } from './DoubaoAcpPoolStore.ts'
 import { DoubaoCloudSessions, useCloudSessions } from './DoubaoCloudSessions.tsx'
 import { DoubaoAuthSection, DoubaoCliPanel, useCliLogin, type AuthSession } from './DoubaoLogin.tsx'
@@ -94,6 +96,7 @@ export function DoubaoSystemTab({ active, t, settings, session, summary }: {
 }): ReactElement | null {
   const { canWrite } = settings
   const syncDelete = useSyncDeleteCloudSessions(settings)
+  const autoService = useBooleanSetting(settings, DOUBAO_AUTO_START_CLI_SERVICE_FIELD, autoStartCliServiceOf, t)
   const cloud = useCloudSessions(t, summary.account)
   const { cloudLoaded, loadCloudSessions } = cloud
   const [serviceStatus, setServiceStatus] = useState<CliServiceStatusView | undefined>(undefined)
@@ -140,6 +143,13 @@ export function DoubaoSystemTab({ active, t, settings, session, summary }: {
     }
   }, [])
 
+  const onToggleAutoService = useCallback(async (next: boolean): Promise<void> => {
+    const saved = await autoService.toggle(next)
+    if (saved && next && serviceStatus !== undefined && !serviceStatus.running) {
+      void onRunServiceAction('service-start')
+    }
+  }, [autoService, onRunServiceAction, serviceStatus])
+
   const onRunDiagnostic = useCallback(async (): Promise<void> => {
     setDiagBusy(true)
     try {
@@ -183,6 +193,20 @@ export function DoubaoSystemTab({ active, t, settings, session, summary }: {
         {serviceStatus !== undefined && (
           <div className="dbq-note">{serviceStatus.summary}</div>
         )}
+        <label className={autoService.checked ? 'dbq-model dbq-model-checked' : 'dbq-model'}>
+          <input
+            type="checkbox"
+            name={DOUBAO_AUTO_START_CLI_SERVICE_FIELD}
+            checked={autoService.checked}
+            disabled={!canWrite}
+            onChange={(event) => void onToggleAutoService(event.currentTarget.checked)}
+          />
+          <span className="dbq-model-main">
+            <span className="dbq-model-name"><span>{t('ops.autoStartLabel')}</span></span>
+            <span className="dbq-model-desc">{t('ops.autoStartHint')}</span>
+          </span>
+        </label>
+        {autoService.error !== null && <div role="alert" className="dbq-error">{autoService.error}</div>}
         <div className="dbq-actions">
           <button
             type="button"

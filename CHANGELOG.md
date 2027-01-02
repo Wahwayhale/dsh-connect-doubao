@@ -4,6 +4,35 @@
 
 ---
 
+## 3.2.0 — 2027-01-02
+
+> **双向同步自动压缩、低延迟提速与默认共享后台服务版**：打通 DSH 与官方豆包 CLI 的双向自动上下文压缩同步，解决长对话两端状态漂移与重复压缩；全面治理首轮大契约体积、模型原生工具错调死循环、PTC 空转、DPAPI 同步阻塞与进程误杀等耗时瓶颈；新增默认自动开启豆包 CLI 共享后台服务及设置开关，显著缩短首字与多轮响应延迟。`engines.dsh` 与 `peerDependencies` 兼容范围保持不变。
+
+### DSH ⇄ 豆包 CLI 双向同步自动压缩
+
+- **对齐上游 `memory_profile` 主动触发压缩（`src/doubao-compaction-sync.ts`、`src/doubao-catalog.ts`、`src/doubao-cli-models.ts`）**：从本地 `menuConfV2` 读取各模型 `total_window_size` 与 `memory_profile`（如 `300k_230`、`256k`），软注入 `ctx.compaction` 与 `ctx.tokenMeter`；在 `agent/pre-step` 按扣除 CLI 隐藏上下文开销（系统提示、内置工具与技能等）后的对齐阈值主动触发 `compactRegion`，避免 CLI 先行独自压缩导致两端失步或二次压缩（尊重用户关闭 `compaction-basic` 的 `auto` 设置）。
+- **DSH → CLI 热会话原地 `/compact` 切段（`src/doubao-adapter.ts`、`src/doubao-shim.ts`、`src/doubao-acp-pool.ts`、`src/doubao-session.ts`、`src/doubao-tokens.ts`）**：适配器透传 `x-dsh-doubao-purpose: compaction`，shim 对压缩摘要请求自动跳过工具契约模拟并复用热 ACP KV 缓存加速生成摘要；DSH 提交 `compaction/end` 后，插件向同一热 ACP 会话执行 `/compact`（零 LLM 推理消耗切换服务端上下文段），保留同一常驻进程与同一云端会话并在下一轮为 `carry` 预留字节/码点余量；失败或不支持时自动回退为淘汰重建。
+- **CLI → DSH 上游压缩感知与用量校准（`src/doubao-acp-pool.ts`、`src/doubao-cli-transport.ts`、`src/doubao-shim.ts`）**：监听官方 CLI 自动压缩信号（`MemoryEventTool`、`compaction_update`、`compaction_summary_chunk` 与 `usage_update`）；检测到 CLI 先行压缩后立即失效 `contractHash` 防止工具契约丢失，在本轮空闲或下一工具步前同步触发 DSH 压缩并执行 `/compact` 对齐两端，同时以实测 `totalUsed` 校准 `TokenMeter`。
+
+### 调用提速与低延迟优化
+
+- **工具契约大幅压缩与缓存复用（`src/doubao-tools.ts`、`src/doubao-shim.ts`）**：新增 `compactToolParameters`，工具数量 `> 12` 时剥离 `$schema`、`additionalProperties`、`title`、空 `required` 与冗长参数描述（保留完整工具名、参数键、类型、`enum`、嵌套结构与必填项），实测 96 工具契约体积由 `89,974` 字符降至 `33,493` 字符（**-62.8%**）；新增 4 槽位 `toolContractCache` 避免热续聊重复构建与哈希计算（PTC `run_code` 保持原样）。
+- **阻止原生工具错调空转 + 只读工具同轮并发（`src/doubao-tools.ts`、`src/doubao-cli-upstream.ts`、`src/doubao-shim.ts`）**：在首轮契约、CLI 提示与热续聊提示中强化「最高优先级调用协议」，明确禁止通过豆包原生 function calling / `tool_calls` 误调 DSH 工具（消除反复触发 `Function(<工具名>) not found` 的几十秒空转）；同时放开多个互不依赖的只读工具同轮并行输出多个 `doubao-tool` 围栏或 JSON 数组（写文件、编辑与命令执行仍保持一次一个及改后重读）。
+- **PTC 空转 3 次快速熔断（`src/doubao-acp-pool.ts`）**：新增 `PTC_MAX_CONSECUTIVE_NOT_FOUND = 3`，检测到连续 3 次 `Function(run_code) not found` 且零正文输出时立即 `session/cancel`、淘汰会话并返回切换 `standard` 的明确提示，不再白等数十秒。
+- **单进程回收 ACP Worker，不误杀共享后台服务（`src/doubao-cli-process.ts`、`src/doubao-cli-upstream.ts`）**：新增 `killCliAcpProcess`，淘汰 ACP 会话时仅关闭 stdin 并终止 `acp serve` 前端进程，不再执行 `taskkill /T /F` 树杀，避免误杀共享 `doubao --type=service` 守护进程导致下一轮 3~12 秒冷重启。
+- **消除 DPAPI 同步阻塞并收紧预检超时（`src/doubao-auth.ts`、`src/doubao-account-http.ts`、`src/doubao-quota.ts`、`src/doubao-turn-meter.ts`）**：DPAPI 凭据内存缓存 TTL 由 10 分钟延长至 **60 分钟**；新增非阻塞 `saveBrowserCredentialsAsync` / `persistRenewalsAsync`，后台 Cookie 续期落盘不再卡住流式事件循环；轮次额度预检超时上限由 15 秒收紧至 **3.5 秒**（`PREFLIGHT_QUOTA_TIMEOUT_MS`）。
+
+### 默认自动开启豆包 CLI 共享后台服务
+
+- **启动自动拉起与并发去重（`src/doubao-service.ts`、`src/shared/settings.ts`、`src/doubao-config.ts`、`src/index.ts`）**：新增默认开启的 `autoStartCliService` 配置项与 `ensureCliServiceRunning` 状态机；插件加载、CLI 登录完成或开关由关切开时，在后台非阻塞检查 `doubao --service-status`，若未运行则自动执行 `doubao --service-start` 消除每次新会话的冷启动耗时。并发调用共享单次启动流程，显式「停止/重启服务」可安全取消在途自动启动，插件卸载时自动中止子进程；也支持通过环境变量 `DSH_DOUBAO_DISABLE_AUTO_SERVICE=1` 禁用。
+- **设置页可视化开关（`src/client/DoubaoSystemTab.tsx`、`src/client/DoubaoCardSettings.ts`、`src/client/contract.ts`、`src/client/locales.ts`）**：在「登录与运维 → CLI 共享后台守护服务」新增默认勾选的「启动时自动开启共享后台服务」开关，从关闭切回开启且服务未运行时直接拉起并刷新 PID 状态。
+
+### 验证
+
+- 新增 `tests/compaction-sync.test.ts`、`tests/latency-optimizations.test.ts`、`tests/cli-service-autostart.test.ts`，并更新 `tests/client-system-tab.test.ts`、`scripts/package-turn-probe.mjs` 与 `scripts/dsh-compat-probe.mjs`；Windows x64 下 `npm run check:release -- --strict-git` 全项通过（**69 个测试文件 / 1,126 条测试通过**，390 键中英双语校验、DSH 0.3 / 0.4 兼容与打包安装验证均通过）。
+
+---
+
 ## 3.1.0 — 2027-01-01
 
 > **图片附件读图与工具调用恢复增强版**：吸收社区 [#76](https://github.com/Wahwayhale/dsh-connect-doubao/pull/76) 与 [#77](https://github.com/Wahwayhale/dsh-connect-doubao/pull/77)（感谢 [@IosephusChen](https://github.com/IosephusChen)）并补齐边界修复。开启工具模拟发送图片时不再陷入 `read_image` 死循环，同时保留项目工作区读图与第三方视觉插件；模型漏写 `doubao-tool` 开围栏反引号或尾部多出闭合围栏时也可稳定恢复且不破坏正文与流式输出。`engines.dsh` 与 `peerDependencies` 兼容范围保持不变。

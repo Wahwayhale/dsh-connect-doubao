@@ -183,15 +183,18 @@ export function useBooleanSetting(
   t: Translate,
 ) {
   const [error, setError] = useState<string | null>(null)
-  const toggle = useCallback(async (next: boolean): Promise<void> => {
+  const toggle = useCallback(async (next: boolean): Promise<boolean> => {
     setError(null)
     try {
       const committed = read(await persistField(field, next))
       if (committed !== next) {
         setError(t('models.saveFailed', { reason: '已写入磁盘，但回读的值与提交的不一致' }))
+        return false
       }
+      return true
     } catch (error: unknown) {
       setError(t('models.saveFailed', { reason: (error as Error)?.message ?? 'unknown error' }))
+      return false
     }
   }, [field, persistField, read, t])
   return { checked: read(configured), error, toggle }

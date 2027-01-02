@@ -38,6 +38,7 @@ import {
   ConversationStore,
   continuationDelta,
   isContinuation,
+  PURPOSE_HEADER,
   SESSION_HEADER,
   transcriptHash,
   sessionKeyOf,
@@ -52,9 +53,11 @@ import {
   isRetryableFailure,
   type ChatRequestOptions,
   type DoubaoChatResult,
+  type DoubaoContextWindowUsage,
   type DoubaoErrorKind,
   type StreamCallbacks,
 } from './doubao-types.ts'
+import { ACP_COMPACT_CARRY_MAX_BYTES, ACP_COMPACT_CARRY_MAX_CODEPOINTS, type AcpCompactResult } from './doubao-acp-pool.ts'
 import { CLI_CHAT_TIMEOUT_MS, cliChat, liveCliModels } from './doubao-cli-upstream.ts'
 import { isRunCodeNotFound, ptcReplyText, ptcUnavailableError } from './doubao-cli-transport.ts'
 import { MAX_NON_IMAGE_BODY_BYTES, REQUEST_IMAGE_BUDGETS } from './doubao-image-budget.ts'
@@ -182,6 +185,23 @@ function writeOpenAIError(res: ServerResponse, status: number, code: string, mes
   writeJson(res, status, { error: { message, type: code, code } })
 }
 
+export interface SessionCompactionHint {
+  /** True when the upstream Doubao CLI auto-compacted this thread on a recent turn. */
+  upstreamCompacted: boolean
+  /** Epoch ms when the upstream compaction signal was observed. */
+  upstreamCompactedAt?: number
+  /** Optional summary text emitted by upstream compaction notifications. */
+  upstreamCompactionSummary?: string
+  /** Number of warm continuation turns accumulated since thread creation or compaction. */
+  continuationTurns: number
+  /** Measured CLI hidden overhead (`totalUsed - dshPromptTokens` or `system+tools+skills`), when known. */
+  lastUpstreamOverheadTokens?: number
+  /** Latest upstream `context_window_usage` snapshot for this thread, when known. */
+  lastContextWindowUsage?: DoubaoContextWindowUsage
+  /** Last routed Doubao model id for this session, when known. */
+  lastModelId?: string
+}
+
 export interface DoubaoShim {
   /**
    * Origin pi-ai should point its OpenAI client at.
@@ -209,6 +229,14 @@ export interface DoubaoShim {
   resetStats(): void
   /** Cancel only this listener's turns and forget all remote thread ids. */
   resetSessions(): void
+  /** Read compaction-sync state for one hashed host session key. */
+  sessionCompactionHint(sessionKey: string): SessionCompactionHint | undefined
+  /** Clear a pending upstream CLI auto-compaction marker after handling it. */
+  clearUpstreamCompaction(sessionKey: string): void
+  /** Track an in-flight CLI `/compact` sync triggered by DSH's `compaction/end`. */
+  beginSessionCompactionSync(sessionKey: string, task: Promise<AcpCompactResult>): void
+  /** Record whether a committed DSH compaction also cleared the warm CLI section in place. */
+  markSessionCompacted(sessionKey: string, compactedInPlace: boolean): void
   /** Release the port. */
   close(): Promise<void>
 }
@@ -395,6 +423,17 @@ function looksLikeFramework(text: string): boolean {
   if (head.startsWith('<')) return true
   if (/^[<\[]/.test(head) && head.includes('>')) return true
   return FRAMEWORK_MARKERS.some((marker) => head.includes(marker))
+}
+
+/** True when the inbound DSH transcript carries a committed compaction checkpoint. */
+export function hasCompactedCheckpoint(messages: readonly TokenizableMessage[] | undefined): boolean {
+  if (!Array.isArray(messages) || messages.length === 0) return false
+  for (const message of messages) {
+    if ((message?.role ?? 'user') !== 'user') continue
+    const text = flattenContent(message?.content)
+    if (text.includes('<compacted-summary>')) return true
+  }
+  return false
 }
 
 export interface ImageTurnInput {
@@ -624,7 +663,7 @@ function buildToolContinuationNote(tools: readonly InboundTool[] | undefined): s
   const listPart = names.length === 0
     ? ''
     : `可用工具：${names.slice(0, 24).join(', ')}${names.length > 24 ? ` 等 ${names.length} 个` : ''}；`
-  return `\n\n（按前文工具契约继续；${listPart}写大文件时分块写入；需要调用工具时只输出 \`\`\`doubao-tool 围栏，不要复述工具 schema。）`
+  return `\n\n（按前文工具契约继续；${listPart}严禁通过原生 function calling / tool_calls 调用任何 DSH 工具，只输出纯文本 \`\`\`doubao-tool 围栏；互不依赖的只读调用可同轮批量输出，写大文件分块写入，不要复述 schema。）`
 }
 
 /**
@@ -689,7 +728,10 @@ export interface DoubaoShimOptions {
   /** Separate from resume: a single host session may create many cloud branches. */
   beginCloudSession?: (hostKey: string, turn: AbortSignal) => SessionState['pendingCloudLink']
   /** Plugin-owned CLI transport with its own queue-aware idle watchdog. */
-  cliRuntime?: { chat: typeof cliChat }
+  cliRuntime?: {
+    chat: typeof cliChat
+    compactSession?: (sessionKey: string, signal?: AbortSignal) => Promise<AcpCompactResult>
+  }
   /**
    * Upstream model turn implementation. Defaults to official Doubao CLI (`cliChat`).
    */
@@ -815,15 +857,110 @@ export function createDoubaoShim(options: DoubaoShimOptions = {}): DoubaoShim {
   const sessions = new ConversationStore()
   const pendingTurns = new Map<string, ServerResponse>()
   const activeTurns = new Set<DoubaoTaskHandle>()
+  const compactedSessions = new Set<string>()
+  const lastCompactionTurnKeys = new Set<string>()
+  const upstreamCompactionState = new Map<string, { at: number; conversationId?: string; summary?: string }>()
+  const pendingCompactionSyncs = new Map<string, Promise<AcpCompactResult>>()
   let accountVersion = 0
   function resetSessions(): void {
     ++accountVersion
     sessions.clear()
     pendingTurns.clear()
+    compactedSessions.clear()
+    lastCompactionTurnKeys.clear()
+    upstreamCompactionState.clear()
+    pendingCompactionSyncs.clear()
     for (const task of activeTurns) task.cancel()
     activeTurns.clear()
   }
+
+  function markSessionCompacted(sessionKey: string, compactedInPlace: boolean): void {
+    if (!sessionKey) return
+    sessions.forget(sessionKey)
+    upstreamCompactionState.delete(sessionKey)
+    lastCompactionTurnKeys.delete(sessionKey)
+    if (compactedInPlace) compactedSessions.add(sessionKey)
+    else compactedSessions.delete(sessionKey)
+  }
+
+  function beginSessionCompactionSync(sessionKey: string, task: Promise<AcpCompactResult>): void {
+    if (!sessionKey) return
+    sessions.forget(sessionKey)
+    upstreamCompactionState.delete(sessionKey)
+    lastCompactionTurnKeys.delete(sessionKey)
+    compactedSessions.delete(sessionKey)
+    const wrapped: Promise<AcpCompactResult> = task
+      .then((res) => {
+        if (pendingCompactionSyncs.get(sessionKey) === wrapped) {
+          pendingCompactionSyncs.delete(sessionKey)
+          markSessionCompacted(sessionKey, res.ok && res.mode === 'acp-section')
+        }
+        return res
+      })
+      .catch(() => {
+        if (pendingCompactionSyncs.get(sessionKey) === wrapped) {
+          pendingCompactionSyncs.delete(sessionKey)
+          markSessionCompacted(sessionKey, false)
+        }
+        return { ok: false, mode: 'retired' } as AcpCompactResult
+      })
+    pendingCompactionSyncs.set(sessionKey, wrapped)
+  }
+
+  async function waitCompactionSync(sessionKey: string, signal: AbortSignal): Promise<void> {
+    const pending = pendingCompactionSyncs.get(sessionKey)
+    if (!pending) return
+    signal.throwIfAborted()
+    const aborted = Promise.withResolvers<never>()
+    const onAbort = () => aborted.reject(signal.reason)
+    signal.addEventListener('abort', onAbort, { once: true })
+    try {
+      await Promise.race([pending, aborted.promise])
+    } finally {
+      signal.removeEventListener('abort', onAbort)
+    }
+  }
+
+  function sessionCompactionHint(sessionKey: string): SessionCompactionHint | undefined {
+    if (!sessionKey) return undefined
+    const state = sessions.get(sessionKey)
+    const upstream = upstreamCompactionState.get(sessionKey)
+    if (state === undefined && upstream === undefined) return undefined
+    return {
+      upstreamCompacted: upstream !== undefined,
+      ...(upstream !== undefined ? { upstreamCompactedAt: upstream.at } : {}),
+      ...(upstream?.summary !== undefined ? { upstreamCompactionSummary: upstream.summary } : {}),
+      continuationTurns: state?.continuationTurns ?? 0,
+      ...(state?.lastUpstreamOverheadTokens !== undefined ? { lastUpstreamOverheadTokens: state.lastUpstreamOverheadTokens } : {}),
+      ...(state?.lastContextWindowUsage !== undefined ? { lastContextWindowUsage: state.lastContextWindowUsage } : {}),
+      ...(state?.lastModelId !== undefined ? { lastModelId: state.lastModelId } : {}),
+    }
+  }
+
+  function clearUpstreamCompaction(sessionKey: string): void {
+    if (sessionKey) upstreamCompactionState.delete(sessionKey)
+  }
   const statsTracker = options.stats ?? new DoubaoStatsTracker()
+  const toolContractCache = new Map<string, { text: string; hash: string }>()
+  const resolveToolContract = (tools: readonly InboundTool[] | undefined): { text: string; hash: string } => {
+    const list = tools ?? []
+    let key: string | undefined
+    try { key = JSON.stringify(list) } catch { key = undefined }
+    if (key !== undefined) {
+      const hit = toolContractCache.get(key)
+      if (hit !== undefined) return hit
+    }
+    const text = buildToolContract(list)
+    const entry = { text, hash: contractHashOf(text) }
+    if (key !== undefined) {
+      if (toolContractCache.size >= 4) {
+        const oldest = toolContractCache.keys().next().value
+        if (oldest !== undefined) toolContractCache.delete(oldest)
+      }
+      toolContractCache.set(key, entry)
+    }
+    return entry
+  }
 
   /** Prompt-level tool calling; ON by default so Doubao can drive local tools. */
   const emulationOn = options.toolEmulation ?? (() => true)
@@ -1045,6 +1182,13 @@ export function createDoubaoShim(options: DoubaoShimOptions = {}): DoubaoShim {
       // which is the previous behaviour and never worse.
       // A slow preflight can finish after a newer branch. The older turn
       // may answer its own caller but must not consume or evict the new thread.
+      const rawPurpose = req.headers[PURPOSE_HEADER]
+      const purpose = typeof rawPurpose === 'string' ? rawPurpose.trim().toLowerCase() : ''
+      const isCompactionRequest = !imageModel && purpose === 'compaction'
+      if (key !== undefined && !imageModel) {
+        await waitCompactionSync(key, signal)
+        signal.throwIfAborted()
+      }
       const sessionKey = key !== undefined && pendingTurns.get(key) === res ? key : undefined
       const known = sessions.get(sessionKey)
       // Image turns run standalone; text turns continue the remembered CLI thread.
@@ -1052,16 +1196,41 @@ export function createDoubaoShim(options: DoubaoShimOptions = {}): DoubaoShim {
       // The committed prefix includes the previous assistant reply.
       const delta = continuing ? continuationDelta(parsed.messages ?? [], known) : []
       const isContinuationTurn = continuing && delta.length > 0
-      const outgoing = isContinuationTurn ? delta : (parsed.messages ?? [])
+      const hasCheckpoint = !imageModel && !isCompactionRequest && !isContinuationTurn
+        && hasCompactedCheckpoint(parsed.messages)
+      let reuseCompactedSection = false
+      if (sessionKey !== undefined && !imageModel && !isCompactionRequest && !isContinuationTurn) {
+        if (hasCheckpoint) {
+          // Fallback for hosts without `session/event` compaction hooks: if the previous
+          // turn was a DSH compaction summary and the next turn carries `<compacted-summary>`,
+          // compact the warm ACP session lazily before sending the post-compaction prompt.
+          if (!compactedSessions.has(sessionKey) && lastCompactionTurnKeys.delete(sessionKey) && options.cliRuntime?.compactSession) {
+            const syncRes = await options.cliRuntime.compactSession(sessionKey, signal)
+            signal.throwIfAborted()
+            if (syncRes.ok && syncRes.mode === 'acp-section') compactedSessions.add(sessionKey)
+          }
+          if (compactedSessions.delete(sessionKey)) {
+            reuseCompactedSection = true
+          }
+        } else {
+          // Non-checkpoint reset (branch/rewind/new thread): never inherit `/compact` carry excerpts.
+          compactedSessions.delete(sessionKey)
+          lastCompactionTurnKeys.delete(sessionKey)
+        }
+      }
+      const rawOutgoing = isContinuationTurn ? delta : (parsed.messages ?? [])
+      const outgoing = isCompactionRequest && !isContinuationTurn
+        ? slimHistoricalToolResults(rawOutgoing)
+        : rawOutgoing
       // The tool contract is appended to the prompt, so it has to be known before
-      // the transcript is fitted under the byte ceiling. Keep workspace tools
-      // like `read_image` and third-party vision tools (`view_image`) declared
-      // so project images still work; redundant calls on already-staged images
-      // are guarded at parse time instead of stripping tools from the contract.
-      const emulate = !imageModel && emulationOn() && (parsed.tools?.length ?? 0) > 0
+      // the transcript is fitted under the byte ceiling. Compaction summarization
+      // forbids calling tools, so disable tool emulation on `purpose: "compaction"`
+      // to save up to ~139 KB of schema overhead and avoid stripping examples in summaries.
+      const emulate = !imageModel && !isCompactionRequest && emulationOn() && (parsed.tools?.length ?? 0) > 0
       const ptc = emulate && isPtcToolSet(parsed.tools)
-      const emulatedContractText = emulate ? buildToolContract(parsed.tools ?? []) : ''
-      const contractHash = emulate ? contractHashOf(emulatedContractText) : undefined
+      const cachedContract = emulate ? resolveToolContract(parsed.tools) : undefined
+      const emulatedContractText = cachedContract?.text ?? ''
+      const contractHash = cachedContract?.hash
       // Send the full tool schema contract only on a new thread, or when the
       // tool set changed since this thread last received a contract. Otherwise
       // the thread still holds the contract via `--resume`.
@@ -1070,9 +1239,15 @@ export function createDoubaoShim(options: DoubaoShimOptions = {}): DoubaoShim {
       // Hard backstop: compaction reasons in tokens against the declared window,
       // but Doubao rejects on request BYTES — and the contract is invisible to
       // the token meter. Trim the oldest turns here rather than let the turn fail.
+      const promptByteBudget = reuseCompactedSection
+        ? CLI_PROMPT_MAX_BYTES - ACP_COMPACT_CARRY_MAX_BYTES
+        : CLI_PROMPT_MAX_BYTES
+      const promptCodePointBudget = reuseCompactedSection
+        ? CLI_PROMPT_MAX_CODEPOINTS - ACP_COMPACT_CARRY_MAX_CODEPOINTS
+        : CLI_PROMPT_MAX_CODEPOINTS
       const fitted = imageModel
         ? { messages: outgoing, dropped: 0, truncated: false }
-        : fitPromptToByteBudget(outgoing, sentContractText)
+        : fitPromptToByteBudget(outgoing, sentContractText, promptByteBudget, promptCodePointBudget)
       if (fitted.dropped > 0 || fitted.truncated) {
         // Never silent: a dropped prefix changes what the model can see.
         process.stderr.write(
@@ -1152,6 +1327,8 @@ export function createDoubaoShim(options: DoubaoShimOptions = {}): DoubaoShim {
         ...emulate && parsed.tools ? { declaredTools: parsed.tools } : {},
         ...isContinuationTurn ? { conversationId: known.conversationId, continueConversation: true } : {},
         ...isContinuationTurn && fallbackPrompt !== undefined ? { fallbackPrompt } : {},
+        ...isCompactionRequest ? { purpose: 'compaction' } : {},
+        ...reuseCompactedSection ? { reuseCompactedSection: true } : {},
         ...sessionKey !== undefined ? { sessionKey } : {},
       }
       // Keep both wire formats on one cancellation path. Race the signal so
@@ -1246,11 +1423,13 @@ export function createDoubaoShim(options: DoubaoShimOptions = {}): DoubaoShim {
         const prose = stream?.reconcileText(answer) ?? answer
         const visible = ptc && !calls.length ? ptcReplyText(prose, parsed.tools, isRunCodeNotFound(answer)) : prose
         const reasoning = stream?.reconcileReasoning(result.reasoningText ?? '') ?? result.reasoningText ?? ''
+        const upstreamCtx = result.telemetry?.contextWindowUsage
         const usageFor = (answerText: string) => resolveChatUsage({
           messages: parsed.messages ?? [],
           ...(parsed.tools !== undefined ? { tools: parsed.tools } : {}),
           emulatedContractText: result.replayedHistory ? emulatedContractText : sentContractText,
           cachedPrefixMessages: result.replayedHistory ? 0 : cachedPrefixMessages,
+          ...(upstreamCtx !== undefined ? { upstreamContextWindow: upstreamCtx } : {}),
           answerText,
           ...(reasoning ? { reasoningText: reasoning } : {}),
           ...(calls.length ? { toolCalls: calls } : {}),
@@ -1309,10 +1488,62 @@ export function createDoubaoShim(options: DoubaoShimOptions = {}): DoubaoShim {
         }
         signal.throwIfAborted()
         const completedAt = Math.max(returnedAt, Date.now())
-        if (result.conversationId && sessionKey !== undefined && pendingTurns.get(sessionKey) === res) {
-          const messages = parsed.messages ?? []
-          const prefixHash = transcriptHash([...messages, { role: 'assistant', content, tool_calls: toolCalls }])
-          sessions.remember(sessionKey, result.conversationId, messages.length + 1, completedAt, contractHash, prefixHash, pendingCloudLink)
+        if (sessionKey !== undefined && pendingTurns.get(sessionKey) === res) {
+          const upstreamCompacted = result.telemetry?.compacted === true
+          if (isCompactionRequest) {
+            lastCompactionTurnKeys.add(sessionKey)
+          } else {
+            lastCompactionTurnKeys.delete(sessionKey)
+            if (upstreamCompacted) {
+              upstreamCompactionState.set(sessionKey, {
+                at: completedAt,
+                ...(result.conversationId !== undefined ? { conversationId: result.conversationId } : {}),
+                ...(result.telemetry?.compactionSummary !== undefined ? { summary: result.telemetry.compactionSummary } : {}),
+              })
+            }
+          }
+          if (result.conversationId) {
+            const messages = parsed.messages ?? []
+            const prefixHash = transcriptHash([...messages, { role: 'assistant', content, tool_calls: toolCalls }])
+            // If the CLI server auto-compacted this thread, invalidate `contractHash` so any
+            // follow-up turn re-establishes the full DSH tool contract even if DSH compaction is disabled.
+            const rememberedContractHash = upstreamCompacted ? undefined : contractHash
+            const continuationTurns = upstreamCompacted
+              ? 0
+              : isContinuationTurn && !result.replayedHistory
+                ? (known.continuationTurns ?? 0) + 1
+                : 0
+            const measuredOverhead = upstreamCtx !== undefined
+              ? (upstreamCtx.systemPrompt + upstreamCtx.tools + upstreamCtx.skills > 0
+                  ? upstreamCtx.systemPrompt + upstreamCtx.tools + upstreamCtx.skills
+                  : Math.max(0, upstreamCtx.totalUsed - resolveChatUsage({
+                      messages,
+                      ...(parsed.tools !== undefined ? { tools: parsed.tools } : {}),
+                      emulatedContractText: result.replayedHistory ? emulatedContractText : sentContractText,
+                      cachedPrefixMessages: result.replayedHistory ? 0 : cachedPrefixMessages,
+                      answerText: visible,
+                    }).promptTokens))
+              : (isContinuationTurn && !result.replayedHistory ? known.lastUpstreamOverheadTokens : undefined)
+            sessions.remember(
+              sessionKey,
+              result.conversationId,
+              messages.length + 1,
+              completedAt,
+              rememberedContractHash,
+              prefixHash,
+              pendingCloudLink,
+              {
+                continuationTurns,
+                ...(measuredOverhead !== undefined ? { lastUpstreamOverheadTokens: measuredOverhead } : {}),
+                ...(upstreamCtx !== undefined
+                  ? { lastContextWindowUsage: upstreamCtx }
+                  : (isContinuationTurn && !result.replayedHistory && known.lastContextWindowUsage !== undefined
+                      ? { lastContextWindowUsage: known.lastContextWindowUsage }
+                      : {})),
+                lastModelId: sent.id,
+              },
+            )
+          }
         }
         const firstAt = stream?.firstTokenAt
         // CLI reports rounded monotonic waits; clamp to the observed wall time.
@@ -1380,6 +1611,10 @@ export function createDoubaoShim(options: DoubaoShimOptions = {}): DoubaoShim {
     stats: () => statsTracker.snapshot(sessions.size),
     resetStats: () => { statsTracker.reset() },
     resetSessions,
+    sessionCompactionHint,
+    clearUpstreamCompaction,
+    beginSessionCompactionSync,
+    markSessionCompacted,
     async close() {
       resetSessions()
       await ready.catch(() => {})

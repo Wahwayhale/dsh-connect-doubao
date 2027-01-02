@@ -25,7 +25,7 @@ import { PiAiAdapter, type PiAiAdapterOptions } from '@deepseek-ai/dsh-llm-pi-ai
 import type { ResolvedPiAiProviderProfile } from '@deepseek-ai/dsh-llm-pi-ai'
 import type { DoubaoShim } from './doubao-shim.ts'
 import { REQUEST_IMAGE_BUDGETS } from './doubao-image-budget.ts'
-import { hostSessionKey, SESSION_HEADER } from './doubao-session.ts'
+import { hostSessionKey, PURPOSE_HEADER, SESSION_HEADER } from './doubao-session.ts'
 import {
   DOUBAO_CONTEXT_WINDOW,
   DOUBAO_IMAGE_MODEL_ID,
@@ -281,9 +281,12 @@ export function createDoubaoAdapter(options: DoubaoAdapterOptions): DoubaoAdapte
     // pi-ai sends as `Authorization: Bearer`. The shim validates it and never
     // forwards it upstream.
     resolveApiKey: async () => shim.token(),
-    prepareHeaders: ({ sessionId }, headers) => {
+    prepareHeaders: ({ sessionId, purpose }, headers) => {
       if (sessionId !== undefined && String(sessionId) !== '') {
         headers.set(SESSION_HEADER, hostSessionKey(String(sessionId)))
+      }
+      if (typeof purpose === 'string' && purpose !== '') {
+        headers.set(PURPOSE_HEADER, purpose)
       }
       return headers
     },

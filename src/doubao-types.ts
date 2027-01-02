@@ -22,6 +22,10 @@ export interface DoubaoContextWindowUsage {
 /** Optional timing and window telemetry emitted on a turn. */
 export interface DoubaoUpstreamTelemetry {
   contextWindowUsage?: DoubaoContextWindowUsage
+  /** True when the upstream CLI auto-compacted its own thread during this turn. */
+  compacted?: boolean
+  /** Optional summary text emitted by upstream compaction notifications. */
+  compactionSummary?: string
   ackCostMs?: number
   firstPacketCostMs?: number
   finishTimeMs?: number
@@ -118,6 +122,10 @@ export interface ChatRequestOptions {
    * (`FileBatchUpload` + `image_edit`).
    */
   referenceImages?: readonly string[]
+  /** Optional DSH request purpose (e.g. `'compaction'` for checkpoint summarization). */
+  purpose?: string
+  /** Allow reusing a warm ACP process whose server context section was just cleared via `/compact`. */
+  reuseCompactedSection?: boolean
 }
 
 export interface StreamCallbacks {

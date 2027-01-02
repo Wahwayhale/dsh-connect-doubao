@@ -30,7 +30,7 @@ import type { ChildProcess, execFile, spawn } from 'node:child_process'
 import { readFileSync } from 'node:fs'
 import { resolve } from 'node:path'
 import { setTimeout as delay } from 'node:timers/promises'
-import { ACP_POOL_MAX_SESSIONS, ACP_SESSION_IDLE_TTL_MS, DoubaoAcpPool, type AcpChatCallOptions, type AcpPoolStatusView } from './doubao-acp-pool.ts'
+import { ACP_POOL_MAX_SESSIONS, ACP_SESSION_IDLE_TTL_MS, DoubaoAcpPool, type AcpChatCallOptions, type AcpCompactResult, type AcpPoolStatusView } from './doubao-acp-pool.ts'
 import type { DoubaoCredentials } from './doubao-auth.ts'
 import { DOUBAO_IMAGE_MODEL_ID } from './doubao-catalog.ts'
 import { isImageTextModelId } from './shared/settings.ts'
@@ -49,6 +49,7 @@ import {
   cliWorkdir,
   ensureWorkspaceAgentsNote,
   execCliJson,
+  killCliAcpProcess,
   killCliProcessTree,
   resolveCliBinary,
   setCliProcessOverrides,
@@ -92,6 +93,7 @@ export {
   clampCliEffort,
   liveCliModels,
   rateFromTagList,
+  readUpstreamMemoryProfileMap,
   readUpstreamRateMap,
   readUpstreamWindowMap,
   resolveCliEffort,
@@ -99,7 +101,7 @@ export {
   toCliModelInfoList,
   type CliEffort,
 } from './doubao-cli-models.ts'
-export { cliWorkdir, execCliJson, killCliProcessTree, resolveCliBinary } from './doubao-cli-process.ts'
+export { cliWorkdir, execCliJson, killCliAcpProcess, killCliProcessTree, resolveCliBinary } from './doubao-cli-process.ts'
 export { enqueueCliTurn } from './doubao-cli-queue.ts'
 export {
   CLI_CHAT_MAX_TURN_MS,
@@ -167,7 +169,7 @@ function cliToolNote(hasImages: boolean): string {
     hasImages
       ? '仅可用 Read 查看本轮由插件暂存并列出的图片附件：请直接调用你自带的 Read 工具读取暂存路径，不要输出 doubao-tool 围栏，也不要把已暂存或已附带的图片再传给 DSH 的 read_image。若需读取用户项目工作区内的其他图片文件，可先通过 DSH 的 read_image 获取，待结果暂存后再用自带 Read 查看。严禁调用你自带的 Bash/PowerShell/Write/Edit 等本地工具或读取其他本地文件。'
       : '严禁调用你自带的 Bash/PowerShell/Read/Write/Edit 等本地工具或读取本地文件。',
-    '用户工作区的文件与命令操作只能通过上面声明的 DSH 工具并以 ```doubao-tool 代码围栏输出，由外部 DSH 执行后把 [tool result] 发回给你。',
+    '上面声明的所有 DSH 工具均不是豆包 CLI 原生函数，严禁通过原生 function calling / tool_calls 调用它们（否则必报 Function(...) not found 并反复空转拖慢速度）；用户工作区的文件与命令操作只能直接以纯文本 ```doubao-tool 代码围栏输出，输出后立即结束本轮，等待外部 DSH 执行后把 [tool result] 发回给你。',
   ].join('\n')
 }
 
@@ -220,7 +222,7 @@ export function createCliRuntime(config: CliRuntimeOptions = {}) {
         env: cliEnv,
         extraSkillDirs: () => config.extraSkillDirs?.() ?? [],
         enqueue: enqueueCliTurn,
-        killProcessTree: killCliProcessTree,
+        killProcessTree: killCliAcpProcess,
         get timeoutMs() { return resolveTurnIdleTimeoutMs() },
         maxTurnMs: CLI_CHAT_MAX_TURN_MS,
         spawn: ((command: string, args: readonly string[], opts: Parameters<SpawnFn>[2]) =>
@@ -236,6 +238,12 @@ export function createCliRuntime(config: CliRuntimeOptions = {}) {
   return {
     chat: (prompt: string, options: CliChatOptions = {}) => runCliChat(prompt, options, config, chatAcp),
     read,
+    hasWarmSession(sessionKey: string): boolean {
+      return pool?.hasWarmSession(sessionKey) ?? false
+    },
+    compactSession(sessionKey: string, signal?: AbortSignal): Promise<AcpCompactResult> {
+      return pool ? pool.compact(sessionKey, signal) : Promise.resolve({ ok: true, mode: 'noop' })
+    },
     reset(forceAll = false): AcpPoolStatusView {
       pool?.reset(forceAll)
       return read()
@@ -402,6 +410,12 @@ async function runCliChat(
   }
 
   const text = ptcReplyText(result.text, options.declaredTools, missingRunCode) || '（豆包 CLI 返回了空回复）'
+  const telemetry = result.upstreamCompacted || result.contextWindowUsage !== undefined
+    ? {
+        ...(result.contextWindowUsage !== undefined ? { contextWindowUsage: result.contextWindowUsage } : {}),
+        ...(result.upstreamCompacted ? { compacted: true } : {}),
+      }
+    : undefined
   return {
     text,
     ...(result.sessionId !== undefined ? { conversationId: result.sessionId } : {}),
@@ -409,6 +423,7 @@ async function runCliChat(
     ...(replayedHistory ? { replayedHistory: true } : {}),
     thinking: !!result.reasoningText,
     ...(result.reasoningText ? { reasoningText: result.reasoningText } : {}),
+    ...(telemetry !== undefined ? { telemetry } : {}),
     images: [],
   }
 }

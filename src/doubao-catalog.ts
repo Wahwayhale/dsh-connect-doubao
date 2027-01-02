@@ -40,6 +40,26 @@ export const DOUBAO_CONTEXT_WINDOW = 256_000
 export const DOUBAO_PERSON_MODEL_WINDOW = 300_000
 
 /**
+ * Default ratio of `total_window_size` where Doubao's server-side auto-compaction
+ * (`MemoryEventTool`) fires when `memory_profile` has no explicit trigger suffix.
+ * Derived directly from upstream `memory_profile: "300k_230"` (`230 / 300 ≈ 0.7667`).
+ */
+export const DOUBAO_SERVER_COMPACT_RATIO = 230 / 300
+
+/**
+ * Estimated hidden token overhead inside Doubao CLI's own cloud session
+ * (`system_prompt` + built-in `tools` + loaded `skills`) not visible in DSH's
+ * inbound `messages`. Used when upstream does not emit `context_window_usage`.
+ */
+export const DEFAULT_CLI_HIDDEN_OVERHEAD_TOKENS = 24_000
+
+/** Approximate per-continuation-turn prompt note overhead accumulated on the CLI thread. */
+export const CONTINUATION_NOTE_OVERHEAD_TOKENS = 250
+
+/** Upper bound on modeled continuation-note accumulation. */
+export const MAX_CONTINUATION_OVERHEAD_TOKENS = 20_000
+
+/**
  * Output ceiling, in tokens.
  *
  * Deliberately modest: the compaction trigger is `W − O − headroom`, so a
@@ -277,6 +297,8 @@ export interface DoubaoModelInfo {
   supportsEffortNone?: boolean
   /** Upstream context window (`total_window_size`) for this model, when known. */
   contextWindow?: number
+  /** Upstream memory profile (`model_extra_params.memory_profile`, e.g. `300k_230`, `256k`). */
+  memoryProfile?: string
 }
 
 /** A menu tag that states a price multiplier or a campaign. */
@@ -352,11 +374,79 @@ export function contextWindowForCliModel(id: string, windowMap?: Record<string, 
   return DOUBAO_CONTEXT_WINDOW
 }
 
+/**
+ * Resolve the server-side auto-compaction trigger (in total server tokens) from
+ * Doubao's `model_extra_params.memory_profile` (e.g. `300k_230` → 230,000),
+ * falling back to `DOUBAO_SERVER_COMPACT_RATIO` of `contextWindow`.
+ */
+export function parseMemoryProfileTrigger(
+  memoryProfile: string | undefined,
+  contextWindow: number,
+): number {
+  const safeWindow = Number.isFinite(contextWindow) && contextWindow > 0 ? Math.floor(contextWindow) : DOUBAO_CONTEXT_WINDOW
+  if (typeof memoryProfile === 'string') {
+    const match = /^\s*(\d+)\s*k[_\-:](\d+)\s*k?\s*$/i.exec(memoryProfile)
+    if (match) {
+      const triggerK = Number(match[2])
+      const triggerTokens = triggerK * 1_000
+      if (Number.isFinite(triggerTokens) && triggerTokens >= Math.floor(safeWindow * 0.4) && triggerTokens <= Math.floor(safeWindow * 0.95)) {
+        return triggerTokens
+      }
+    }
+  }
+  return Math.floor(safeWindow * DOUBAO_SERVER_COMPACT_RATIO)
+}
+
+export interface CliCompactionThresholdInput {
+  contextWindow: number
+  memoryProfile?: string
+  /** Measured `totalUsed - dshPromptTokens` when upstream reported `context_window_usage`. */
+  upstreamOverheadTokens?: number
+  /** Warm continuation turns accumulated on this CLI thread since creation/compaction. */
+  continuationTurns?: number
+  /** Optional DSH default threshold ceiling (defaults to `min(W * 0.9, W - 32768)`). */
+  dshDefaultThreshold?: number
+}
+
+/**
+ * Compute the DSH-side token threshold aligned with Doubao CLI's server auto-compaction.
+ *
+ * Subtracts Doubao CLI's hidden overhead (`system_prompt` + built-in `tools` + `skills`
+ * plus accumulated continuation notes) from the upstream trigger so DSH triggers
+ * compaction at the same point CLI would, avoiding double compaction and state drift.
+ */
+export function cliAlignedCompactionThreshold(input: CliCompactionThresholdInput): number {
+  const safeWindow = Number.isFinite(input.contextWindow) && input.contextWindow > 0
+    ? Math.floor(input.contextWindow)
+    : DOUBAO_CONTEXT_WINDOW
+  const serverTrigger = parseMemoryProfileTrigger(input.memoryProfile, safeWindow)
+  const baseOverhead = typeof input.upstreamOverheadTokens === 'number'
+    && Number.isFinite(input.upstreamOverheadTokens)
+    && input.upstreamOverheadTokens >= 0
+    ? Math.round(input.upstreamOverheadTokens)
+    : DEFAULT_CLI_HIDDEN_OVERHEAD_TOKENS
+  const noteOverhead = input.upstreamOverheadTokens !== undefined
+    ? 0
+    : Math.min(
+        MAX_CONTINUATION_OVERHEAD_TOKENS,
+        Math.max(0, Math.floor(input.continuationTurns ?? 0)) * CONTINUATION_NOTE_OVERHEAD_TOKENS,
+      )
+  const dshCeiling = typeof input.dshDefaultThreshold === 'number'
+    && Number.isFinite(input.dshDefaultThreshold)
+    && input.dshDefaultThreshold > 0
+    ? Math.floor(input.dshDefaultThreshold)
+    : Math.floor(Math.min(safeWindow * 0.9, Math.max(1, safeWindow - 32_768)))
+  const floor = Math.min(dshCeiling, Math.max(48_000, Math.floor(safeWindow * 0.5)))
+  const ceiling = Math.min(dshCeiling, serverTrigger)
+  return Math.max(floor, Math.min(ceiling, serverTrigger - baseOverhead - noteOverhead))
+}
+
 /** Convert raw CLI model list records into plugin `DoubaoModelInfo` entries. */
 export function cliCatalogFromRaw(
   rawModels: readonly RawCliModel[],
   windowMap: Record<string, number> = {},
   rateMap: Record<string, DoubaoModelRate> = {},
+  memoryProfileMap: Record<string, string> = {},
 ): {
   models: DoubaoModelInfo[]
   effortsMap: Record<string, string[]>
@@ -372,6 +462,7 @@ export function cliCatalogFromRaw(
       : []
     effortsMap[id] = efforts
     const reasoningOptions = reasoningOptionsForEfforts(efforts)
+    const memoryProfile = Object.hasOwn(memoryProfileMap, id) ? memoryProfileMap[id] : undefined
     out.push({
       id,
       name,
@@ -380,6 +471,7 @@ export function cliCatalogFromRaw(
       ...(raw.is_default === true ? { isDefault: true } : {}),
       reasoningOptions,
       contextWindow: contextWindowForCliModel(id, windowMap),
+      ...(memoryProfile !== undefined && memoryProfile !== '' ? { memoryProfile } : {}),
       ...(Object.hasOwn(rateMap, id) ? { rate: rateMap[id]! } : {}),
     })
   }

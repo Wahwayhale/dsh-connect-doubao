@@ -5,8 +5,10 @@
  */
 import { createHash } from 'node:crypto'
 import type { TokenizableMessage as InboundMessage } from './doubao-tokens.ts'
+import type { DoubaoContextWindowUsage } from './doubao-types.ts'
 
 export const SESSION_HEADER = 'x-dsh-doubao-session'
+export const PURPOSE_HEADER = 'x-dsh-doubao-purpose'
 
 /** Only a fixed-size opaque identifier crosses the local HTTP boundary. */
 export function hostSessionKey(id: string): string {
@@ -26,6 +28,21 @@ export interface SessionState {
   prefixHash?: string
   /** Only while ACP has returned a local handle: retain the opening turn's account/consent guard. */
   pendingCloudLink?: ((id: string) => Promise<void>) & { release?: () => void }
+  /** Warm continuation turns accumulated on this thread since creation or compaction. */
+  continuationTurns?: number
+  /** Measured server hidden overhead (`totalUsed - dshPromptTokens`), when upstream reported it. */
+  lastUpstreamOverheadTokens?: number
+  /** Latest upstream `context_window_usage` snapshot for this thread. */
+  lastContextWindowUsage?: DoubaoContextWindowUsage
+  /** Last routed Doubao model id on this thread. */
+  lastModelId?: string
+}
+
+export interface SessionStateMeta {
+  continuationTurns?: number
+  lastUpstreamOverheadTokens?: number
+  lastContextWindowUsage?: DoubaoContextWindowUsage
+  lastModelId?: string
 }
 
 /** Match the OpenAI fields replayed by pi-ai, not ephemeral reasoning metadata. */
@@ -136,6 +153,7 @@ export class ConversationStore {
   remember(
     key: string | undefined, conversationId: string, messageCount: number, now = Date.now(),
     contractHash?: string, prefixHash?: string, pendingCloudLink?: SessionState['pendingCloudLink'],
+    meta?: SessionStateMeta,
   ): void {
     if (key === undefined || conversationId === '') return
     // Re-insert instead of set: Map keeps an existing key's ORIGINAL position,
@@ -149,6 +167,10 @@ export class ConversationStore {
       ...(contractHash !== undefined ? { contractHash } : {}),
       ...(prefixHash !== undefined ? { prefixHash } : {}),
       ...(pendingCloudLink && { pendingCloudLink }),
+      ...(meta?.continuationTurns !== undefined ? { continuationTurns: meta.continuationTurns } : {}),
+      ...(meta?.lastUpstreamOverheadTokens !== undefined ? { lastUpstreamOverheadTokens: meta.lastUpstreamOverheadTokens } : {}),
+      ...(meta?.lastContextWindowUsage !== undefined ? { lastContextWindowUsage: meta.lastContextWindowUsage } : {}),
+      ...(meta?.lastModelId !== undefined ? { lastModelId: meta.lastModelId } : {}),
     })
     if (this.entries.size <= this.maxEntries) return
     // Oldest-first eviction: Map preserves insertion order, and `remember`

@@ -56,11 +56,29 @@ const bin = process.env.DSH_DOUBAO_CLI_BIN
 const fixture = join(import.meta.dirname, 'package-acp-fixture.mjs')
 const workers = []
 const imageCalls = []
+const serviceCalls = []
+let serviceRunning = false
 const { spawn } = childProcess
 childProcess.execFile = (file, args, _options, done) => {
-  if (file !== bin || args.join(' ') !== 'model list --json') deny('CLI command')
-  const models = [{ id: model, name: model }, { id: imageTextModelId, name: 'DeepSeek Fixture' }]
-  done(null, JSON.stringify({ ok: true, result: { models } }), '')
+  if (file !== bin) deny('CLI command')
+  const cmd = args.join(' ')
+  if (cmd === 'model list --json') {
+    const models = [{ id: model, name: model }, { id: imageTextModelId, name: 'DeepSeek Fixture' }]
+    done(null, JSON.stringify({ ok: true, result: { models } }), '')
+    return
+  }
+  if (cmd === '--service-status') {
+    serviceCalls.push(cmd)
+    done(null, serviceRunning ? '服务任务状态：已开启（运行中）\n服务任务进程号：4242' : '服务任务状态：未开启', '')
+    return
+  }
+  if (cmd === '--service-start') {
+    serviceCalls.push(cmd)
+    serviceRunning = true
+    done(null, '服务任务已启动', '')
+    return
+  }
+  deny('CLI command')
 }
 childProcess.spawn = (file, args, options) => {
   // Direct kill already ran. The fixtures have no descendants and no taskkill access.
@@ -241,6 +259,8 @@ try {
   assert.equal(ledger.totalCalls, 8)
   assert.equal(ledger.entries.filter(item => item.model === 'skill:seedream').length, 1)
   assert(ledger.entries.every(item => item.points === null))
+  assert.equal(serviceRunning, true)
+  assert.deepEqual(serviceCalls, ['--service-status', '--service-start', '--service-status'])
   console.log('PASS: installed DSH stream, 2 chat sessions, 10 loopback requests, 1 cancel, 1 tool timeout, 8 ledger entries, 5 ACP fixtures closed')
   console.log('PASS: installed image-gen and doubao_generate_image used --model ' + imageTextModelId + ' once each')
   console.log('PASS: no reference downloads or replays; undelivered native CLI success metered once')

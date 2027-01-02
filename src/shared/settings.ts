@@ -10,6 +10,7 @@ export const LOW_POINTS_THRESHOLD_FIELD = 'lowPointsThresholdPercent'
 export const ENABLED_SKILL_GROUPS_FIELD = 'enabledSkillGroups'
 export const EXTRA_SKILL_DIRS_FIELD = 'extraSkillDirs'
 export const ACP_DEFAULT_MODE_FIELD = 'acpDefaultMode'
+export const AUTO_START_CLI_SERVICE_FIELD = 'autoStartCliService'
 
 /** Only plain data crosses the Loader boundary or goes into the settings file. */
 export interface DoubaoSettings {
@@ -26,6 +27,7 @@ export interface DoubaoSettings {
   enabledSkillGroups?: string[]
   extraSkillDirs?: string[]
   acpDefaultMode?: 'default' | 'plan'
+  autoStartCliService?: boolean
 }
 
 /** Closed browser allow-list. Adding a Loader or storage field never grants write access. */
@@ -33,6 +35,7 @@ export const CARD_FIELDS = [
   ENABLED_MODEL_IDS_FIELD, IMAGE_TEXT_MODEL_ID_FIELD, TOOL_EMULATION_FIELD, AUTO_CHECKIN_FIELD,
   SYNC_DELETE_CLOUD_SESSIONS_FIELD, SHOW_NON_DOUBAO_TRIGGER_FIELD, LOW_POINTS_THRESHOLD_FIELD,
   ENABLED_SKILL_GROUPS_FIELD, EXTRA_SKILL_DIRS_FIELD, ACP_DEFAULT_MODE_FIELD,
+  AUTO_START_CLI_SERVICE_FIELD,
 ] as const satisfies readonly (keyof DoubaoSettings)[]
 
 /** Defaults for the Loader's volatile schema. */
@@ -65,6 +68,7 @@ export const DEFAULT_ENABLED_SKILL_GROUPS: readonly DoubaoSkillGroupId[] = [
 ]
 
 export const DEFAULT_LOW_POINTS_THRESHOLD = 10
+export const DEFAULT_AUTO_START_CLI_SERVICE = true
 
 const validSkillGroups = new Set<string>(ALL_SKILL_GROUPS)
 
@@ -94,6 +98,7 @@ export function validSetting(field: string, value: unknown): boolean {
     case AUTO_CHECKIN_FIELD:
     case SYNC_DELETE_CLOUD_SESSIONS_FIELD:
     case SHOW_NON_DOUBAO_TRIGGER_FIELD:
+    case AUTO_START_CLI_SERVICE_FIELD:
       return typeof value === 'boolean'
     default:
       return false
@@ -122,6 +127,7 @@ export function normalizeSettings(raw: unknown): Partial<DoubaoSettings> {
   if (Array.isArray(rec?.enabledSkillGroups)) out.enabledSkillGroups = enabledSkillGroupsOf(raw)
   if (Array.isArray(rec?.extraSkillDirs)) out.extraSkillDirs = extraSkillDirsOf(raw)
   if (rec?.acpDefaultMode === 'default' || rec?.acpDefaultMode === 'plan') out.acpDefaultMode = rec.acpDefaultMode
+  if (typeof rec?.autoStartCliService === 'boolean') out.autoStartCliService = rec.autoStartCliService
   return out
 }
 
@@ -178,6 +184,11 @@ export function extraSkillDirsOf(config: unknown): string[] {
 
 export function acpDefaultModeOf(config: unknown): 'default' | 'plan' {
   return fieldOf(config, ACP_DEFAULT_MODE_FIELD) === 'plan' ? 'plan' : 'default'
+}
+
+/** Auto-start the shared Doubao CLI background service by default to eliminate cold starts. */
+export function autoStartCliServiceOf(config: unknown): boolean {
+  return booleanOf(config, AUTO_START_CLI_SERVICE_FIELD, DEFAULT_AUTO_START_CLI_SERVICE)
 }
 
 export function imageTextModelIdOf(config: unknown): string {

@@ -135,8 +135,8 @@ function findStagedImageLoopError(
 /** Also sent on warm turns: the SDK and the full schema are already in the thread. */
 export const PTC_TOOL_NOTE = [
   '', '',
-  '【DSH PTC】唯一的外层工具是 run_code，由外部 DSH 执行，不是豆包 CLI 或 ACP 的原生函数。严禁直接调用原生 run_code 或用本地工具代替。',
-  '需要操作时，只输出一个 ```doubao-tool 围栏，内含一个严格 JSON 对象。arguments 必须包含简短的 description 和字符串 code。格式示例（不要照抄执行）：',
+  '【DSH PTC】唯一的外层工具是 run_code，由外部 DSH 执行，不是豆包 CLI 或 ACP 的原生函数。严禁通过原生 function calling / tool_calls 直接调用 run_code（否则云端会反复报错 Function(run_code) not found 并空耗几十秒），也不要用本地工具代替。',
+  '需要操作时，直接在正文中以纯文本输出一个 ```doubao-tool 围栏，内含一个严格 JSON 对象。arguments 必须包含简短的 description 和字符串 code。格式示例（不要照抄执行）：',
   '```' + TOOL_FENCE_LANGUAGE,
   JSON.stringify({ name: 'run_code', arguments: { description: '计算并显示两个数的和', code: 'inspect(1 + 1)' } }),
   '```',
@@ -565,37 +565,148 @@ export function createToolProseFilter(tools: readonly InboundTool[]): (piece: st
  * has no protocol to fall back on — the prompt is the only enforcement there is,
  * and a soft prompt measurably produces the hallucination.
  */
+/** Threshold above which standard tool contracts use compact parameter notation to cut first-turn prefill latency. */
+const COMPACT_CONTRACT_TOOL_THRESHOLD = 12
+
+function trimContractText(text: string, maxChars: number): string {
+  const clean = text.replace(/\s+/g, ' ').trim()
+  if (clean.length <= maxChars) return clean
+  return clean.slice(0, Math.max(1, maxChars - 1)).trimEnd() + '…'
+}
+
+function compactSchemaProp(node: unknown, depth: number, keepDesc: boolean): unknown {
+  if (node === null || node === undefined || typeof node !== 'object') return node
+  if (Array.isArray(node)) return node.map((item) => compactSchemaProp(item, depth + 1, false))
+  const rec = node as Record<string, unknown>
+  const keys = Object.keys(rec).filter((k) => k !== '$schema' && k !== 'additionalProperties' && k !== 'title')
+  const rawDesc = typeof rec['description'] === 'string' ? trimContractText(rec['description'], 64) : ''
+  const descObj = keepDesc && rawDesc !== '' ? { desc: rawDesc } : undefined
+
+  if (Array.isArray(rec['enum']) && rec['enum'].length > 0
+    && rec['enum'].every((v) => typeof v === 'string' || typeof v === 'number' || typeof v === 'boolean')) {
+    const joined = rec['enum'].join('|')
+    const base = rec['type'] === 'string' || rec['type'] === undefined ? joined : `${String(rec['type'])}(${joined})`
+    return descObj ? { type: base, ...descObj } : base
+  }
+  const type = rec['type']
+  if (type === 'string' || type === 'number' || type === 'integer' || type === 'boolean') {
+    const extra = keys.filter((k) => k !== 'type' && k !== 'description' && k !== 'default')
+    if (extra.length === 0) return descObj ? { type, ...descObj } : type
+  }
+  if (type === 'array' && rec['items'] !== null && typeof rec['items'] === 'object') {
+    const inner = compactSchemaProp(rec['items'], depth + 1, false)
+    const extra = keys.filter((k) => k !== 'type' && k !== 'items' && k !== 'description' && k !== 'default')
+    if (extra.length === 0) return descObj ? { items: inner, ...descObj } : [inner]
+  }
+  if (type === 'object' && rec['properties'] !== null && typeof rec['properties'] === 'object' && !Array.isArray(rec['properties'])) {
+    const nestedReq = new Set(Array.isArray(rec['required']) ? rec['required'].filter((x): x is string => typeof x === 'string') : [])
+    const obj: Record<string, unknown> = {}
+    for (const [pk, pv] of Object.entries(rec['properties'] as Record<string, unknown>)) {
+      obj[pk] = compactSchemaProp(pv, depth + 1, depth < 1 && nestedReq.has(pk))
+    }
+    if (nestedReq.size > 0) obj['$required'] = [...nestedReq]
+    return obj
+  }
+  const out: Record<string, unknown> = {}
+  for (const k of keys) {
+    if (k === 'description') {
+      if (keepDesc && rawDesc !== '') out['desc'] = rawDesc
+      continue
+    }
+    if (k === 'required' && Array.isArray(rec[k]) && (rec[k] as unknown[]).length === 0) continue
+    out[k] = compactSchemaProp(rec[k], depth + 1, false)
+  }
+  return out
+}
+
+/**
+ * Strip JSON Schema boilerplate (`$schema`, `additionalProperties`, `title`,
+ * verbose nested prose) from tool parameters while preserving every property
+ * name, type, enum, nested object/array shape and `required` list.
+ *
+ * Measured against a real 96-tool DSH session: shrinks the contract from ~90 KB
+ * down to ~34 KB (~60% smaller) and cuts cold-turn prefill by ~15k tokens.
+ */
+export function compactToolParameters(parameters: Record<string, unknown>, compactMode: boolean): unknown {
+  if (!compactMode) {
+    const stripLight = (node: unknown, depth: number): unknown => {
+      if (node === null || node === undefined || typeof node !== 'object') return node
+      if (Array.isArray(node)) return node.map((item) => stripLight(item, depth + 1))
+      const out: Record<string, unknown> = {}
+      for (const [k, v] of Object.entries(node as Record<string, unknown>)) {
+        if (k === '$schema' || k === 'additionalProperties' || k === 'title') continue
+        if (k === 'required' && Array.isArray(v) && v.length === 0) continue
+        if (k === 'description' && typeof v === 'string') {
+          const trimmed = trimContractText(v, depth <= 1 ? 160 : 100)
+          if (trimmed !== '') out[k] = trimmed
+          continue
+        }
+        out[k] = stripLight(v, depth + 1)
+      }
+      return out
+    }
+    return stripLight(parameters, 0)
+  }
+  const propsRaw = parameters['properties']
+  if (propsRaw !== null && typeof propsRaw === 'object' && !Array.isArray(propsRaw)) {
+    const reqList = Array.isArray(parameters['required'])
+      ? parameters['required'].filter((x): x is string => typeof x === 'string')
+      : []
+    const reqSet = new Set(reqList)
+    const props: Record<string, unknown> = {}
+    for (const [pk, pv] of Object.entries(propsRaw as Record<string, unknown>)) {
+      props[pk] = compactSchemaProp(pv, 1, reqSet.has(pk))
+    }
+    return reqList.length > 0 ? { props, required: reqList } : { props }
+  }
+  return compactSchemaProp(parameters, 0, true)
+}
+
 export function buildToolContract(tools: readonly InboundTool[]): string {
-  const usable = tools
-    .filter((tool) => tool.type === 'function')
-    .map((tool) => tool.function?.name)
-    .filter((name): name is string => typeof name === 'string' && name !== '')
-  if (usable.length === 0) return ''
-  const lines = tools
-    .filter((tool) => tool.type === 'function' && typeof tool.function?.name === 'string')
-    .map((tool) => {
+  const validTools = tools.filter(
+    (tool): tool is InboundTool & { function: { name: string; description?: string; parameters?: Record<string, unknown> } } =>
+      tool.type === 'function' && typeof tool.function?.name === 'string' && tool.function.name !== '',
+  )
+  if (validTools.length === 0) return ''
+  if (isPtcToolSet(tools)) {
+    const lines = validTools.map((tool) => {
       const fn = tool.function
-      const schema = fn?.parameters === undefined ? '' : ` — 参数: ${JSON.stringify(fn.parameters)}`
-      const desc = fn?.description === undefined ? '' : ` — ${fn.description}`
-      return `- ${fn?.name}${desc}${schema}`
+      const schema = fn.parameters === undefined ? '' : ` — 参数: ${JSON.stringify(fn.parameters)}`
+      const desc = fn.description === undefined ? '' : ` — ${fn.description}`
+      return `- ${fn.name}${desc}${schema}`
     })
-  if (isPtcToolSet(tools)) return `\n\n${lines.join('\n')}${PTC_TOOL_NOTE}`
+    return `\n\n${lines.join('\n')}${PTC_TOOL_NOTE}`
+  }
+  const compactMode = validTools.length > COMPACT_CONTRACT_TOOL_THRESHOLD
+  const maxDescChars = compactMode ? 180 : 280
+  const lines = validTools.map((tool) => {
+    const fn = tool.function
+    const schema = fn.parameters === undefined
+      ? ''
+      : ` — 参数: ${JSON.stringify(compactToolParameters(fn.parameters, compactMode))}`
+    const desc = fn.description === undefined ? '' : ` — ${trimContractText(fn.description, maxDescChars)}`
+    return `- ${fn.name}${desc}${schema}`
+  })
   return [
     '',
     '',
-    '你是执行型助手，只能通过本次 DSH 请求明确列出的工具操作当前工作区。可用工具：',
+    '你是执行型助手，只能通过本次 DSH 请求明确列出的工具操作当前工作区。',
+    '【最高优先级调用协议】以下全部 DSH 工具均由外部宿主执行，**不是**豆包 CLI 原生函数。严禁通过原生 function calling / tool_calls 调用这些工具名（调用必报 `Function(<工具名>) not found` 并反复重试严重拖慢速度）！调用工具的唯一方式：在回复正文中直接以纯文本输出 `' + '```' + TOOL_FENCE_LANGUAGE + '` 代码围栏（`{"name":"<工具名>","arguments":{...}}`），输出后立即结束本轮等待 `[tool result]`。',
+    '',
+    '可用工具：',
     ...lines,
     '',
-    '需要调用工具时，可先用一句话告诉用户当前要做的步骤，然后输出一个代码围栏，语言标记为 ' + TOOL_FENCE_LANGUAGE + '，' +
-      '围栏内放恰好一个 JSON 对象：{"name":"<工具名>","arguments":{...}}。',
+    '需要调用工具时，可先用一句话告诉用户当前要做的步骤，然后直接在正文中输出代码围栏，语言标记为 ' + TOOL_FENCE_LANGUAGE + '，' +
+      '围栏内放严格 JSON 对象：{"name":"<工具名>","arguments":{...}}（严禁改走原生 tool_calls 调用）。',
     '只调用上面的工具名，不要伪造工具或绕过 DSH 权限。执行结果会以 [tool result] 开头的消息回给你，然后你继续推进。',
     '向用户显示简短进度与操作结果，不输出隐藏的逐步思维链。',
     '',
     '硬性规则：',
+    '- 严禁通过原生函数通道调用任何 DSH 工具名（如 pwsh / read_file / apply_patch 等），一律输出纯文本 ```' + TOOL_FENCE_LANGUAGE + ' 围栏；围栏结束后立即停止，等待 [tool result]。',
     '- 需要文件操作时，先用一句简短进度说明，再调用工具；不要长篇计划或贴代码让用户手工执行。',
     '- 严禁在回复里声称「已完成」「已修改」——除非你真的执行了工具调用并收到 [tool result]。没有结果就等于没做。',
     '- 不要把修改后的代码贴给用户让他自己粘贴；直接调用工具去改。',
-    '- 一次只调用一个工具；JSON 必须严格合法（双引号、无注释、无尾逗号）。',
+    '- 多个互不依赖的只读工具（如同时读取多个文件、搜索多个目录）可在同一轮连续输出多个 ```' + TOOL_FENCE_LANGUAGE + ' 围栏（或放入一个 JSON 数组）批量执行以减少往返；涉及文件修改/写入/命令执行时一次只调用一个工具；JSON 必须严格合法（双引号、无注释、无尾逗号）。',
     '- 写入超过约 150 行的大文件或测试文件时，先创建骨架，再分块编辑/追加（每块 50–100 行），避免在单个 JSON 字符串里一次性写入超长代码导致截断或转义出错。',
     '- 验证大型项目（全量测试、构建、E2E 等长耗时任务）时，优先分模块/分片执行，或将完整输出重定向到日志文件（如 `npm test > .dsh-test.log 2>&1`）后读取末尾摘要；单次工具输出超过 16000 字符时中间部分会被省略（失败堆栈与总结保留在末尾）。',
     '- 不要重复刚刚已经做过的调用。',

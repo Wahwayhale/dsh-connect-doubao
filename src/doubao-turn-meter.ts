@@ -1,7 +1,7 @@
 import { loadDoubaoCredentials, type DoubaoCredentials } from './doubao-auth.ts'
 import { enqueueCliTurn, runCliStreamTurn, type CliStreamTurnInput } from './doubao-cli-upstream.ts'
 import { getPointsUsageLedger, type PointsPreflight } from './doubao-points-ledger.ts'
-import { describeQuotaExhaustion, fetchQuota } from './doubao-quota.ts'
+import { describeQuotaExhaustion, fetchQuota, PREFLIGHT_QUOTA_TIMEOUT_MS } from './doubao-quota.ts'
 import { estimateTextTokens } from './doubao-tokens.ts'
 import { DoubaoUpstreamError } from './doubao-types.ts'
 
@@ -12,7 +12,12 @@ export async function turnPreflight(
   signal.throwIfAborted()
   let credentials: DoubaoCredentials | undefined
   try { credentials = resolveCredentials() } catch { /* no balance reading */ }
-  const quota = await fetchQuota({ credentials, resolveCredentials, signal }).catch(() => undefined)
+  const quota = await fetchQuota({
+    credentials,
+    resolveCredentials,
+    signal,
+    timeoutMs: PREFLIGHT_QUOTA_TIMEOUT_MS,
+  }).catch(() => undefined)
   signal.throwIfAborted()
   return { credentials, quota, resolveCredentials }
 }

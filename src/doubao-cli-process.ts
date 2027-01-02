@@ -196,6 +196,20 @@ export function waitForCliExit(child: ChildProcess): Promise<void> | undefined {
   })
 }
 
+/**
+ * Stop an `acp serve` frontend process directly without `taskkill /T`.
+ *
+ * When the user has not started `doubao --service-start`, the first `acp serve`
+ * spawns the shared `doubao --type=service` daemon as its child. Using `/T`
+ * kills that shared backend for every active ACP session and forces a 3–12s
+ * cold restart on the next turn. ACP denies shell/write permissions, so the
+ * frontend has no untrusted descendant processes to tree-kill.
+ */
+export function killCliAcpProcess(child: ChildProcess): void {
+  try { child.stdin?.end() } catch { /* already closed */ }
+  try { child.kill('SIGKILL') } catch { /* already gone */ }
+}
+
 /** Kill a CLI child and its Windows child tree on abort/timeout. */
 export function killCliProcessTree(child: ChildProcess): void {
   try { child.kill('SIGKILL') } catch { /* already gone */ }

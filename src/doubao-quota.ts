@@ -409,6 +409,8 @@ export function describeQuotaPressure(quota: DoubaoQuota, now: number = Date.now
 }
 
 const QUOTA_REQUEST_TIMEOUT_MS = 15_000
+/** Tighter budget for pre-turn preflight so a stalled quota endpoint never delays chat dispatch by 15s. */
+export const PREFLIGHT_QUOTA_TIMEOUT_MS = 3_500
 
 function combineSignals(a: AbortSignal | undefined, b: AbortSignal | undefined): AbortSignal | undefined {
   if (a === undefined) return b
@@ -423,6 +425,8 @@ interface QuotaOptions {
   /** Pass the shim's resolver alongside its credentials to retain profile renewals. */
   resolveCredentials?: () => DoubaoCredentials
   signal?: AbortSignal
+  /** Optional per-call timeout override (ms); defaults to `QUOTA_REQUEST_TIMEOUT_MS`. */
+  timeoutMs?: number
 }
 
 function staleQuota(fetchedAt = Date.now()): DoubaoQuota {
@@ -488,13 +492,13 @@ export async function fetchQuota(options: QuotaOptions = {}): Promise<DoubaoQuot
       current.meters.set(resolve, meter)
     }
     const previous = meter.settled
-    const quota = await readQuota(credentials, activeProfile, sessionError, options.signal)
+    const quota = await readQuota(credentials, activeProfile, sessionError, options.signal, options.timeoutMs)
     // The resolver can return the very same credentials object for many turns.
     // An abandoned read must not evict another request's unclaimed baseline.
     current.preflights.set(quota, { credentials, resolveCredentials: resolve, sessionError, meter, previous })
     return quota
   }
-  if (explicit || options.signal || !activeProfile) return readQuota(credentials, activeProfile, sessionError, options.signal)
+  if (explicit || options.signal || !activeProfile) return readQuota(credentials, activeProfile, sessionError, options.signal, options.timeoutMs)
   if (current.pending) return current.pending
   if (current.result && current.completedAt !== undefined) {
     // An exhausted reading is re-read after a minute, not five: a reset, a
@@ -666,11 +670,13 @@ async function readQuota(
   activeProfile: boolean,
   sessionError: QuotaPreflight['sessionError'],
   signal?: AbortSignal,
+  timeoutMs: number = QUOTA_REQUEST_TIMEOUT_MS,
 ): Promise<DoubaoQuota> {
   const now = Date.now()
   try {
+    const effectiveTimeout = Number.isFinite(timeoutMs) && timeoutMs > 0 ? timeoutMs : QUOTA_REQUEST_TIMEOUT_MS
     const timeoutSignal = typeof AbortSignal.timeout === 'function'
-      ? AbortSignal.timeout(QUOTA_REQUEST_TIMEOUT_MS)
+      ? AbortSignal.timeout(effectiveTimeout)
       : undefined
     signal = combineSignals(signal, timeoutSignal)
     // Independent credentials must neither inherit the active profile's cookie

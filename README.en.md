@@ -6,7 +6,7 @@
 
 > **DSH Connect Doubao** connects the official Doubao CLI to DeepSeek Harness 0.3 / 0.4 on Windows x64. It supports multi-model streaming chat, workspace image input, Seedream image generation and editing, and permission-controlled native tools. Manage models, cloud sessions, tasks and points from settings and the composer.
 
-**[What changed in 3.1.0](./CHANGELOG.md)**: Fixes `read_image` retry loops on attached images while keeping workspace image reading and third-party vision tools working, recovers bare `doubao-tool` calls missing opening backticks and stray trailing fences, and hardens CRLF streaming and Markdown code-block boundaries. Upgrading from 2.x? See the 3.0.0 notes on picker selection, the 768 KiB inline image limit and `DSH_HOME`.
+**[What changed in 3.2.0](./CHANGELOG.md)**: Adds bidirectional automatic context compaction sync between DSH and Doubao CLI (`memory_profile`-aligned thresholds, in-place warm ACP `/compact`, and upstream compaction detection), slashes large tool-contract size by 62.8% with anti-native-call rules, parallel read-only tool calls, 3-strike PTC circuit breaker, non-tree-killing ACP cleanup, async DPAPI renewal and 3.5s preflight timeout cap, and auto-starts the shared Doubao CLI background service by default with a toggle in settings. Upgrading from 2.x? See the 3.0.0 notes on picker selection, the 768 KiB inline image limit and `DSH_HOME`.
 
 ![Settings — Capabilities & Preferences tab with seven permission groups and the CLI skill directory](docs/assets/dsh-connect-doubao-quota-card.png)
 

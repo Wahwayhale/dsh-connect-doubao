@@ -81,6 +81,8 @@ export interface ResolveChatUsageInput {
   emulatedContractText?: string
   /** Leading message count already resident on upstream `conversation_id`. */
   cachedPrefixMessages?: number
+  /** Server-reported real context window occupancy (from ACP `usage_update` / CLI telemetry). */
+  upstreamContextWindow?: { totalUsed: number; totalWindowSize?: number }
   answerText: string
   reasoningText?: string
   toolCalls?: ReadonlyArray<{ name: string; arguments: string }>
@@ -228,7 +230,11 @@ export function resolveChatUsage(input: ResolveChatUsageInput): UsageBreakdown {
   }
 
   const toolsTokens = estimateToolsTokens(input.tools, input.emulatedContractText)
-  const promptTokens = messagesTokens + toolsTokens + (messages.length > 0 ? REPLY_PRIMING_TOKENS : 0)
+  const estimatedPromptTokens = messagesTokens + toolsTokens + (messages.length > 0 ? REPLY_PRIMING_TOKENS : 0)
+  const upstreamUsed = input.upstreamContextWindow?.totalUsed
+  const promptTokens = typeof upstreamUsed === 'number' && Number.isFinite(upstreamUsed) && upstreamUsed > 0
+    ? Math.max(estimatedPromptTokens, Math.round(upstreamUsed))
+    : estimatedPromptTokens
   const cachedInputTokens = useCachedPrefix
     ? Math.min(prefixTokens, Math.max(0, promptTokens - MESSAGE_OVERHEAD_TOKENS))
     : 0

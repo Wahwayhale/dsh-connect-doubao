@@ -17,7 +17,7 @@ import { parseCliTimeoutMs, PendingCliTools } from './doubao-tool-deadlines.ts'
 import { abortError } from './doubao-cli-queue.ts'
 import { collectImageReferences } from './doubao-image-references.ts'
 import { isPtcToolSet, parseToolCalls, type InboundTool } from './doubao-tools.ts'
-import { DoubaoUpstreamError } from './doubao-types.ts'
+import { DoubaoUpstreamError, type DoubaoContextWindowUsage } from './doubao-types.ts'
 
 const PTC_HINT = '豆包 CLI 把 DSH 的 run_code 当成了原生函数。若任务受阻，请在 DSH 中将工具调用模式从 PTC 切换为 standard（标准模式），核对已执行的操作后，手动重试未完成的步骤。插件不会自动重放本轮。'
 const PTC_DIAGNOSTIC = 'Function(run_code) not found'
@@ -175,6 +175,35 @@ export interface CliStreamTurnResult {
   events: unknown[]
   /** Only upload URLs, not the user tool-result payload or its other content. */
   uploadedUrls?: string[]
+  /** True when CLI stream-json emitted an upstream auto-compaction signal. */
+  upstreamCompacted?: boolean
+  /** Optional server context window usage snapshot when emitted by CLI. */
+  contextWindowUsage?: DoubaoContextWindowUsage
+}
+
+function parseRawContextWindowUsage(raw: unknown): DoubaoContextWindowUsage | undefined {
+  let obj: Record<string, unknown> | undefined
+  if (typeof raw === 'string' && raw.trim().startsWith('{')) {
+    try {
+      const parsed: unknown = JSON.parse(raw)
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) obj = parsed as Record<string, unknown>
+    } catch { return undefined }
+  } else if (raw && typeof raw === 'object' && !Array.isArray(raw)) {
+    obj = raw as Record<string, unknown>
+  }
+  if (!obj) return undefined
+  const num = (v: unknown): number | undefined => {
+    const n = typeof v === 'number' ? v : typeof v === 'string' && /^\d+$/.test(v) ? Number(v) : NaN
+    return Number.isFinite(n) && n >= 0 ? Math.round(n) : undefined
+  }
+  const systemPrompt = num(obj['system_prompt'] ?? obj['systemPrompt']) ?? 0
+  const tools = num(obj['tools']) ?? 0
+  const skills = num(obj['skills']) ?? 0
+  const messages = num(obj['messages']) ?? 0
+  const totalWindowSize = num(obj['total_window_size'] ?? obj['totalWindowSize'] ?? obj['size'])
+  const totalUsed = num(obj['total_used'] ?? obj['totalUsed'] ?? obj['used']) ?? (systemPrompt + tools + skills + messages)
+  if (!totalWindowSize || totalWindowSize <= 0 || !totalUsed || totalUsed <= 0) return undefined
+  return { systemPrompt, messages, skills, tools, totalWindowSize, totalUsed }
 }
 
 /** Run `doubao ... -p - --output-format stream-json` and collect NDJSON events. */
@@ -228,6 +257,8 @@ export function runCliStreamTurn(input: CliStreamTurnInput): Promise<CliStreamTu
     let reasoningText = ''
     let streamedOut = ''
     let lastAssistantText = ''
+    let upstreamCompacted = false
+    let contextWindowUsage: DoubaoContextWindowUsage | undefined
     const events: unknown[] = []
 
     let idleTimer: ReturnType<typeof setTimeout> | undefined
@@ -304,6 +335,14 @@ export function runCliStreamTurn(input: CliStreamTurnInput): Promise<CliStreamTu
         return
       }
       const type = typeof ev['type'] === 'string' ? ev['type'] : ''
+      const parsedCtx = parseRawContextWindowUsage(
+        ev['context_window_usage']
+          ?? (ev['ext'] && typeof ev['ext'] === 'object' ? (ev['ext'] as Record<string, unknown>)['context_window_usage'] : undefined),
+      )
+      if (parsedCtx !== undefined) contextWindowUsage = parsedCtx
+      if (type === 'compaction' || ev['subtype'] === 'compaction' || ev['subtype'] === 'compaction_completed') {
+        if (ev['status'] !== 'failed' && ev['status'] !== 'cancelled') upstreamCompacted = true
+      }
       if (input.ptc && type === 'error' && isRunCodeNotFound(ev)) diagnosticPtcFailure = true
       if (type === 'system') {
         const sid = ev['session_id']
@@ -344,7 +383,10 @@ export function runCliStreamTurn(input: CliStreamTurnInput): Promise<CliStreamTu
               const b = block as { type?: unknown; text?: unknown; id?: unknown; name?: unknown }
               if (b.type === 'text' && typeof b.text === 'string') parts.push(b.text)
               if (typeof b.type === 'string' && b.type !== 'text') sawNonTextOutput = true
-              if (b.type === 'tool_use') startTool(b, singleTool ? 'single-summary' : 'summary')
+              if (b.type === 'tool_use') {
+                if (b.name === 'MemoryEventTool') upstreamCompacted = true
+                startTool(b, singleTool ? 'single-summary' : 'summary')
+              }
             }
           }
           if (parts.length > 0) {
@@ -452,6 +494,8 @@ export function runCliStreamTurn(input: CliStreamTurnInput): Promise<CliStreamTu
           errorText: ptcFailure ? PTC_DIAGNOSTIC : errParts.join(' | ').slice(0, 1200),
           sawNonTextOutput,
           ...(uploadedUrls.size ? { uploadedUrls: [...uploadedUrls] } : {}),
+          ...(upstreamCompacted ? { upstreamCompacted: true } : {}),
+          ...(contextWindowUsage !== undefined ? { contextWindowUsage } : {}),
           durationMs: Date.now() - startedAt,
           events,
         }

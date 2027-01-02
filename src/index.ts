@@ -53,6 +53,7 @@ import { mountProfileOverride } from './doubao-profile.ts'
 import { invalidateCliSkillsCache } from './doubao-skills.ts'
 import { DoubaoTaskTracker } from './doubao-tasks.ts'
 import { attachDoubaoDshTools, runUpstreamSkillTurn } from './doubao-dsh-tools.ts'
+import { attachDoubaoCompactionSync } from './doubao-compaction-sync.ts'
 import type { RouteContextLike } from './doubao-status.ts'
 import {
   DOUBAO_CONTEXT_WINDOW,
@@ -66,6 +67,7 @@ import {
   Config,
   acpDefaultModeOf,
   autoCheckinOf,
+  autoStartCliServiceOf,
   effectiveIds,
   enabledSkillGroupsOf,
   extraSkillDirsOf,
@@ -76,6 +78,7 @@ import {
   toolEmulationOf,
 } from './doubao-config.ts'
 import { registerAutoCheckin } from './doubao-auto-checkin.ts'
+import { ensureCliServiceRunning } from './doubao-service.ts'
 import { loadDoubaoCredentials } from './doubao-auth.ts'
 import { writeStoredSetting, readVerifiedSettings, withStoredSettings } from './doubao-store.ts'
 import { DoubaoUpstreamError } from './doubao-types.ts'
@@ -146,8 +149,10 @@ export {
   createDoubaoShim,
   buildPrompt,
   fitPromptToByteBudget,
+  hasCompactedCheckpoint,
   overflowIfOversized,
   type DoubaoShim,
+  type SessionCompactionHint,
 } from './doubao-shim.ts'
 export * from './doubao-tools.ts'
 export * from './doubao-tokens.ts'
@@ -185,11 +190,12 @@ export {
 } from './doubao-status.ts'
 export { PointsUsageLedger, pointsUsageLedger, getPointsUsageLedger, remainingPointsOfQuota, MAX_POINTS_LEDGER_ENTRIES } from './doubao-points-ledger.ts'
 export type { PointsUsageView, PointsUsageEntry, PointsUsageModelSummary, PointsCallHandle } from './doubao-points-ledger.ts'
-export { cliChat, disposeCliAcpPool, liveCliModels, refreshCliModels, cliAuthStatus, readUpstreamRateMap, rateFromTagList } from './doubao-cli-upstream.ts'
+export { cliChat, disposeCliAcpPool, liveCliModels, refreshCliModels, cliAuthStatus, readUpstreamMemoryProfileMap, readUpstreamRateMap, rateFromTagList } from './doubao-cli-upstream.ts'
 export * from './doubao-skills.ts'
 export * from './doubao-artifacts.ts'
 export * from './doubao-tasks.ts'
 export * from './doubao-dsh-tools.ts'
+export * from './doubao-compaction-sync.ts'
 export * from './doubao-cloud-sessions.ts'
 export * from './doubao-service.ts'
 // `Config` is re-exported (not redefined) from './doubao-config.ts' above: the
@@ -426,6 +432,19 @@ export function apply(ctx: DoubaoPluginContext, config: DoubaoLoaderSettings | D
 
     lifetime.own(dshTools.dispose)
 
+    // Synchronize automatic & manual context compaction with Doubao CLI:
+    // align proactive thresholds to Doubao's `memory_profile`, sync DSH on
+    // upstream CLI auto-compaction, and reset the warm ACP section via `/compact`
+    // right as DSH commits a compaction checkpoint.
+    const compactionSync = attachDoubaoCompactionSync(ctx, {
+      shim,
+      cli,
+      modelsProvider: liveCliModels,
+      signal: lifetime.signal,
+    })
+
+    lifetime.own(compactionSync.dispose)
+
     // The shim's port is ephemeral and resolved per model read, so the first
     // snapshot after startup already points at the live port.
     invalidate()
@@ -546,20 +565,36 @@ export function apply(ctx: DoubaoPluginContext, config: DoubaoLoaderSettings | D
       dshTools.sync()
       notifyAdapters()
     }
+    const maybeAutoStartCliService = (): void => {
+      if (lifetime.disposed) return
+      if (process.env.DSH_DOUBAO_DISABLE_AUTO_SERVICE === '1') return
+      if (!autoStartCliServiceOf(current) || isCliLoginPending()) return
+      void ensureCliServiceRunning({ signal: lifetime.signal }).then(result => {
+        if (lifetime.disposed) return
+        if (result.attemptedStart && !result.running) {
+          ctx.logger.warn?.(`dsh-connect-doubao: 自动启动 CLI 共享后台服务未成功（${result.summary}）`)
+        }
+      }).catch(() => {
+        /* Best-effort startup warm-up: never break plugin activation or leak rejections. */
+      })
+    }
     lifetime.own(watchCliLogin({
       onLoginStart: () => { cloudSync.invalidate(); cli.dispose() },
       onRelogin: resetCliAccount,
       onSignedIn: () => {
         resetCliAccount()
         void refreshCliModels({ force: true }).then(notifyAdapters).catch(() => {})
+        maybeAutoStartCliService()
       },
     }))
     const onSettingsChanged = (): void => {
       if (lifetime.disposed) return
       const previous = profileDirOf(current)
+      const previousAutoService = autoStartCliServiceOf(current)
       current = readSettings()
       if (!syncDeleteCloudSessionsOf(current)) cloudSync.invalidate()
       if (profileDirOf(current) !== previous) profile.update(profileDirOf(current))
+      if (!previousAutoService && autoStartCliServiceOf(current)) maybeAutoStartCliService()
       // Directory order is part of the skill cache key. Unrelated settings
       // changes must not detach an in-flight list from its tool subscriber.
       dshTools.sync()
@@ -568,6 +603,10 @@ export function apply(ctx: DoubaoPluginContext, config: DoubaoLoaderSettings | D
     }
     const off = ctx.on('loader/volatile-update', onSettingsChanged)
     if (typeof off === 'function') lifetime.own(() => off())
+
+    // Start the shared Doubao CLI daemon in the background by default so the
+    // first chat turn skips the 3-12s service + MCP cold-start penalty.
+    maybeAutoStartCliService()
 
     // A failed mount is local to this webServer, not a provider failure.
     ctx.inject(['webServer'], child => {

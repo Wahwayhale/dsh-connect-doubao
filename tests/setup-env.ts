@@ -39,6 +39,7 @@ delete process.env.DSH_DOUBAO_DEBUG_TOOLS
 delete process.env.DSH_DOUBAO_DEBUG_PROMPT
 delete process.env.DSH_DOUBAO_DEBUG_PLAN
 process.env.DSH_DOUBAO_DISABLE_RENEWAL_PERSIST = '1'
+process.env.DSH_DOUBAO_DISABLE_AUTO_SERVICE = '1'
 
 // Account HTTP probes fixed installation paths at import time, even without overrides.
 vi.mock('../src/doubao-client-identity.ts', () => ({

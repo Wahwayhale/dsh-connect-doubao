@@ -21,6 +21,11 @@ export interface CliServiceStatusView {
   checkedAt: number
 }
 
+export interface CliServiceEnsureResult extends CliServiceStatusView {
+  /** True when `--service-start` was executed during this ensure call. */
+  attemptedStart: boolean
+}
+
 export interface CliDiagnosticReportView {
   ok: boolean
   generatedAt: number
@@ -74,7 +79,36 @@ export async function getCliServiceStatus(signal?: AbortSignal): Promise<CliServ
   }
 }
 
-export async function runCliServiceAction(action: 'start' | 'stop' | 'restart', signal?: AbortSignal): Promise<CliServiceStatusView> {
+interface EnsureInFlight {
+  generation: number
+  controller: AbortController
+  waiters: number
+  promise: Promise<CliServiceEnsureResult>
+}
+
+let serviceGeneration = 0
+let ensureInFlight: EnsureInFlight | undefined
+
+function abortError(): Error {
+  const err = new Error('The operation was aborted')
+  err.name = 'AbortError'
+  return err
+}
+
+function awaitWithSignal<T>(promise: Promise<T>, signal?: AbortSignal): Promise<T> {
+  if (!signal) return promise
+  if (signal.aborted) return Promise.reject(abortError())
+  return new Promise<T>((resolve, reject) => {
+    const onAbort = (): void => { reject(abortError()) }
+    signal.addEventListener('abort', onAbort, { once: true })
+    promise.then(
+      value => { signal.removeEventListener('abort', onAbort); resolve(value) },
+      error => { signal.removeEventListener('abort', onAbort); reject(error) },
+    )
+  })
+}
+
+async function execServiceAction(action: 'start' | 'stop' | 'restart', signal?: AbortSignal): Promise<CliServiceStatusView> {
   const args = action === 'start'
     ? ['--service-start']
     : action === 'stop'
@@ -86,6 +120,88 @@ export async function runCliServiceAction(action: 'start' | 'stop' | 'restart', 
     // Re-read status right after so caller sees true state + message.
   }
   return getCliServiceStatus(signal)
+}
+
+/**
+ * Ensure the shared Doubao CLI background service is running.
+ *
+ * Checks `--service-status` first and only runs `--service-start` when the CLI
+ * is reachable and currently stopped. Concurrent callers share one in-flight
+ * startup attempt so `--service-start` is never launched in duplicate, and an
+ * explicit `stop` / `restart` action cancels any pending auto-start before it
+ * spawns `--service-start`.
+ */
+export async function ensureCliServiceRunning(
+  options: { signal?: AbortSignal } = {},
+): Promise<CliServiceEnsureResult> {
+  const { signal } = options
+  if (signal?.aborted) throw abortError()
+
+  let entry = ensureInFlight
+  if (!entry || entry.generation !== serviceGeneration) {
+    const generation = serviceGeneration
+    const controller = new AbortController()
+    const created: EnsureInFlight = {
+      generation,
+      controller,
+      waiters: 0,
+      promise: (async (): Promise<CliServiceEnsureResult> => {
+        const status = await getCliServiceStatus(controller.signal)
+        if (!status.ok || status.running || generation !== serviceGeneration) {
+          return { ...status, attemptedStart: false }
+        }
+        const started = await execServiceAction('start', controller.signal)
+        return { ...started, attemptedStart: true }
+      })().finally(() => {
+        if (ensureInFlight === created) ensureInFlight = undefined
+      }),
+    }
+    ensureInFlight = created
+    created.promise.catch(() => {})
+    entry = created
+  }
+
+  entry.waiters++
+  let detached = false
+  const detach = (): void => {
+    if (detached) return
+    detached = true
+    entry.waiters = Math.max(0, entry.waiters - 1)
+    if (entry.waiters === 0 && ensureInFlight === entry) {
+      ensureInFlight = undefined
+      entry.controller.abort()
+    }
+  }
+  const onAbort = (): void => { detach() }
+  signal?.addEventListener('abort', onAbort, { once: true })
+  try {
+    return await awaitWithSignal(entry.promise, signal)
+  } finally {
+    signal?.removeEventListener('abort', onAbort)
+    // Detach only if this caller aborted; normal settlement cleans up via `.finally()`.
+    if (signal?.aborted) detach()
+  }
+}
+
+export async function runCliServiceAction(action: 'start' | 'stop' | 'restart', signal?: AbortSignal): Promise<CliServiceStatusView> {
+  if (action === 'stop' || action === 'restart') {
+    serviceGeneration++
+    ensureInFlight = undefined
+    return execServiceAction(action, signal)
+  }
+  if (ensureInFlight && ensureInFlight.generation === serviceGeneration) {
+    try {
+      const result = await awaitWithSignal(ensureInFlight.promise, signal)
+      if (result.running) {
+        const { attemptedStart: _, ...status } = result
+        return status
+      }
+    } catch (error: unknown) {
+      if (signal?.aborted) throw error
+      // Fall through to an explicit start attempt if the shared probe aborted/failed.
+    }
+  }
+  return execServiceAction('start', signal)
 }
 
 export async function runCliHealthDiagnostic(

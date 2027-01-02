@@ -76,7 +76,7 @@ const ctx = new Context()
 try {
   await ctx.plugin(LlmRuntime)
   const llm = ctx.get('llm')
-  const fiber = await ctx.plugin(plugin, { enabledModelIds: [model], autoCheckin: false, toolEmulation: false })
+  const fiber = await ctx.plugin(plugin, { enabledModelIds: [model], autoCheckin: false, toolEmulation: false, autoStartCliService: false })
   assert.equal(fiber.runtime.Config, Config)
   assert.deepEqual(llm.listProviders().map(row => row.id), [provider])
   assert.deepEqual(llm.listConfigurableProviders().map(row => [row.provider, row.settingsNs]), [[provider, plugin.name]])

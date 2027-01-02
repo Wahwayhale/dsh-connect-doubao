@@ -26,8 +26,13 @@ const LEGACY_MODEL_MAP: Readonly<Record<string, string>> = {
   '5': 'seed-2-2-preview',
 }
 
-/** Per-model upstream metadata from menu cache (`total_window_size` + `tag_list` rate). */
-let upstreamMenuMemo: { at: number; windowMap: Record<string, number>; rateMap: Record<string, DoubaoModelRate> } | undefined
+/** Per-model upstream metadata from menu cache (`total_window_size` + `memory_profile` + `tag_list` rate). */
+let upstreamMenuMemo: {
+  at: number
+  windowMap: Record<string, number>
+  rateMap: Record<string, DoubaoModelRate>
+  memoryProfileMap: Record<string, string>
+} | undefined
 
 /**
  * Extract the billing multiplier tag from a model menu's `tag_list`.
@@ -57,12 +62,21 @@ export function rateFromTagList(tagList: unknown): DoubaoModelRate | undefined {
   return undefined
 }
 
-function readUpstreamMenuMeta(): { windowMap: Record<string, number>; rateMap: Record<string, DoubaoModelRate> } {
+function readUpstreamMenuMeta(): {
+  windowMap: Record<string, number>
+  rateMap: Record<string, DoubaoModelRate>
+  memoryProfileMap: Record<string, string>
+} {
   if (upstreamMenuMemo !== undefined && Date.now() - upstreamMenuMemo.at < 60_000) {
-    return { windowMap: upstreamMenuMemo.windowMap, rateMap: upstreamMenuMemo.rateMap }
+    return {
+      windowMap: upstreamMenuMemo.windowMap,
+      rateMap: upstreamMenuMemo.rateMap,
+      memoryProfileMap: upstreamMenuMemo.memoryProfileMap,
+    }
   }
   const windowMap: Record<string, number> = {}
   const rateMap: Record<string, DoubaoModelRate> = {}
+  const memoryProfileMap: Record<string, string> = {}
   type MenuItem = { model_item_key?: unknown; model_extra_params?: unknown; tag_list?: unknown }
   const readItem = (item: MenuItem): void => {
     const key = typeof item?.model_item_key === 'string' ? item.model_item_key : ''
@@ -73,6 +87,8 @@ function readUpstreamMenuMeta(): { windowMap: Record<string, number>; rateMap: R
         : (item.model_extra_params as Record<string, unknown> | undefined)
       const tws = Number(extra?.['total_window_size'])
       if (Number.isFinite(tws) && tws >= 32_000 && tws <= 2_000_000) windowMap[key] = tws
+      const mp = extra?.['memory_profile']
+      if (typeof mp === 'string' && mp.trim() !== '') memoryProfileMap[key] = mp.trim()
     } catch { /* ignore malformed entry */ }
     const rate = rateFromTagList(item.tag_list)
     if (rate !== undefined) rateMap[key] = rate
@@ -103,12 +119,12 @@ function readUpstreamMenuMeta(): { windowMap: Record<string, number>; rateMap: R
             for (const item of mode?.model_list?.item_list ?? []) readItem(item)
           }
         }
-        if (Object.keys(windowMap).length > 0 || Object.keys(rateMap).length > 0) break
+        if (Object.keys(windowMap).length > 0 || Object.keys(rateMap).length > 0 || Object.keys(memoryProfileMap).length > 0) break
       } catch { /* next candidate */ }
     }
   }
-  upstreamMenuMemo = { at: Date.now(), windowMap, rateMap }
-  return { windowMap, rateMap }
+  upstreamMenuMemo = { at: Date.now(), windowMap, rateMap, memoryProfileMap }
+  return { windowMap, rateMap, memoryProfileMap }
 }
 
 /**
@@ -126,17 +142,31 @@ export function readUpstreamRateMap(): Record<string, DoubaoModelRate> {
   return readUpstreamMenuMeta().rateMap
 }
 
-/** Overlay current upstream `rate` tags onto catalog models (returns same ref when unchanged). */
-function hydrateModelRates(models: DoubaoModelInfo[], rateMap: Record<string, DoubaoModelRate>): DoubaoModelInfo[] {
+/** Read per-model `memory_profile` (e.g. `300k_230`, `256k`) from the local `menuConfV2` cache (60s memo). */
+export function readUpstreamMemoryProfileMap(): Record<string, string> {
+  return readUpstreamMenuMeta().memoryProfileMap
+}
+
+/** Overlay current upstream `rate` and `memoryProfile` metadata onto catalog models (same ref when unchanged). */
+function hydrateModelMenuMeta(
+  models: DoubaoModelInfo[],
+  rateMap: Record<string, DoubaoModelRate>,
+  memoryProfileMap: Record<string, string>,
+): DoubaoModelInfo[] {
   let changed = false
   const next = models.map((m) => {
     const r = rateMap[m.id]
-    const prevKey = m.rate === undefined ? undefined : `${m.rate.kind}:${m.rate.text}`
-    const nextKey = r === undefined ? undefined : `${r.kind}:${r.text}`
+    const mp = m.id === DOUBAO_IMAGE_MODEL_ID ? undefined : memoryProfileMap[m.id]
+    const prevKey = `${m.rate === undefined ? '' : `${m.rate.kind}:${m.rate.text}`}|${m.memoryProfile ?? ''}`
+    const nextKey = `${r === undefined ? '' : `${r.kind}:${r.text}`}|${mp ?? ''}`
     if (prevKey === nextKey) return m
     changed = true
-    const { rate: _drop, ...rest } = m
-    return r !== undefined ? { ...rest, rate: r } : rest
+    const { rate: _dropRate, memoryProfile: _dropMp, ...rest } = m
+    return {
+      ...rest,
+      ...(r !== undefined ? { rate: r } : {}),
+      ...(mp !== undefined && mp !== '' ? { memoryProfile: mp } : {}),
+    }
   })
   return changed ? next : models
 }
@@ -144,10 +174,21 @@ function hydrateModelRates(models: DoubaoModelInfo[], rateMap: Record<string, Do
 /** Enrich CLI rows without giving the local desktop menu a vote on membership. */
 export function toCliModelInfoList(
   rawModels: readonly RawCliModel[],
-  windowMap: Record<string, number> = readUpstreamWindowMap(),
-  rateMap: Record<string, DoubaoModelRate> = readUpstreamRateMap(),
+  windowMap?: Record<string, number>,
+  rateMap?: Record<string, DoubaoModelRate>,
+  memoryProfileMap?: Record<string, string>,
 ) {
-  return cliCatalogFromRaw(rawModels, windowMap, rateMap)
+  const needsMeta = windowMap === undefined || rateMap === undefined || memoryProfileMap === undefined
+  const meta = needsMeta ? readUpstreamMenuMeta() : undefined
+  // When callers pass explicit windowMap AND rateMap (unit tests), do not leak local desktop profiles.
+  const effectiveMemoryProfiles = memoryProfileMap
+    ?? (windowMap !== undefined && rateMap !== undefined ? {} : (meta?.memoryProfileMap ?? {}))
+  return cliCatalogFromRaw(
+    rawModels,
+    windowMap ?? meta?.windowMap ?? {},
+    rateMap ?? meta?.rateMap ?? {},
+    effectiveMemoryProfiles,
+  )
 }
 
 function catalogCachePath(): string {
@@ -190,7 +231,8 @@ function rememberCatalog(models: DoubaoModelInfo[], effortsMap: Record<string, s
 /** Synchronous current CLI catalog (memory → disk cache → static fallback). */
 export function liveCliModels(now = Date.now()): DoubaoModelInfo[] {
   if (catalogMemo !== undefined) {
-    catalogMemo = { ...catalogMemo, models: hydrateModelRates(catalogMemo.models, readUpstreamRateMap()) }
+    const meta = readUpstreamMenuMeta()
+    catalogMemo = { ...catalogMemo, models: hydrateModelMenuMeta(catalogMemo.models, meta.rateMap, meta.memoryProfileMap) }
     return catalogMemo.models
   }
   try {
